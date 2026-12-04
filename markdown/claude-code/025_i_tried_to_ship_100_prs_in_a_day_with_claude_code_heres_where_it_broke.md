@@ -80,14 +80,12 @@ Refusals kept happening (48 across 33 of the 100 runs, mostly compound shell com
 
 The remaining 92 issues took **8.7 minutes**. Across all 100 runs:
 
-| | |
-|---|---|
-| PRs opened | 96 |
-| Green in GitHub Actions | 96 of 96 |
-| Correct by the hidden check | 96 of 96 |
-| Median run | 40 seconds, 10 turns |
-| Code added | 3,267 lines, median 25 per PR |
-| Usage | $24.42 API-equivalent (subscription, not billed per token) |
+- **PRs opened:** 96
+- **Green in GitHub Actions:** 96 of 96
+- **Correct by the hidden check:** 96 of 96
+- **Median run:** 40 seconds, 10 turns
+- **Code added:** 3,267 lines, median 25 per PR
+- **Usage:** $24.42 API-equivalent (subscription, not billed per token)
 
 Three of the four missing PRs are the best result of the run. Issues #23, #27 and #52 each depended on another issue (a `renew` command that needs a `renew` method, for example). Each agent saw its dependency still in progress in a sibling worktree, refused to copy that work into its own branch, and stopped. The #23 session said the issue "can't be done on its own yet." Right call; a human scheduling the backlog should have caught it first.
 
