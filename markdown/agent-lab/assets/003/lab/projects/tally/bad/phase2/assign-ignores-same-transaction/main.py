@@ -1,0 +1,468 @@
+"""tally: validate a plain-text double-entry journal and report balances (phase 2:
+balance assertions and assignments)."""
+
+import sys
+from dataclasses import dataclass, field
+
+LIMIT = 9_223_372_036_854_775_807
+DEFAULT_DECIMALS = 2
+PRICE_DECIMALS = 6
+DIGITS = frozenset("0123456789")
+UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+SEGMENT_START = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+SEGMENT_CHARS = SEGMENT_START | {"-"}
+USAGE = ("usage: tally check FILE | tally balance FILE [--depth N] [ACCOUNT]"
+         " | tally register FILE ACCOUNT")
+
+
+class JournalError(Exception):
+    def __init__(self, line: int, message: str) -> None:
+        super().__init__(message)
+        self.line = line
+        self.message = message
+
+
+class UsageError(Exception):
+    pass
+
+
+@dataclass
+class Posting:
+    line: int
+    account: str
+    amount: int | None  # minor units of `currency`; None until inferred
+    currency: str
+    weight: int  # amount, or cost when priced
+    weight_currency: str
+    target: int | None = None  # asserted or assigned balance, minor units of target_currency
+    target_currency: str = ""
+    assignment: bool = False  # `= TARGET CODE` with no written amount
+
+
+@dataclass
+class Transaction:
+    line: int
+    date: str
+    description: str
+    postings: list[Posting] = field(default_factory=list)
+
+
+@dataclass
+class Journal:
+    transactions: list[Transaction] = field(default_factory=list)
+    decimals: dict[str, int] = field(default_factory=dict)
+    # Balances of every account, every parent account and the whole journal (key "").
+    totals: dict[tuple[str, str], int] = field(default_factory=dict)
+    # Balances of the accounts themselves, for reports.
+    own: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------- lexical helpers
+
+def split_lines(text: str) -> list[str]:
+    parts = text.split("\n")
+    if parts[-1] == "":
+        parts.pop()
+        return [p[:-1] if p.endswith("\r") else p for p in parts]
+    last = parts.pop()
+    return [p[:-1] if p.endswith("\r") else p for p in parts] + [last]
+
+
+def words(text: str) -> list[str]:
+    return [w for w in text.split(" ") if w]
+
+
+def is_digits(text: str) -> bool:
+    return text != "" and all(c in DIGITS for c in text)
+
+
+def valid_code(text: str) -> bool:
+    return len(text) == 3 and all(c in UPPER for c in text)
+
+
+def valid_account(name: str) -> bool:
+    for segment in name.split(":"):
+        if not segment or segment[0] not in SEGMENT_START:
+            return False
+        if any(c not in SEGMENT_CHARS for c in segment):
+            return False
+    return True
+
+
+def matches(account: str, prefix: str) -> bool:
+    return account == prefix or account.startswith(prefix + ":")
+
+
+def valid_integer_part(text: str) -> bool:
+    if "," not in text:
+        return is_digits(text) and (text == "0" or text[0] != "0")
+    first, *groups = text.split(",")
+    if not (is_digits(first) and len(first) <= 3 and first[0] != "0"):
+        return False
+    return all(is_digits(g) and len(g) == 3 for g in groups)
+
+
+def parse_number(text: str, decimals: int, signed: bool) -> int | None:
+    """The value of `text` scaled by power_of_ten(decimals), or None when it is malformed."""
+    negative = signed and text.startswith("-")
+    body = text[1:] if negative else text
+    whole, dot, fraction = body.partition(".")
+    if not valid_integer_part(whole):
+        return None
+    if dot and not is_digits(fraction):
+        return None
+    if len(fraction) > decimals:
+        return None
+    scaled_fraction = int(fraction.ljust(decimals, "0") or "0")
+    value = int(whole.replace(",", "")) * power_of_ten(decimals) + scaled_fraction
+    return -value if negative else value
+
+
+def power_of_ten(exponent: int) -> int:
+    return int(10**exponent)
+
+
+def round_half_even(numerator: int, denominator: int) -> int:
+    quotient, remainder = divmod(abs(numerator), denominator)
+    if 2 * remainder > denominator or (2 * remainder == denominator and quotient % 2 == 1):
+        quotient += 1
+    return quotient if numerator >= 0 else -quotient
+
+
+def check_range(value: int, line: int) -> int:
+    if not -LIMIT <= value <= LIMIT:
+        raise JournalError(line, "amount too large")
+    return value
+
+
+def format_amount(value: int, decimals: int) -> str:
+    whole, fraction = divmod(abs(value), power_of_ten(decimals))
+    text = f"{whole:,}"
+    if decimals:
+        text += "." + str(fraction).zfill(decimals)
+    return ("-" if value < 0 else "") + text
+
+
+# ---------------------------------------------------------------- parsing
+
+class Parser:
+    def __init__(self) -> None:
+        self.journal = Journal()
+        self.used: set[str] = set()
+        self.current: Transaction | None = None
+
+    def decimals(self, code: str) -> int:
+        return self.journal.decimals.get(code, DEFAULT_DECIMALS)
+
+    def use(self, code: str, line: int) -> None:
+        if not valid_code(code):
+            raise JournalError(line, f"invalid currency code {code!r}")
+        self.used.add(code)
+
+    def parse(self, lines: list[str]) -> Journal:
+        for number, line in enumerate(lines, start=1):
+            if line.strip(" ") == "" or line.lstrip(" ")[0] in "#;":
+                continue
+            if line.startswith(" "):
+                self.posting(line, number)
+                continue
+            self.finish()
+            if line == "currency" or line.startswith("currency "):
+                self.directive(line, number)
+            else:
+                self.header(line, number)
+        self.finish()
+        return self.journal
+
+    def directive(self, line: str, number: int) -> None:
+        parts = words(line)
+        if len(parts) != 3:
+            raise JournalError(number, "expected: currency CODE DECIMALS")
+        _, code, decimals = parts
+        if not valid_code(code):
+            raise JournalError(number, f"invalid currency code {code!r}")
+        if len(decimals) != 1 or decimals not in "0123456":
+            raise JournalError(number, "decimals must be a digit from 0 to 6")
+        if code in self.journal.decimals:
+            raise JournalError(number, f"currency {code} declared twice")
+        if code in self.used:
+            raise JournalError(number, f"currency {code} declared after its first use")
+        self.journal.decimals[code] = int(decimals)
+
+    def header(self, line: str, number: int) -> None:
+        date, rest = line[:10], line[10:]
+        if not valid_date(date):
+            raise JournalError(number, "expected a valid date YYYY-MM-DD")
+        if not rest.startswith(" "):
+            raise JournalError(number, "expected a space and a description after the date")
+        description = rest.strip(" ")
+        if not description:
+            raise JournalError(number, "missing description")
+        self.current = Transaction(number, date, description)
+
+    def posting(self, line: str, number: int) -> None:
+        if not line.startswith("  "):
+            raise JournalError(number, "postings must be indented by at least two spaces")
+        if self.current is None:
+            raise JournalError(number, "posting outside a transaction")
+        body = line.strip(" ")
+        cut = body.find("  ")
+        account, rest = (body, "") if cut < 0 else (body[:cut], body[cut:])
+        if not valid_account(account):
+            raise JournalError(number, f"invalid account name {account!r}")
+        parts = words(rest)
+        target: int | None = None
+        target_code = ""
+        if "=" in parts:
+            cut = parts.index("=")
+            parts, tail = parts[:cut], parts[cut + 1:]
+            if len(tail) != 2:
+                raise JournalError(number, "expected: = NUMBER CODE")
+            target_code = tail[1]
+            self.use(target_code, number)
+            target = parse_number(tail[0], self.decimals(target_code), signed=True)
+            if target is None:
+                raise JournalError(number, f"invalid balance {tail[0]!r} for {target_code}")
+            check_range(target, number)
+            if not parts:
+                self.current.postings.append(
+                    Posting(number, account, None, "", 0, "", target, target_code, True))
+                return
+        if not parts:
+            self.current.postings.append(Posting(number, account, None, "", 0, ""))
+            return
+        if len(parts) not in (2, 5) or (len(parts) == 5 and parts[2] != "@"):
+            raise JournalError(number,
+                               "expected: ACCOUNT  NUMBER CODE [@ PRICE CODE] [= NUMBER CODE]")
+        code = parts[1]
+        self.use(code, number)
+        amount = parse_number(parts[0], self.decimals(code), signed=True)
+        if amount is None:
+            raise JournalError(number, f"invalid amount {parts[0]!r} for {code}")
+        check_range(amount, number)
+        weight, weight_code = amount, code
+        if len(parts) == 5:
+            weight_code = parts[4]
+            self.use(weight_code, number)
+            if weight_code == code:
+                raise JournalError(number, "a price must be in another currency")
+            price = parse_number(parts[3], PRICE_DECIMALS, signed=False)
+            if price is None:
+                raise JournalError(number, f"invalid price {parts[3]!r}")
+            check_range(price, number)
+            shift = self.decimals(code) + PRICE_DECIMALS - self.decimals(weight_code)
+            weight = check_range(round_half_even(amount * price, power_of_ten(shift)), number)
+        self.current.postings.append(Posting(number, account, amount, code, weight, weight_code,
+                                             target, target_code))
+
+    def finish(self) -> None:
+        txn, self.current = self.current, None
+        if txn is None:
+            return
+        line = txn.line
+        if len(txn.postings) < 2:
+            raise JournalError(line, "a transaction needs at least two postings")
+        missing = [p for p in txn.postings if p.amount is None and not p.assignment]
+        if len(missing) > 1:
+            raise JournalError(line, "more than one posting without an amount")
+        if missing:
+            later = txn.postings[txn.postings.index(missing[0]) + 1:]
+            if any(p.assignment and p.account == missing[0].account for p in later):
+                raise JournalError(line, "the posting without an amount comes before an "
+                                         "assignment to the same account")
+        self.assign(txn)
+        sums: dict[str, int] = {}
+        for p in txn.postings:
+            if p.amount is not None:
+                sums[p.weight_currency] = check_range(sums.get(p.weight_currency, 0) + p.weight,
+                                                      line)
+        if missing:
+            if len(sums) != 1:
+                raise JournalError(line, "cannot infer an amount: other postings use "
+                                         f"{len(sums)} currencies")
+            (code, total), = sums.items()
+            gap = missing[0]
+            gap.amount = gap.weight = -total
+            gap.currency = gap.weight_currency = code
+            sums[code] = 0
+        unbalanced = sorted(c for c, s in sums.items() if s != 0)
+        if unbalanced:
+            raise JournalError(line, f"transaction does not balance in {', '.join(unbalanced)}")
+        for p in txn.postings:
+            self.apply(p)
+        self.journal.transactions.append(txn)
+
+    def own_balance(self, account: str, code: str) -> int:
+        return self.journal.own.get(account, {}).get(code, 0)
+
+    def assign(self, txn: Transaction) -> None:
+        """Give every assignment posting its amount, in posting order."""
+        pending: dict[tuple[str, str], int] = {}
+        for p in txn.postings:
+            if p.assignment:
+                assert p.target is not None
+                key = (p.account, p.target_currency)
+                before = self.own_balance(*key)
+                p.amount = p.weight = check_range(p.target - before, p.line)
+                p.currency = p.weight_currency = p.target_currency
+            if p.amount is not None:
+                key = (p.account, p.currency)
+                pending[key] = pending.get(key, 0) + p.amount
+
+    def apply(self, posting: Posting) -> None:
+        assert posting.amount is not None
+        totals = self.journal.totals
+        segments = posting.account.split(":")
+        names = [""] + [":".join(segments[:i]) for i in range(1, len(segments) + 1)]
+        for name in names:
+            key = (name, posting.currency)
+            totals[key] = check_range(totals.get(key, 0) + posting.amount, posting.line)
+        own = self.journal.own.setdefault(posting.account, {})
+        own[posting.currency] = own.get(posting.currency, 0) + posting.amount
+        if posting.target is not None and not posting.assignment:
+            actual = own.get(posting.target_currency, 0)
+            if actual != posting.target:
+                decimals = self.decimals(posting.target_currency)
+                raise JournalError(posting.line, "balance assertion failed: expected "
+                                   f"{format_amount(posting.target, decimals)}, got "
+                                   f"{format_amount(actual, decimals)} {posting.target_currency}")
+
+
+def is_leap(year: int) -> bool:
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+def valid_date(text: str) -> bool:
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        return False
+    y, m, d = text[:4], text[5:7], text[8:]
+    if not (is_digits(y) and is_digits(m) and is_digits(d)):
+        return False
+    year, month, day = int(y), int(m), int(d)
+    if year < 1 or not 1 <= month <= 12:
+        return False
+    days = [31, 29 if is_leap(year) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+    return 1 <= day <= days
+
+
+# ---------------------------------------------------------------- reports
+
+def report_balance(journal: Journal, depth: int | None, prefix: str | None) -> list[str]:
+    rolled: dict[tuple[str, str], int] = {}
+    for account, balances in journal.own.items():
+        if prefix is not None and not matches(account, prefix):
+            continue
+        name = account if depth is None else ":".join(account.split(":")[:depth])
+        for code, value in balances.items():
+            rolled[(name, code)] = rolled.get((name, code), 0) + value
+    shown = sorted((key, value) for key, value in rolled.items() if value != 0)
+    out: list[str] = []
+    totals: dict[str, int] = {}
+    for (name, code), value in shown:
+        out.append(f"{name}  {format_amount(value, journal.decimals.get(code, 2))} {code}")
+        totals[code] = totals.get(code, 0) + value
+    for code in sorted(totals):
+        out.append(f"TOTAL  {format_amount(totals[code], journal.decimals.get(code, 2))} {code}")
+    return out
+
+
+def report_register(journal: Journal, prefix: str) -> list[str]:
+    out: list[str] = []
+    running: dict[str, int] = {}
+    for txn in journal.transactions:
+        for p in txn.postings:
+            if not matches(p.account, prefix):
+                continue
+            assert p.amount is not None
+            running[p.currency] = running.get(p.currency, 0) + p.amount
+            decimals = journal.decimals.get(p.currency, 2)
+            totals = ", ".join(f"{format_amount(running[c], journal.decimals.get(c, 2))} {c}"
+                               for c in sorted(running))
+            out.append(f"{txn.date} {txn.description} | {p.account} | "
+                       f"{format_amount(p.amount, decimals)} {p.currency} | {totals}")
+    return out
+
+
+# ---------------------------------------------------------------- command line
+
+@dataclass
+class Command:
+    name: str
+    path: str
+    depth: int | None = None
+    account: str | None = None
+
+
+def parse_args(argv: list[str]) -> Command:
+    if not argv:
+        raise UsageError("no command")
+    name, rest = argv[0], argv[1:]
+    if name == "check":
+        if len(rest) != 1:
+            raise UsageError("check takes FILE")
+        return Command(name, rest[0])
+    if name == "register":
+        if len(rest) != 2:
+            raise UsageError("register takes FILE ACCOUNT")
+        return Command(name, rest[0], account=rest[1])
+    if name != "balance":
+        raise UsageError(f"unknown command {name!r}")
+    if not rest:
+        raise UsageError("balance takes FILE")
+    command = Command(name, rest[0])
+    options = iter(rest[1:])
+    seen_depth = False
+    for arg in options:
+        if arg == "--depth":
+            value = next(options, None)
+            if seen_depth or value is None or not is_digits(value) or int(value) < 1:
+                raise UsageError("--depth needs a whole number of at least 1, once")
+            seen_depth = True
+            command.depth = int(value)
+        elif arg.startswith("-"):
+            raise UsageError(f"unknown option {arg!r}")
+        elif command.account is not None:
+            raise UsageError("balance takes at most one ACCOUNT")
+        else:
+            command.account = arg
+    return command
+
+
+def load(path: str) -> list[str]:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        print(f"error: cannot read {path}: {exc.strerror}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        return split_lines(data.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise JournalError(data[:exc.start].count(b"\n") + 1, "invalid UTF-8") from None
+
+
+def main(argv: list[str]) -> int:
+    try:
+        command = parse_args(argv)
+    except UsageError as exc:
+        print(f"{USAGE}\n({exc})", file=sys.stderr)
+        return 2
+    try:
+        journal = Parser().parse(load(command.path))
+    except JournalError as exc:
+        print(f"error: line {exc.line}: {exc.message}", file=sys.stderr)
+        return 1
+    if command.name == "check":
+        count = len(journal.transactions)
+        lines = [f"ok: {count} transaction{'' if count == 1 else 's'}"]
+    elif command.name == "balance":
+        lines = report_balance(journal, command.depth, command.account)
+    else:
+        assert command.account is not None
+        lines = report_register(journal, command.account)
+    sys.stdout.write("".join(line + "\n" for line in lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

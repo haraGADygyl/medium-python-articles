@@ -1,0 +1,695 @@
+"""ember: reference interpreter for spec2/README.md (integers and strings)."""
+
+from __future__ import annotations
+
+import sys
+import threading
+from dataclasses import dataclass
+from typing import Callable
+
+INT_MIN = -(1 << 63)
+INT_MAX = (1 << 63) - 1
+MAX_DEPTH = 10_000
+MAX_STRING = 1_000_000
+KEYWORDS = frozenset({"let", "fn", "print", "if", "then", "else", "and", "or", "not"})
+SYMBOLS = ("**", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ",")
+COMPARISONS = frozenset({"==", "!=", "<", "<=", ">", ">="})
+ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+
+
+class EmberError(Exception):
+    def __init__(self, line: int, col: int, message: str) -> None:
+        super().__init__(message)
+        self.line = line
+        self.col = col
+        self.message = message
+
+
+# ---------------------------------------------------------------- lexer
+
+
+@dataclass(frozen=True, slots=True)
+class Token:
+    # kind: "int", "str" (text is the decoded value), "name", "kw", "sym", "end",
+    # or "bad" (text is the error message)
+    kind: str
+    text: str
+    line: int
+    col: int
+
+
+def is_name_start(ch: str) -> bool:
+    return ch == "_" or ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def is_name_char(ch: str) -> bool:
+    return is_name_start(ch) or ("0" <= ch <= "9")
+
+
+def read_string(text: str, start: int, line: int) -> tuple[Token, int]:
+    """Read the literal whose opening quote is text[start]; return it and the index after it."""
+    chars: list[str] = []
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            return Token("str", "".join(chars), line, start + 1), i + 1
+        if ch == "\\":
+            escaped = ESCAPES.get(text[i + 1]) if i + 1 < len(text) else None
+            if escaped is None:
+                return Token("bad", "invalid escape", line, i + 1), len(text)
+            chars.append(escaped)
+            i += 2
+        else:
+            chars.append(ch)
+            i += 1
+    return Token("bad", "unterminated string", line, start + 1), len(text)
+
+
+def tokenize_line(text: str, line: int) -> list[Token]:
+    """Tokens of one line, ending with an "end" token, or with a "bad" token at a lexical error."""
+    tokens: list[Token] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        col = i + 1
+        if ch in " \t":
+            i += 1
+        elif ch == "#":
+            break
+        elif ch == '"':
+            tok, i = read_string(text, i, line)
+            tokens.append(tok)
+            if tok.kind == "bad":
+                return tokens
+        elif "0" <= ch <= "9":
+            start = i
+            while i < len(text) and "0" <= text[i] <= "9":
+                i += 1
+            tokens.append(Token("int", text[start:i], line, col))
+        elif is_name_start(ch):
+            start = i
+            while i < len(text) and is_name_char(text[i]):
+                i += 1
+            word = text[start:i]
+            tokens.append(Token("kw" if word in KEYWORDS else "name", word, line, col))
+        else:
+            symbol = next((s for s in SYMBOLS if text.startswith(s, i)), None)
+            if symbol is None:
+                tokens.append(Token("bad", f"unexpected character {ch!r}", line, col))
+                return tokens
+            tokens.append(Token("sym", symbol, line, col))
+            i += len(symbol)
+    tokens.append(Token("end", "", line, i + 1))
+    return tokens
+
+
+# ---------------------------------------------------------------- values and runtime
+
+Value = int | str
+
+
+@dataclass(slots=True)
+class UserFunction:
+    name: str
+    params: list[str]
+    body: Node
+
+
+@dataclass(slots=True)
+class Builtin:
+    name: str
+    min_args: int
+    max_args: int | None
+    apply: Callable[[list[Value], Token], Value]
+
+
+Binding = Value | UserFunction
+Locals = dict[str, Value] | None
+
+
+class Runtime:
+    def __init__(self) -> None:
+        self.globals: dict[str, Binding] = {}
+        self.depth = 0
+
+
+def fail(tok: Token, message: str) -> EmberError:
+    return EmberError(tok.line, tok.col, message)
+
+
+def checked(value: int, tok: Token) -> int:
+    if not INT_MIN <= value <= INT_MAX:
+        raise fail(tok, "integer overflow")
+    return value
+
+
+def integer(value: Value, tok: Token) -> int:
+    if not isinstance(value, int):
+        raise fail(tok, "type error")
+    return value
+
+
+def show(value: Value) -> str:
+    return value if isinstance(value, str) else str(value)
+
+
+def builtin_abs(args: list[Value], tok: Token) -> Value:
+    return checked(abs(integer(args[0], tok)), tok)
+
+
+def builtin_min(args: list[Value], tok: Token) -> Value:
+    return min(integer(arg, tok) for arg in args)
+
+
+def builtin_max(args: list[Value], tok: Token) -> Value:
+    return max(integer(arg, tok) for arg in args)
+
+
+def builtin_gcd(args: list[Value], tok: Token) -> Value:
+    a, b = abs(integer(args[0], tok)), abs(integer(args[1], tok))
+    while b:
+        a, b = b, a % b
+    return checked(a, tok)
+
+
+def builtin_len(args: list[Value], tok: Token) -> Value:
+    value = args[0]
+    if not isinstance(value, str):
+        raise fail(tok, "type error")
+    return len(value)
+
+
+def builtin_str(args: list[Value], tok: Token) -> Value:
+    return show(args[0])
+
+
+def builtin_int(args: list[Value], tok: Token) -> Value:
+    value = args[0]
+    if isinstance(value, int):
+        return value
+    digits = value[1:] if value[:1] in ("+", "-") else value
+    if not digits or any(not "0" <= ch <= "9" for ch in digits):
+        raise fail(tok, f"invalid integer {value!r}")
+    number = int(value)
+    if not INT_MIN <= number <= INT_MAX:
+        raise fail(tok, f"invalid integer {value!r}")
+    return number
+
+
+BUILTINS: dict[str, Builtin] = {
+    "abs": Builtin("abs", 1, 1, builtin_abs),
+    "min": Builtin("min", 1, None, builtin_min),
+    "max": Builtin("max", 1, None, builtin_max),
+    "gcd": Builtin("gcd", 2, 2, builtin_gcd),
+    "len": Builtin("len", 1, 1, builtin_len),
+    "str": Builtin("str", 1, 1, builtin_str),
+    "int": Builtin("int", 1, 1, builtin_int),
+}
+
+
+def truncating_divmod(a: int, b: int) -> tuple[int, int]:
+    quotient = abs(a) // abs(b)
+    if (a < 0) != (b < 0):
+        quotient = -quotient
+    return quotient, a - b * quotient
+
+
+def power(base: int, exponent: int) -> int | None:
+    """base ** exponent for exponent >= 0, or None when the result overflows."""
+    if base in (0, 1):
+        return 1 if exponent == 0 else base
+    if base == -1:
+        return 1 if exponent % 2 == 0 else -1
+    if exponent >= 64:  # |base| >= 2, so the result has at least 64 bits
+        return None
+    result: int = base**exponent
+    return result if INT_MIN <= result <= INT_MAX else None
+
+
+def repeat(text: str, count: int, tok: Token) -> str:
+    if count < 0:
+        raise fail(tok, "negative repeat count")
+    if text and count > MAX_STRING // len(text):
+        raise fail(tok, "string too long")
+    return text * count
+
+
+def ordering(op: str, less: bool, equal: bool) -> int:
+    if op == "<":
+        return int(less)
+    if op == "<=":
+        return int(less or equal)
+    if op == ">":
+        return int(not less and not equal)
+    return int(not less)
+
+
+def condition(value: Value, tok: Token) -> bool:
+    """A condition must be an integer; any non-zero integer is true."""
+    return integer(value, tok) != 0
+
+
+# ---------------------------------------------------------------- syntax tree
+
+
+class Node:
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        raise NotImplementedError
+
+
+@dataclass(slots=True)
+class Literal(Node):
+    value: Value
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        return self.value
+
+
+@dataclass(slots=True)
+class Name(Node):
+    tok: Token
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        name = self.tok.text
+        if local is not None and name in local:
+            return local[name]
+        value = rt.globals.get(name)
+        if isinstance(value, (int, str)):
+            return value
+        if value is None and name not in BUILTINS:
+            raise fail(self.tok, f"undefined name {name}")
+        raise fail(self.tok, f"{name} is a function, not a value")
+
+
+@dataclass(slots=True)
+class Call(Node):
+    tok: Token
+    args: list[Node]
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        tok = self.tok
+        name = tok.text
+        target: Binding | Builtin | None
+        if local is not None and name in local:
+            target = local[name]
+        else:
+            target = rt.globals.get(name)
+            if target is None:
+                target = BUILTINS.get(name)
+        if target is None:
+            raise fail(tok, f"undefined name {name}")
+        if isinstance(target, (int, str)):
+            raise fail(tok, f"{name} is not a function")
+        args = [arg.eval(rt, local) for arg in self.args]
+        if isinstance(target, Builtin):
+            if len(args) < target.min_args or (
+                target.max_args is not None and len(args) > target.max_args
+            ):
+                raise fail(tok, f"wrong number of arguments to {name}")
+            return target.apply(args, tok)
+        if len(args) != len(target.params):
+            raise fail(tok, f"wrong number of arguments to {name}")
+        if rt.depth >= MAX_DEPTH:
+            raise fail(tok, "recursion limit")
+        rt.depth += 1
+        result = target.body.eval(rt, dict(zip(target.params, args)))
+        rt.depth -= 1
+        return result
+
+
+@dataclass(slots=True)
+class Negate(Node):
+    tok: Token
+    operand: Node
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        return checked(-integer(self.operand.eval(rt, local), self.tok), self.tok)
+
+
+@dataclass(slots=True)
+class Binary(Node):
+    tok: Token
+    left: Node
+    right: Node
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        a = self.left.eval(rt, local)
+        b = self.right.eval(rt, local)
+        tok = self.tok
+        op = tok.text
+        if op == "==":
+            return int(type(a) is type(b) and a == b)
+        if op == "!=":
+            return int(type(a) is not type(b) or a != b)
+        if isinstance(a, int) and isinstance(b, int):
+            return integer_operation(op, a, b, tok)
+        return string_operation(op, a, b, tok)
+
+
+def integer_operation(op: str, a: int, b: int, tok: Token) -> int:
+    if op == "+":
+        return checked(a + b, tok)
+    if op == "-":
+        return checked(a - b, tok)
+    if op == "*":
+        return checked(a * b, tok)
+    if op == "/" or op == "%":
+        if b == 0:
+            raise fail(tok, "division by zero")
+        quotient, remainder = truncating_divmod(a, b)
+        return checked(quotient, tok) if op == "/" else remainder
+    if op == "**":
+        if b < 0:
+            raise fail(tok, "negative exponent")
+        result = power(a, b)
+        if result is None:
+            raise fail(tok, "integer overflow")
+        return result
+    return ordering(op, a < b, a == b)
+
+
+def string_operation(op: str, a: Value, b: Value, tok: Token) -> Value:
+    """An operator other than == and != with at least one string operand."""
+    if op == "+" and isinstance(a, str) and isinstance(b, str):
+        if len(a) + len(b) > MAX_STRING:
+            raise fail(tok, "string too long")
+        return a + b
+    if op == "*" and isinstance(a, str) and isinstance(b, int):
+        return repeat(a, b, tok)
+    if op == "*" and isinstance(a, int) and isinstance(b, str):
+        return repeat(b, a, tok)
+    if op in COMPARISONS and isinstance(a, str) and isinstance(b, str):
+        return ordering(op, a < b, a == b)
+    raise fail(tok, "type error")
+
+
+@dataclass(slots=True)
+class And(Node):
+    tok: Token
+    left: Node
+    right: Node
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        if not condition(self.left.eval(rt, local), self.tok):
+            return 0
+        return int(condition(self.right.eval(rt, local), self.tok))
+
+
+@dataclass(slots=True)
+class Or(Node):
+    tok: Token
+    left: Node
+    right: Node
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        if condition(self.left.eval(rt, local), self.tok):
+            return 1
+        return int(condition(self.right.eval(rt, local), self.tok))
+
+
+@dataclass(slots=True)
+class Not(Node):
+    tok: Token
+    operand: Node
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        return int(not condition(self.operand.eval(rt, local), self.tok))
+
+
+@dataclass(slots=True)
+class If(Node):
+    tok: Token
+    test: Node
+    then: Node
+    otherwise: Node
+
+    def eval(self, rt: Runtime, local: Locals) -> Value:
+        if condition(self.test.eval(rt, local), self.tok):
+            return self.then.eval(rt, local)
+        return self.otherwise.eval(rt, local)
+
+
+# ---------------------------------------------------------------- statements
+
+
+@dataclass(slots=True)
+class Let:
+    name: str
+    expr: Node
+
+
+@dataclass(slots=True)
+class FnDef:
+    name: str
+    params: list[str]
+    body: Node
+
+
+@dataclass(slots=True)
+class Print:
+    exprs: list[Node]
+
+
+Statement = Let | FnDef | Print
+
+
+# ---------------------------------------------------------------- parser
+
+
+class Parser:
+    def __init__(self, tokens: list[Token]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self) -> Token:
+        tok = self.tokens[self.pos]
+        if tok.kind == "bad":
+            raise fail(tok, tok.text)
+        return tok
+
+    def advance(self) -> Token:
+        tok = self.peek()
+        self.pos += 1
+        return tok
+
+    def at(self, kind: str, text: str | None = None) -> bool:
+        tok = self.peek()
+        return tok.kind == kind and (text is None or tok.text == text)
+
+    def error(self, message: str) -> EmberError:
+        return fail(self.peek(), message)
+
+    def expect(self, kind: str, text: str, what: str) -> Token:
+        if not self.at(kind, text):
+            raise self.error(f"expected {what}")
+        return self.advance()
+
+    def binding_name(self) -> str:
+        tok = self.peek()
+        if tok.kind != "name":
+            raise self.error("expected a name")
+        if tok.text in BUILTINS:
+            raise self.error(f"cannot rebind built-in {tok.text}")
+        self.advance()
+        return tok.text
+
+    def line(self) -> Statement | None:
+        if self.at("end"):
+            return None
+        statement: Statement
+        if self.at("kw", "let"):
+            self.advance()
+            name = self.binding_name()
+            self.expect("sym", "=", "'='")
+            statement = Let(name, self.expr())
+        elif self.at("kw", "fn"):
+            self.advance()
+            name = self.binding_name()
+            self.expect("sym", "(", "'('")
+            params: list[str] = []
+            if not self.at("sym", ")"):
+                while True:
+                    tok = self.peek()
+                    param = self.binding_name()
+                    if param in params:
+                        raise fail(tok, f"duplicate parameter {param}")
+                    params.append(param)
+                    if not self.at("sym", ","):
+                        break
+                    self.advance()
+            self.expect("sym", ")", "')'")
+            self.expect("sym", "=", "'='")
+            statement = FnDef(name, params, self.expr())
+        elif self.at("kw", "print"):
+            self.advance()
+            exprs = [self.expr()]
+            while self.at("sym", ","):
+                self.advance()
+                exprs.append(self.expr())
+            statement = Print(exprs)
+        else:
+            raise self.error("expected let, fn or print")
+        if not self.at("end"):
+            raise self.error("expected end of line")
+        return statement
+
+    def expr(self) -> Node:
+        if self.at("kw", "if"):
+            tok = self.advance()
+            test = self.expr()
+            self.expect("kw", "then", "'then'")
+            then = self.expr()
+            self.expect("kw", "else", "'else'")
+            return If(tok, test, then, self.expr())
+        return self.or_expr()
+
+    def or_expr(self) -> Node:
+        left = self.and_expr()
+        while self.at("kw", "or"):
+            tok = self.advance()
+            left = Or(tok, left, self.and_expr())
+        return left
+
+    def and_expr(self) -> Node:
+        left = self.not_expr()
+        while self.at("kw", "and"):
+            tok = self.advance()
+            left = And(tok, left, self.not_expr())
+        return left
+
+    def not_expr(self) -> Node:
+        if self.at("kw", "not"):
+            tok = self.advance()
+            return Not(tok, self.not_expr())
+        return self.compare()
+
+    def compare(self) -> Node:
+        left = self.sum()
+        tok = self.peek()
+        if tok.kind == "sym" and tok.text in COMPARISONS:
+            self.advance()
+            return Binary(tok, left, self.sum())
+        return left
+
+    def sum(self) -> Node:
+        left = self.product()
+        while self.at("sym", "+") or self.at("sym", "-"):
+            tok = self.advance()
+            left = Binary(tok, left, self.product())
+        return left
+
+    def product(self) -> Node:
+        left = self.unary()
+        while self.at("sym", "*") or self.at("sym", "/") or self.at("sym", "%"):
+            tok = self.advance()
+            left = Binary(tok, left, self.unary())
+        return left
+
+    def unary(self) -> Node:
+        if self.at("sym", "-"):
+            tok = self.advance()
+            return Negate(tok, self.unary())
+        return self.power()
+
+    def power(self) -> Node:
+        base = self.atom()
+        if self.at("sym", "**"):
+            tok = self.advance()
+            return Binary(tok, base, self.unary())
+        return base
+
+    def atom(self) -> Node:
+        tok = self.peek()
+        if tok.kind == "int":
+            self.advance()
+            value = int(tok.text)
+            if value > INT_MAX:
+                raise fail(tok, "integer literal too large")
+            return Literal(value)
+        if tok.kind == "str":
+            self.advance()
+            return Literal(tok.text)
+        if tok.kind == "name":
+            self.advance()
+            if not self.at("sym", "("):
+                return Name(tok)
+            self.advance()
+            args: list[Node] = []
+            if not self.at("sym", ")"):
+                args.append(self.expr())
+                while self.at("sym", ","):
+                    self.advance()
+                    args.append(self.expr())
+            self.expect("sym", ")", "')'")
+            return Call(tok, args)
+        if self.at("sym", "("):
+            self.advance()
+            inner = self.expr()
+            self.expect("sym", ")", "')'")
+            return inner
+        raise self.error("expected an expression")
+
+
+def parse_program(source: str) -> list[Statement]:
+    statements: list[Statement] = []
+    for number, text in enumerate(source.split("\n"), start=1):
+        if text.endswith("\r"):
+            text = text[:-1]
+        statement = Parser(tokenize_line(text, number)).line()
+        if statement is not None:
+            statements.append(statement)
+    return statements
+
+
+# ---------------------------------------------------------------- driver
+
+
+def execute(statements: list[Statement], out: Callable[[str], object]) -> None:
+    rt = Runtime()
+    for statement in statements:
+        if isinstance(statement, Let):
+            rt.globals[statement.name] = statement.expr.eval(rt, None)
+        elif isinstance(statement, FnDef):
+            rt.globals[statement.name] = UserFunction(
+                statement.name, statement.params, statement.body
+            )
+        else:
+            values = [show(expr.eval(rt, None)) for expr in statement.exprs]
+            out(" ".join(values) + "\n")
+
+
+def run(args: list[str]) -> int:
+    if len(args) != 1:
+        sys.stderr.write("error: usage: ember FILE\n")
+        return 1
+    try:
+        with open(args[0], "rb") as handle:
+            source = handle.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write(f"error: cannot read {args[0]}: {exc}\n")
+        return 1
+    stdout = sys.stdout.buffer
+    try:
+        execute(parse_program(source), lambda text: stdout.write(text.encode("utf-8")))
+    except EmberError as exc:
+        stdout.flush()
+        sys.stderr.write(f"error: {exc.line}:{exc.col}: {exc.message}\n")
+        return 1
+    stdout.flush()
+    return 0
+
+
+def main() -> None:
+    # Deep Ember recursion becomes deep recursion here: raise both limits and use a big stack.
+    sys.setrecursionlimit(1_000_000)
+    threading.stack_size(512 * 1024 * 1024)
+    status: list[int] = []
+    worker = threading.Thread(target=lambda: status.append(run(sys.argv[1:])))
+    worker.start()
+    worker.join()
+    sys.exit(status[0] if status else 1)
+
+
+if __name__ == "__main__":
+    main()
