@@ -84,7 +84,8 @@ a wrong word in place of `EX` is a bad argument), then a problem with the stored
 Integer arguments and integer values share one syntax: an optional `-`, then one or more ASCII
 digits `0`-`9`, with no leading zero unless the whole text is `0`. `-0`, `+5`, `007`, ` 5`,
 `5 `, `1_000` and the empty string are not integers. The number must also lie in the signed
-64-bit range, -9223372036854775808 to 9223372036854775807; text outside it is not an integer.
+64-bit range, -9223372036854775808 to 9223372036854775807; text outside it is not an integer. Wherever an argument must be an integer (an index, a count, a time, a delta), text that is
+not one answers `ERR not an integer`; range rules such as "at least 0" are checked after that.
 
 ## The clock and expiry
 
@@ -273,7 +274,7 @@ missing key becomes a new list with no expiry; an existing list keeps its expiry
 
 **`LPOP key`** removes the first element and answers it in quoted form, or `(nil)` if the key
 does not exist. **`LPOP key count`** removes up to `count` elements from the head (`count` is an
-integer of at least 0, else `ERR invalid count`) and answers `(list) N` followed by the removed
+integer, else `ERR not an integer`, of at least 0, else `ERR invalid count`) and answers `(list) N` followed by the removed
 elements in the order they were removed; a missing key answers `(list) 0`. **`RPOP`** does the
 same from the tail, so `RPOP key 2` on the list `a b c` answers `"c"` then `"b"`.
 

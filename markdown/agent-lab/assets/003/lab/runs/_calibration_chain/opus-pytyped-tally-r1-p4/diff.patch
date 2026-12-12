@@ -1,0 +1,422 @@
+ tally/cli.py        |  32 ++++++++--------
+ tally/journal.py    | 104 ++++++++++++++++++++++++++++++++++++++++++++++------
+ tally/reports.py    |   4 ++
+ tally/source.py     |  40 ++++++++++++++++++++
+ tests/test_tally.py |  75 ++++++++++++++++++++++++++++++++++++-
+ 5 files changed, 228 insertions(+), 27 deletions(-)
+
+diff --git a/tally/cli.py b/tally/cli.py
+index c0fe7f3..e9d13a5 100644
+--- a/tally/cli.py
++++ b/tally/cli.py
+@@ -4,12 +4,12 @@ import re
+ import sys
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+-from pathlib import Path
+-from typing import Final
++from typing import Final, TextIO
+ 
+ from tally import reports
+ from tally.journal import Journal, JournalError, is_key, parse_journal
+ from tally.reports import Filter, Selection
++from tally.source import read_main
+ 
+ type Report = Callable[[Journal], list[str]]
+ 
+@@ -18,6 +18,7 @@ USAGE: Final = (
+     " | tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT]"
+     " | tally register FILE ACCOUNT [--where FILTER]..."
+     " | tally meta FILE KEY [--where FILTER]... [ACCOUNT]"
++    " | tally files FILE"
+ )
+ 
+ _DEPTH: Final = re.compile(r"0*([1-9][0-9]*)")
+@@ -52,6 +53,8 @@ def parse_args(args: Sequence[str]) -> Command:
+             return Command(file, _register(_parse_options(rest)))
+         case ["meta", file, *rest]:
+             return Command(file, _meta(_parse_options(rest)))
++        case ["files", file]:
++            return Command(file, reports.files)
+         case _:
+             raise UsageError
+ 
+@@ -131,23 +134,22 @@ def run(args: Sequence[str]) -> int:
+         print(USAGE, file=sys.stderr)
+         return 2
+     try:
+-        data = Path(command.file).read_bytes() if command.file else None
++        source = read_main(command.file)
+     except OSError as error:
+-        return _cannot_read(command.file, error.strerror or "unknown error")
+-    if data is None:  # Path("") would mean the current directory
+-        return _cannot_read("''", "empty file name")
++        name = command.file or "''"
++        _write(sys.stderr, f"error: cannot read {name}: {error.strerror or error}\n")
++        return 2
+     try:
+-        journal = parse_journal(data)
++        journal = parse_journal(source)
+     except JournalError as error:
+-        print(f"error: {error}", file=sys.stderr)
++        _write(sys.stderr, f"error: {error}\n")
+         return 1
+-    # Bytes, so that neither the locale nor newline translation alters the report.
+-    output = "".join(f"{line}\n" for line in command.report(journal))
+-    sys.stdout.buffer.write(output.encode("utf-8"))
+-    sys.stdout.buffer.flush()
++    _write(sys.stdout, "".join(f"{line}\n" for line in command.report(journal)))
+     return 0
+ 
+ 
+-def _cannot_read(file: str, reason: str) -> int:
+-    print(f"error: cannot read {file}: {reason}", file=sys.stderr)
+-    return 2
++def _write(stream: TextIO, text: str) -> None:
++    # Bytes, so that neither the locale nor newline translation alters the text;
++    # surrogates stand for the undecodable bytes of a file name.
++    stream.buffer.write(text.encode("utf-8", "surrogateescape"))
++    stream.buffer.flush()
+diff --git a/tally/journal.py b/tally/journal.py
+index 8a183c8..b67a55a 100644
+--- a/tally/journal.py
++++ b/tally/journal.py
+@@ -2,7 +2,7 @@
+ 
+ import re
+ from collections import defaultdict
+-from collections.abc import Iterator, Mapping
++from collections.abc import Iterator, Mapping, Set
+ from dataclasses import dataclass, field
+ from datetime import date
+ from typing import Final
+@@ -15,6 +15,7 @@ from tally.money import (
+     parse_number,
+     parse_price,
+ )
++from tally.source import Source
+ 
+ DEFAULT_DECIMALS: Final = 2
+ 
+@@ -26,10 +27,16 @@ _KEY: Final = re.compile(r"[a-z][a-z0-9-]*")
+ 
+ 
+ class JournalError(Exception):
+-    """The first error of a journal, at a 1-based line number."""
++    """The first error of a journal, at a 1-based line number.
+ 
+-    def __init__(self, line: int, message: str) -> None:
+-        super().__init__(f"line {line}: {message}")
++    The path is only given for a line of an included file.
++    """
++
++    def __init__(self, line: int, message: str, path: str | None = None) -> None:
++        prefix = "" if path is None else f"{path}: "
++        super().__init__(f"{prefix}line {line}: {message}")
++        self.line = line
++        self.message = message
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -54,8 +61,17 @@ class Transaction:
+     postings: tuple[Posting, ...]
+ 
+ 
++@dataclass(slots=True)
++class JournalFile:
++    """A file of the journal, under the path it was first read by."""
++
++    path: str
++    transactions: int = 0  # counting every time the file was read
++
++
+ @dataclass(slots=True)
+ class Journal:
++    files: list[JournalFile] = field(default_factory=list)  # in order of first read
+     transactions: list[Transaction] = field(default_factory=list)
+     declared: dict[str, int] = field(default_factory=dict)
+ 
+@@ -100,15 +116,70 @@ class _Open:
+     drafts: list[_Draft] = field(default_factory=list)
+ 
+ 
+-def parse_journal(data: bytes) -> Journal:
+-    """Validate a whole file, raising JournalError at its first error."""
++@dataclass(frozen=True, slots=True)
++class _Reading:
++    """A file that is being read; lines holds what is left of it."""
++
++    source: Source
++    file: JournalFile
++    lines: Iterator[tuple[int, bytes]]
++
++
++def parse_journal(main: Source) -> Journal:
++    """Validate a main file and all it includes, raising JournalError at the first error."""
+     parser = _Parser()
+-    for number, raw in enumerate(_split_lines(data), start=1):
+-        parser.feed(number, raw)
+-    parser.finish_transaction()
++    files: dict[tuple[int, int], JournalFile] = {}
++
++    def start(source: Source) -> _Reading:
++        file = files.setdefault(source.identity, JournalFile(source.path))
++        return _Reading(source, file, enumerate(_split_lines(source.data), start=1))
++
++    # An explicit stack, because includes may nest deeper than Python recurses.
++    stack = [start(main)]
++    active = {main.identity}
++    while stack:
++        current = stack[-1]
++        try:
++            included = _read_until_include(parser, current, active)
++        except JournalError as error:
++            if len(stack) == 1:
++                raise
++            raise JournalError(error.line, error.message, current.file.path) from None
++        if included is None:
++            active.remove(current.source.identity)
++            stack.pop()
++        else:
++            active.add(included.identity)
++            stack.append(start(included))
++    parser.journal.files.extend(files.values())
+     return parser.journal
+ 
+ 
++def _read_until_include(
++    parser: "_Parser", reading: _Reading, active: Set[tuple[int, int]]
++) -> Source | None:
++    """Parse up to the next include and return its file, or None at the end."""
++    before = len(parser.journal.transactions)
++    included: Source | None = None
++    for number, raw in reading.lines:
++        path = parser.feed(number, raw)
++        if path is None:
++            continue
++        try:
++            included = reading.source.include(path)
++        except OSError as error:
++            reason = error.strerror or str(error)
++            raise JournalError(number, f"cannot read {path}: {reason}") from None
++        if included.identity in active:
++            raise JournalError(number, f"{path} is already being read")
++        break
++    else:
++        parser.finish_transaction()
++    # No transaction spans two files, so all the new ones are from this file.
++    reading.file.transactions += len(parser.journal.transactions) - before
++    return included
++
++
+ def _split_lines(data: bytes) -> Iterator[bytes]:
+     *terminated, last = data.split(b"\n")
+     for raw in terminated:
+@@ -144,7 +215,8 @@ class _Parser:
+         self._own_balances: defaultdict[tuple[str, str], int] = defaultdict(int)
+         self._totals: defaultdict[str, int] = defaultdict(int)
+ 
+-    def feed(self, number: int, raw: bytes) -> None:
++    def feed(self, number: int, raw: bytes) -> str | None:
++        """Parse one line; return the PATH if it is an include directive."""
+         # Undecodable bytes must not hide an error in the transaction that this
+         # line ends, so they are only reported once the line itself is checked.
+         line = raw.decode("utf-8", "surrogateescape")
+@@ -158,7 +230,7 @@ class _Parser:
+         except UnicodeDecodeError:
+             raise JournalError(number, "invalid UTF-8") from None
+         if is_ignored:
+-            return
++            return None
+         try:
+             if is_indented:
+                 word, _, rest = content.partition(" ")
+@@ -168,10 +240,13 @@ class _Parser:
+                     self._posting(number, line)
+             elif line == "currency" or line.startswith("currency "):
+                 self._currency(number, line)
++            elif line == "include" or line.startswith("include "):
++                return _include_path(number, line)
+             else:
+                 self._open = self._header(number, line)
+         except MoneyError as error:
+             raise JournalError(number, str(error)) from None
++        return None
+ 
+     def _currency(self, number: int, line: str) -> None:
+         words = _words(line)
+@@ -341,6 +416,13 @@ class _Parser:
+             )
+ 
+ 
++def _include_path(number: int, line: str) -> str:
++    path = line.removeprefix("include").strip(" ")
++    if not path:
++        raise JournalError(number, "expected 'include PATH'")
++    return path
++
++
+ def _check_shape(current: _Open) -> None:
+     """Check how many postings there are and which one may omit its amount."""
+     if len(current.drafts) < 2:
+diff --git a/tally/reports.py b/tally/reports.py
+index b557eaa..4ff29ed 100644
+--- a/tally/reports.py
++++ b/tally/reports.py
+@@ -48,6 +48,10 @@ def check(journal: Journal) -> list[str]:
+     return [f"ok: {count} transaction{'' if count == 1 else 's'}"]
+ 
+ 
++def files(journal: Journal) -> list[str]:
++    return [f"{file.path}  {file.transactions}" for file in journal.files]
++
++
+ def balance(journal: Journal, selection: Selection, depth: int | None) -> list[str]:
+     balances: defaultdict[tuple[str, str], int] = defaultdict(int)
+     for _, posting in selection.postings(journal):
+diff --git a/tally/source.py b/tally/source.py
+new file mode 100644
+index 0000000..3cbf16f
+--- /dev/null
++++ b/tally/source.py
+@@ -0,0 +1,40 @@
++"""Read the files of a journal and name them relative to the main one."""
++
++import os
++from dataclasses import dataclass
++
++
++@dataclass(frozen=True, slots=True)
++class Source:
++    """The contents of one file, as reached through one path."""
++
++    path: str  # relative to the main file's directory, normalized; for display only
++    root: str  # absolute directory of the main file
++    directory: str  # real directory that this file's relative includes start from
++    identity: tuple[int, int]  # equal for every path that leads to the same file
++    data: bytes
++
++    def include(self, path: str) -> "Source":
++        """Read the file that an include directive in this one names."""
++        if os.path.isabs(path):
++            shown = os.path.relpath(path, self.root)
++        else:
++            shown = os.path.normpath(os.path.join(os.path.dirname(self.path), path))
++        # Opened as written: only the file system knows where `link/..` leads.
++        return _read(os.path.join(self.directory, path), shown, self.root)
++
++
++def read_main(file: str) -> Source:
++    """Read the file named on the command line."""
++    return _read(file, os.path.basename(file), os.path.abspath(os.path.dirname(file)))
++
++
++def _read(location: str, shown: str, root: str) -> Source:
++    try:
++        with open(location, "rb") as stream:
++            status = os.fstat(stream.fileno())
++            data = stream.read()
++    except ValueError as error:  # a NUL, or a character no file name can have
++        raise OSError(str(error)) from None
++    directory = os.path.realpath(os.path.dirname(location))
++    return Source(shown, root, directory, (status.st_dev, status.st_ino), data)
+diff --git a/tests/test_tally.py b/tests/test_tally.py
+index 69d404a..a0e4239 100644
+--- a/tests/test_tally.py
++++ b/tests/test_tally.py
+@@ -16,7 +16,9 @@ T = "2026-01-01 T\n"
+ def tally(args: list[str], files: dict[str, bytes]) -> tuple[int, str, str]:
+     with tempfile.TemporaryDirectory() as folder:
+         for name, data in files.items():
+-            (Path(folder) / name).write_bytes(data)
++            path = Path(folder) / name
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_bytes(data)
+         done = subprocess.run(
+             [sys.executable, str(ROOT / "main.py"), *args],
+             cwd=folder,
+@@ -69,6 +71,8 @@ class TallyTest(unittest.TestCase):
+             ["register", "j", "--where", "a"],
+             ["register", "j", "a", "--depth", "1"],
+             ["register", "j", "a", "--where"],
++            ["files"],
++            ["files", "j", "a"],
+             ["meta", "j"],
+             ["meta", "j", "a", "b", "c"],
+             ["meta", "j", "a", "-b"],
+@@ -310,6 +314,75 @@ class TallyTest(unittest.TestCase):
+         self.ok(text, "t  1\n", "meta", "--where", "l", "k", "a")
+         self.ok(text, "", "meta", "zz")
+ 
++    def included(self, expected: str, files: dict[str, str], *args: str) -> None:
++        data = {name: text.encode() for name, text in files.items()}
++        with self.subTest(files=files if len(files) < 9 else ""):
++            code, out, err = tally(list(args or ("check", "m")), data)
++            if expected.startswith("error"):
++                self.assertEqual((code, out), (1, ""))
++                self.assertTrue(err.startswith(expected), err)
++                self.assertEqual(err.count("\n"), 1)
++            else:
++                self.assertEqual((code, out, err), (0, expected, ""))
++
++    def test_include_errors(self) -> None:
++        ok = T + "  a  1 EUR\n  b\n"
++        for path in ("", " ", "  ", " x", " s", " a/", " \0", "\ta", "s a", " s/a/../../a"):
++            self.included("error: line 2: ", {"m": f"\ninclude{path}\n", "a": "", "s/x": ""})
++        self.included("error: line 1: ", {"m": "include ./s/../m", "s/x": ""})
++        self.included(
++            "error: s/b: line 2: ",
++            {"m": "include s/a", "s/a": "include b", "s/b": "\ninclude ../s/a"},
++        )
++        # A transaction ends at the directive and at the end of the included file.
++        self.included("error: line 1: ", {"m": T + "  a  1 EUR\ninclude x\n"})
++        self.included("error: a: line 1: ", {"m": "include a\n  b\n", "a": T + "  a  1 EUR\n"})
++        self.included("error: line 2: ", {"m": "include a\n  b\n", "a": ok})
++        self.included("error: a: line 1: ", {"m": f"{ok}include a\n", "a": "  b\n"})
++        # Currencies span files, and a second reading declares them again.
++        self.included("error: a: line 1: ", {"m": "include a\ninclude a", "a": "currency JPY 0"})
++        self.included("error: a: line 1: ", {"m": f"{ok}include a", "a": "currency EUR 2"})
++        # The path of the first reading is the one shown.
++        self.included(
++            "error: a: line 2: ",
++            {"s/m": "include a\ninclude ../s/a", "s/a": "\ncurrency JPY 0"},
++            *("check", "s/m"),
++        )
++        self.included(
++            "error: ../o/b: line 1: ",
++            {"s/m": "include  .//x/../../o/a  ", "s/x/y": "", "o/a": "include b", "o/b": "x"},
++            *("check", "s/m"),
++        )
++
++    def test_include_files(self) -> None:
++        ok = T + "  a  1 EUR\n  b\n"
++        main = f"{ok}include s/é b\r\n{ok}include a\ninclude ./s/../s/é b\ninclude a"
++        self.included(
++            "m  2\ns/é b  2\na  4\n",
++            {"d/m": main, "d/s/é b": f"{ok}include ../a", "d/a": ok},
++            *("files", "./d/../d/m"),
++        )
++        chain = {f"a{n}": f"include a{n + 1}" for n in range(1500)}
++        self.included("ok: 1 transaction\n", {"m": "include a0", **chain, "a1500": ok})
++
++    def test_include_links_and_absolute_paths(self) -> None:
++        with tempfile.TemporaryDirectory() as name:
++            folder = Path(name)
++            (folder / "d").mkdir()
++            (folder / "o").mkdir()
++            (folder / "o" / "a").write_text("include b\n")
++            (folder / "o" / "b").write_text("")
++            (folder / "d" / "l").symlink_to("../o/b")
++            main = folder / "d" / "m"
++            main.write_text(f"include l\ninclude {folder}/o/a\n")
++            run = [sys.executable, str(ROOT / "main.py")]
++            done = subprocess.run([*run, "files", str(main)], capture_output=True, check=True)
++            self.assertEqual(done.stdout, b"m  0\nl  0\n../o/a  0\n")
++            (folder / "d" / "n").symlink_to("m")
++            main.write_text("include n\n")
++            done = subprocess.run([*run, "check", str(main)], capture_output=True, check=False)
++            self.assertTrue(done.stderr.startswith(b"error: line 1: "))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

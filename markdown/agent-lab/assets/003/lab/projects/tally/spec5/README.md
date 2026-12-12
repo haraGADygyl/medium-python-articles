@@ -33,7 +33,7 @@ Each line is exactly one of:
   comments.
 - **Posting**: starts with a space. It must start with at least two spaces and must belong to
   a transaction. (Such a line whose first word ends with `:` is a
-  *metadata line* instead; see *Metadata*.)
+  *metadata line* instead, and it too must start with at least two spaces; see *Metadata*.)
 - **Directive**: its first word is `currency` (the line is `currency` or starts with
   `currency `) or `include` (see *Include files*).
 - **Header**: any other line. It starts a transaction.

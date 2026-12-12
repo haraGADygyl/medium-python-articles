@@ -64,7 +64,7 @@ missing key becomes a new list with no expiry; an existing list keeps its expiry
 
 **`LPOP key`** removes the first element and answers it in quoted form, or `(nil)` if the key
 does not exist. **`LPOP key count`** removes up to `count` elements from the head (`count` is an
-integer of at least 0, else `ERR invalid count`) and answers `(list) N` followed by the removed
+integer, else `ERR not an integer`, of at least 0, else `ERR invalid count`) and answers `(list) N` followed by the removed
 elements in the order they were removed; a missing key answers `(list) 0`. **`RPOP`** does the
 same from the tail, so `RPOP key 2` on the list `a b c` answers `"c"` then `"b"`.
 

@@ -1,0 +1,920 @@
+ ember/codegen.py    | 160 +++++++++++++++++++++++++++++++++++++++++++++++-----
+ ember/lexer.py      |  10 ++--
+ ember/runtime.py    |  74 ++++++++++++++++--------
+ ember/syntax.py     | 158 ++++++++++++++++++++++++++++++++++++++++++++++-----
+ tests/fuzz.py       | 142 +++++++++++++++++++++++++++++++++++++++++++---
+ tests/test_ember.py |  83 +++++++++++++++++++++++++++
+ 6 files changed, 563 insertions(+), 64 deletions(-)
+
+diff --git a/ember/codegen.py b/ember/codegen.py
+index c223b8d..245eca1 100644
+--- a/ember/codegen.py
++++ b/ember/codegen.py
+@@ -1,4 +1,4 @@
+-"""Translates Ember expressions into Python source.
++"""Translates Ember statements into Python source.
+ 
+ Every sub-expression becomes its own Python statement, and each generated line remembers
+ the Ember position its errors belong to. The running program therefore does no position
+@@ -12,7 +12,9 @@ Names in generated code:
+             live in them as well
+     v_x     global or built-in x
+     f_x     the same when its value is a function; unbound otherwise
+-    h_N     a deeply nested sub-expression moved out to its own Python function
++    b_N     a block-local name (a Python local)
++    h_N     a deeply nested sub-expression or block moved out to its own Python function
++    s       how a moved-out block ended: 0, or the index in JUMPS of the jump it asks for
+     a_N     the code of an anonymous function
+     c       the tuple of values captured by an anonymous function
+ Names starting with `_` are the helpers in runtime.py.
+@@ -24,12 +26,17 @@ methods are called without using the C stack, which deep recursion would exhaust
+ Type errors are left to Python where its rules agree with Ember's: a TypeError counts as an
+ error at the position of its line. Where they differ the code checks explicitly, except for
+ expressions that certainly give integers (`is_int` below).
++
++A top-level block becomes one Python function. Which binding a block-local name means never
++depends on what runs, so every `let` and `for` in a block simply gets a Python local of its
++own. Only `set` changes a local, and it is a statement, so the atoms that stand for locals
++stay valid throughout an expression.
+ """
+ 
+ from .errors import INT_MAX, INT_MIN, MAX_LENGTH, Pos
+ from .syntax import (
+-    BUILTINS, Arith, Call, Compare, DictOf, Expr, If, Index, Int, Lambda, LetIn, ListOf,
+-    Logic, Name, Neg, Not, Str,
++    BUILTINS, Arith, Call, Compare, DictOf, Expr, For, If, IfBlock, Index, Int, Jump, Lambda,
++    Let, LetIn, ListOf, Logic, Name, Neg, Not, Print, Set, Statement, Str, While,
+ )
+ 
+ MAX_DEPTH = 10000
+@@ -37,6 +44,9 @@ INT_BUILTINS = frozenset(("abs", "min", "max", "gcd", "len", "int", "has"))
+ CALLING_BUILTINS = frozenset(("map", "filter", "fold", "sort"))  # they need the call depth
+ # Python rejects source indented 100 levels or more; move code out well before that.
+ MAX_INDENT = 40
++# The same for blocks; Python allows only 20 nested loops.
++MAX_BLOCK_INDENT = 15
++JUMPS = ("", "break", "continue")
+ 
+ 
+ class Unit:
+@@ -47,14 +57,22 @@ class Unit:
+         self.positions: list[Pos | None] = []
+         self.next_helper = first_helper
+ 
+-    def add_function(
+-        self, name: str, params: list[str], results: list[Expr], is_call: bool = False
+-    ) -> None:
+-        """Add a function that evaluates `results`; more than one gives a tuple."""
++    def add_function(self, name: str, params: list[str], body: Expr) -> None:
++        """Add an Ember function."""
+         writer = _FunctionWriter(self, params)
+-        writer.write(results, is_call)
++        writer.write(body, is_call=True)
+         self.add(writer, f"def {name}({', '.join(['d', *(f'p_{p}' for p in params)])}):")
+ 
++    def add_statement(self, name: str, statement: Statement) -> None:
++        """Add a function that runs a top-level statement."""
++        writer = _FunctionWriter(self, [])
++        if isinstance(statement, Let):
++            atom, _ = writer.gen(statement.value, 0)
++            writer.emit(f"_bind({statement.name!r}, {atom})")
++        else:
++            writer.statement(statement)
++        self.add(writer, f"def {name}(d):")
++
+     def add(self, writer: "_FunctionWriter", *head: str) -> None:
+         """Add a finished function, preceded by lines that could not be known earlier."""
+         self.lines += head
+@@ -89,12 +107,16 @@ class _FunctionWriter:
+         self.lines: list[str] = []
+         self.positions: list[Pos | None] = []
+         self.indent = 1
++        # For blocks: the number of open loops in this function and, when this is a moved-out
++        # block, the variables it returns after `s` and the jumps that leave it.
++        self.loops = 0
++        self.returned = ""
++        self.jumps: set[str] = set()
+ 
+-    def write(self, results: list[Expr], is_call: bool) -> None:
++    def write(self, body: Expr, is_call: bool) -> None:
+         if is_call:
+             self.emit(f"if d > {MAX_DEPTH}: raise _DepthError")
+-        values = [self.gen(result, k)[0] for k, result in enumerate(results)]
+-        self.emit(f"return {', '.join(values)}")
++        self.emit(f"return {self.gen(body, 0)[0]}")
+ 
+     def emit(self, text: str, pos: Pos | None = None) -> None:
+         self.lines.append(" " * self.indent + text)
+@@ -126,6 +148,116 @@ class _FunctionWriter:
+             writer = writer.parent
+         return None
+ 
++    def statement(self, node: Statement) -> None:
++        """Emit code for a statement, other than a `let` or `fn` outside every block."""
++        match node:
++            case Let(name, value):
++                self.bind_local(name, self.gen(value, 0)[0])
++            case Print(values):
++                atoms = [self.gen(value, k)[0] for k, value in enumerate(values)]
++                self.emit(f"_print({', '.join(atoms)})")
++            case Set():
++                self.set_(node)
++            case IfBlock(cond_node, then, other, pos):
++                self.emit_if(cond_node, 0, pos)
++                self.block(then)
++                if other:
++                    self.emit("else:")
++                    self.block(other)
++            case While(cond_node, body, pos):
++                self.emit("while True:")
++                self.indent += 1
++                cond, cond_pos = self.test(cond_node, 0, pos)
++                self.emit(f"if not {cond}: break", cond_pos)
++                self.indent -= 1
++                self.loops += 1
++                self.block(body)
++                self.loops -= 1
++            case For(name, value, body, pos):
++                self.emit(f"t0 = {self.gen(value, 0)[0]}")
++                self.emit("if t0.__class__ not in _ITERABLE: raise _TypeError", pos)
++                self.emit("for t0 in t0:")
++                self.loops += 1
++                self.block(body, name)
++                self.loops -= 1
++            case Jump(kind):
++                self.emit(self.jump(kind))
++
++    def bind_local(self, name: str, value: str) -> None:
++        local = self.unit.new_name("b_")
++        self.emit(f"{local} = {value}")
++        self.env[name] = local, False
++
++    def set_(self, node: Set) -> None:
++        name = node.name
++        local = self.env.get(name)
++        if local:
++            target = assigned = local[0]
++        else:
++            target, assigned = f"v_{name}", f"_globals['v_{name}']"
++            self.emit(target, node.pos)  # fails if the name is not bound
++        if node.index is not None:
++            index, _ = self.gen(node.index, 0)
++            value, _ = self.gen(node.value, 1)
++            if value != "t1":  # `_replace` must see a reference held by the value
++                self.emit(f"t1 = {value}")
++            self.emit(
++                f"{assigned} = _replace(_getrefcount({target}), {target}, {index}, t1)",
++                node.index_pos,
++            )
++            return
++        value, is_int = self.gen(node.value, 0)
++        if local:
++            self.emit(f"{assigned} = {value}")
++            return
++        is_function = f"{target}.__class__ in _FUNCTIONS"  # `_bind` then updates f_x
++        if not is_int:
++            is_function += f" or {value}.__class__ in _FUNCTIONS"
++        self.emit(f"if {is_function}: _bind({name!r}, {value})")
++        self.emit(f"else: {assigned} = {value}")
++
++    def block(self, body: list[Statement], loop_name: str | None = None) -> None:
++        """Emit the indented lines of a block; a `for` loop's name gets its value from t0."""
++        outer = self.env
++        self.env = outer.copy()
++        self.indent += 1
++        if loop_name is not None:
++            self.bind_local(loop_name, "t0")
++        if not body:
++            self.emit("pass")
++        elif self.indent >= MAX_BLOCK_INDENT:
++            self.moved_block(body)
++        else:
++            for statement in body:
++                self.statement(statement)
++        self.indent -= 1
++        self.env = outer
++
++    def moved_block(self, body: list[Statement]) -> None:
++        """Move statements to their own Python function, and emit the call of it.
++
++        The function takes all visible locals and returns them, as `set` may change them.
++        """
++        writer = _FunctionWriter(self.unit, [])
++        variables = "".join(f"{atom}, " for atom, _ in self.env.values())
++        writer.env = self.env.copy()
++        writer.returned = variables
++        for statement in body:
++            writer.statement(statement)
++        writer.emit(f"return (0, {variables})")
++        helper = self.unit.new_name("h_")
++        self.unit.add(writer, f"def {helper}(d, {variables}):")
++        self.emit(f"(s, {variables}) = {helper}(d, {variables})")
++        for kind in sorted(writer.jumps):
++            self.emit(f"if s == {JUMPS.index(kind)}: {self.jump(kind)}")
++
++    def jump(self, kind: str) -> str:
++        """Return the code of `break` or `continue`."""
++        if self.loops:
++            return kind
++        self.jumps.add(kind)
++        return f"return ({JUMPS.index(kind)}, {self.returned})"
++
+     def gen(self, node: Expr, k: int) -> tuple[str, bool]:
+         """Emit code for `node`; return a Python atom holding its value, and `is_int`.
+ 
+@@ -224,7 +356,7 @@ class _FunctionWriter:
+     def closure(self, node: Lambda, target: str) -> None:
+         """Emit code that sets the target to a new function value."""
+         writer = _FunctionWriter(self.unit, node.params, self)
+-        writer.write([node.body], is_call=True)
++        writer.write(node.body, is_call=True)
+         code = self.unit.new_name("a_")
+         head = [f"def {code}({', '.join(['c', 'd', *(f'p_{p}' for p in node.params)])}):"]
+         if writer.captured:
+@@ -293,7 +425,7 @@ class _FunctionWriter:
+     def moved(self, node: Expr) -> str:
+         """Move a sub-expression to its own Python function; return the call of it."""
+         writer = _FunctionWriter(self.unit, [], self)
+-        writer.write([node], is_call=False)
++        writer.write(node, is_call=False)
+         helper = self.unit.new_name("h_")
+         params = "".join(f", c_{name}" for name in writer.captured)
+         self.unit.add(writer, f"def {helper}(d{params}):")
+diff --git a/ember/lexer.py b/ember/lexer.py
+index 4aa0cd7..892bfee 100644
+--- a/ember/lexer.py
++++ b/ember/lexer.py
+@@ -9,7 +9,9 @@ from typing import NamedTuple
+ 
+ from .errors import INT_MAX
+ 
+-KEYWORDS = frozenset("let fn print if then else and or not in".split())
++KEYWORDS = frozenset(
++    "let fn print if then else and or not in set while do for end break continue".split()
++)
+ 
+ _TOKEN = re.compile(
+     r"(?P<int>[0-9]+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)|(?P<sym>\*\*|=>|[=!<>]=|[-+*/%<>=(),\[\]{}:])"
+@@ -22,13 +24,13 @@ _BLANK = re.compile(r"[ \t]*")
+ 
+ 
+ class Token(NamedTuple):
+-    kind: str  # "int", "name", "string", "bad", "end", or the keyword/symbol itself
++    kind: str  # "int", "name", "string", "bad", "eol", or the keyword/symbol itself
+     text: str  # for "bad" tokens, the error message; for strings, their value
+     col: int
+ 
+ 
+ def tokenize(line: str) -> list[Token]:
+-    """Tokenize a line; the result always finishes with an "end" or "bad" token."""
++    """Tokenize a line; the result always finishes with an "eol" or "bad" token."""
+     tokens: list[Token] = []
+     i = 0
+     while True:
+@@ -36,7 +38,7 @@ def tokenize(line: str) -> list[Token]:
+         assert blank is not None
+         i = blank.end()
+         if i == len(line) or line[i] == "#":
+-            tokens.append(Token("end", "end of line", i + 1))
++            tokens.append(Token("eol", "end of line", i + 1))
+             return tokens
+         if line[i] == '"':
+             body = _STRING_BODY.match(line, i + 1)
+diff --git a/ember/runtime.py b/ember/runtime.py
+index e63c0a3..6235cfe 100644
+--- a/ember/runtime.py
++++ b/ember/runtime.py
+@@ -2,6 +2,7 @@
+ 
+ import math
+ import re
++import sys
+ from collections.abc import Callable, Iterator
+ from itertools import repeat
+ from types import FunctionType, MethodType, TracebackType
+@@ -9,17 +10,18 @@ from typing import Any, TextIO
+ 
+ from .codegen import Unit
+ from .errors import INT_MAX, INT_MIN, MAX_LENGTH, EmberError, Pos
+-from .syntax import BUILTINS, Expr, Fn, Let, Print, Statement
++from .syntax import BUILTINS, Fn, Statement
+ 
+ 
+ type Function = FunctionType | MethodType  # see codegen.py
+ type Key = int | str
+-# Lists and dictionaries are never modified.
++# Lists and dictionaries are never modified, except by `_replace`.
+ type Value = int | str | list[Any] | dict[Key, Any] | Function
+ 
+ _FUNCTIONS = frozenset((FunctionType, MethodType))
+ _PLAIN = frozenset((int, str))  # kinds for which Python's == is Ember's
+ _KEYS = _PLAIN  # kinds that can be dictionary keys
++_ITERABLE = frozenset((list, str, dict))  # kinds that `for` goes through
+ 
+ 
+ class _RuntimeFailure(Exception):
+@@ -297,6 +299,24 @@ def _remove(d: dict[Key, Any], key: Key) -> dict[Key, Any]:
+     return result
+ 
+ 
++def _replace(references: int, x: Value, index: Value, value: Value) -> Value:
++    """Return a list or dictionary with one element replaced, for `set NAME[index]`.
++
++    `references` is what sys.getrefcount said about `x`. If it counted only the name being
++    set and its own argument, nobody can notice that `x` itself is changed and returned,
++    which spares loops a copy per element.
++    """
++    if isinstance(x, list):
++        if not isinstance(index, int):
++            raise _TypeError
++    elif not isinstance(x, dict) or index.__class__ not in _KEYS:
++        raise _TypeError
++    if references > 2:
++        x = x.copy()
++    x[index] = value
++    return x
++
++
+ # The built-ins that call functions; `d` is the call depth the bodies of those run at.
+ 
+ 
+@@ -397,6 +417,9 @@ _HELPERS: dict[str, Any] = {
+     "_FUNCTIONS": _FUNCTIONS,
+     "_PLAIN": _PLAIN,
+     "_KEYS": _KEYS,
++    "_ITERABLE": _ITERABLE,
++    "_getrefcount": sys.getrefcount,
++    "_replace": _replace,
+     "_Overflow": _Overflow,
+     "_NotAFunction": _NotAFunction,
+     "_WrongCount": _WrongCount,
+@@ -427,22 +450,16 @@ class Interpreter:
+     def __init__(self, out: TextIO) -> None:
+         self.out = out
+         self.globals: dict[str, Any] = dict(_HELPERS)
++        self.globals |= {"_globals": self.globals, "_bind": self.bind, "_print": self.print}
+         self.positions: dict[str, list[Pos | None]] = {}  # by generated file name
+         self.next_helper = 0  # helper names are unique in the whole program
+ 
+     def run(self, program: list[Statement]) -> None:
+         for statement in program:
+-            match statement:
+-                case Let(name, value):
+-                    result = self.evaluate([value])
+-                    self.bind(name, result)
+-                case Fn(name, params, body):
+-                    self.define("f_" + name, params, [body], is_call=True)
+-                    self.bind(name, self.globals["f_" + name])
+-                case Print(values):
+-                    result = self.evaluate(values)
+-                    results = result if len(values) > 1 else (result,)
+-                    self.out.write(" ".join(map(_render, results)) + "\n")
++            if isinstance(statement, Fn):
++                self.define(statement)
++            else:
++                self.execute(statement)
+ 
+     def bind(self, name: str, value: Value) -> None:
+         self.globals["v_" + name] = value
+@@ -451,26 +468,35 @@ class Interpreter:
+         else:
+             self.globals.pop("f_" + name, None)
+ 
+-    def define(self, name: str, params: list[str], results: list[Expr], is_call: bool) -> None:
+-        """Compile a Python function and bind it in the generated code's globals."""
++    def print(self, *values: Value) -> None:
++        self.out.write(" ".join(map(_render, values)) + "\n")
++
++    def define(self, function: Fn) -> None:
+         unit = Unit(self.next_helper)
+-        unit.add_function(name, params, results, is_call)
+-        self.next_helper = unit.next_helper
+-        filename = f"<ember {len(self.positions)}>"
+-        self.positions[filename] = unit.positions
+-        exec(compile(unit.source(), filename, "exec"), self.globals)
++        unit.add_function("f_" + function.name, function.params, function.body)
++        self.load(unit)
++        self.bind(function.name, self.globals["f_" + function.name])
+ 
+-    def evaluate(self, results: list[Expr]) -> Any:
+-        """Evaluate top-level expressions: one gives its value, more give a tuple."""
+-        self.define("_top", [], results, is_call=False)
++    def execute(self, statement: Statement) -> None:
++        """Run a top-level statement other than `fn`."""
++        unit = Unit(self.next_helper)
++        unit.add_statement("_top", statement)
++        self.load(unit)
+         try:
+-            return self.globals["_top"](0)
++            self.globals["_top"](0)
+         except (_RuntimeFailure, NameError, TypeError, LookupError) as error:
+             pos = self.locate(error.__traceback__, isinstance(error, _DepthError))
+             if pos is None:
+                 raise  # not an Ember error: a bug in this program
+             raise EmberError(pos, self.describe(error)) from None
+ 
++    def load(self, unit: Unit) -> None:
++        """Compile Python functions and bind them in the generated code's globals."""
++        self.next_helper = unit.next_helper
++        filename = f"<ember {len(self.positions)}>"
++        self.positions[filename] = unit.positions
++        exec(compile(unit.source(), filename, "exec"), self.globals)
++
+     def locate(self, trace: TracebackType | None, at_caller: bool) -> Pos | None:
+         """Find the Ember position of the innermost generated line in a traceback."""
+         pos = caller = None
+diff --git a/ember/syntax.py b/ember/syntax.py
+index 3a55361..1598ed0 100644
+--- a/ember/syntax.py
++++ b/ember/syntax.py
+@@ -139,31 +139,112 @@ class Print:
+     values: list[Expr]
+ 
+ 
+-type Statement = Let | Fn | Print
++@dataclass(slots=True)
++class Set:
++    name: str
++    pos: Pos
++    index: Expr | None
++    index_pos: Pos | None  # of the "[", if there is an index
++    value: Expr
++
++
++@dataclass(slots=True)
++class IfBlock:
++    cond: Expr
++    then: list["Statement"]
++    other: list["Statement"]
++    pos: Pos
++
++
++@dataclass(slots=True)
++class While:
++    cond: Expr
++    body: list["Statement"]
++    pos: Pos
++
++
++@dataclass(slots=True)
++class For:
++    name: str
++    value: Expr
++    body: list["Statement"]
++    pos: Pos
++
++
++@dataclass(slots=True)
++class Jump:
++    kind: str  # "break" or "continue"
++
++
++type Block = IfBlock | While | For
++type Statement = Let | Fn | Print | Set | Block | Jump
+ 
+ 
+ def parse_program(source: str) -> list[Statement]:
+     """Parse the whole program, raising EmberError for its first syntax error."""
+     lines = source.split("\n")
+-    program: list[Statement] = []
++    blocks = _Blocks()
+     for number, line in enumerate(lines, 1):
+         if number < len(lines):  # only a CR directly before a line feed is ignored
+             line = line.removesuffix("\r")
+-        statement = _LineParser(number, tokenize(line)).line()
+-        if statement is not None:
+-            program.append(statement)
+-    return program
++        _LineParser(number, tokenize(line), blocks).line()
++    return blocks.finish()
++
++
++class _Blocks:
++    """The statements read so far, and the blocks that are still open."""
++
++    def __init__(self) -> None:
++        self.program: list[Statement] = []
++        self.open: list[Block] = []
++        self.has_else: list[bool] = []  # for each open block
++        self.targets = [self.program]  # where statements go: the last one is current
++        self.loops = 0  # number of open blocks that are loops
++
++    def add(self, statement: Statement) -> None:
++        self.targets[-1].append(statement)
++
++    def begin(self, block: Block) -> None:
++        self.add(block)
++        self.open.append(block)
++        self.has_else.append(False)
++        self.targets.append(block.then if isinstance(block, IfBlock) else block.body)
++        self.loops += not isinstance(block, IfBlock)
++
++    def begin_else(self) -> bool:
++        """Switch to the `else` part; return false if an `else` is not allowed here."""
++        block = self.open[-1] if self.open else None
++        if not isinstance(block, IfBlock) or self.has_else[-1]:
++            return False
++        self.has_else[-1] = True
++        self.targets[-1] = block.other
++        return True
++
++    def end(self) -> bool:
++        """Close the innermost block; return false if there is none."""
++        if not self.open:
++            return False
++        self.loops -= not isinstance(self.open.pop(), IfBlock)
++        self.has_else.pop()
++        self.targets.pop()
++        return True
++
++    def finish(self) -> list[Statement]:
++        if self.open:
++            raise EmberError(self.open[-1].pos, "block is never closed")
++        return self.program
+ 
+ 
+ class _LineParser:
+-    def __init__(self, number: int, tokens: list[Token]) -> None:
++    def __init__(self, number: int, tokens: list[Token], blocks: _Blocks) -> None:
+         self.number = number
+         self.tokens = tokens
++        self.blocks = blocks
+         self.index = 0
+         self.kind = tokens[0].kind  # kind of the current token
+ 
+     def advance(self) -> Token:
+-        """Consume the current token, which is never the final "end" or "bad" one."""
++        """Consume the current token, which is never the final "eol" or "bad" one."""
+         token = self.tokens[self.index]
+         self.index += 1
+         self.kind = self.tokens[self.index].kind
+@@ -185,18 +266,54 @@ class _LineParser:
+ 
+     # Statements
+ 
+-    def line(self) -> Statement | None:
+-        if self.kind == "end":
+-            return None
+-        statement = self.statement()
+-        if self.kind != "end":
++    def line(self) -> None:
++        """Parse the line and add what it says to the blocks."""
++        if self.kind == "eol":
++            return
++        if self.kind == "else":
++            if not self.blocks.begin_else():
++                raise self.fail("'else' without an 'if' block")
++            self.advance()
++        elif self.kind == "end":
++            if not self.blocks.end():
++                raise self.fail("'end' without an open block")
++            self.advance()
++        elif self.kind in ("if", "while", "for"):
++            self.blocks.begin(self.block())
++        else:
++            self.blocks.add(self.statement())
++        if self.kind != "eol":
+             raise self.fail("unexpected " + repr(self.tokens[self.index].text))
+-        return statement
++
++    def block(self) -> Block:
++        """Parse the line that opens a block."""
++        pos = self.pos()
++        keyword = self.advance().kind
++        if keyword == "for":
++            name = self.new_name("name")
++            self.expect("in")
++            value = self.expr()
++            self.expect("do")
++            return For(name, value, [], pos)
++        cond = self.expr()
++        if keyword == "if":
++            self.expect("then")
++            return IfBlock(cond, [], [], pos)
++        self.expect("do")
++        return While(cond, [], pos)
+ 
+     def statement(self) -> Statement:
+         if self.kind == "let":
+             return Let(*self.binding())
++        if self.kind == "set":
++            return self.set_()
++        if self.kind in ("break", "continue"):
++            if not self.blocks.loops:
++                raise self.fail(f"'{self.kind}' outside a loop")
++            return Jump(self.advance().kind)
+         if self.kind == "fn":
++            if self.blocks.open:
++                raise self.fail("'fn' statement inside a block")
+             self.advance()
+             name = self.new_name("function name")
+             params = self.params()
+@@ -211,6 +328,19 @@ class _LineParser:
+             return Print(values)
+         raise self.fail("expected a statement")
+ 
++    def set_(self) -> Set:
++        self.expect("set")
++        pos = self.pos()
++        name = self.new_name("name")
++        index = index_pos = None
++        if self.kind == "[":
++            index_pos = self.pos()
++            self.advance()
++            index = self.expr()
++            self.expect("]")
++        self.expect("=")
++        return Set(name, pos, index, index_pos, self.expr())
++
+     def binding(self) -> tuple[str, Expr]:
+         """Parse `let NAME = expr`."""
+         self.expect("let")
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 7c96b8f..07f019a 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -20,8 +20,8 @@ from ember import codegen, runtime
+ from ember.errors import INT_MAX, INT_MIN, EmberError, Pos
+ from ember.runtime import Interpreter
+ from ember.syntax import (
+-    BUILTINS, Arith, Call, Compare, DictOf, Expr, Fn, If, Index, Int, Lambda, Let, LetIn,
+-    ListOf, Logic, Name, Neg, Not, Print, Statement, Str, parse_program,
++    BUILTINS, Arith, Call, Compare, DictOf, Expr, Fn, For, If, IfBlock, Index, Int, Jump, Lambda,
++    Let, LetIn, ListOf, Logic, Name, Neg, Not, Print, Set, Statement, Str, While, parse_program,
+ )
+ 
+ DEPTH = 12
+@@ -36,7 +36,7 @@ STRINGS = ['""', '"a"', '"b"', '"ab"', '"12"', '"+7"', '"-9223372036854775808"',
+ LISTS = ["[]", "[1]", "[1, 2]", '["a", 1]', "[[1], []]", "l", "l", "l", "m"]
+ DICTS = ["{}", "{1: 2}", '{"a": 1, 2: 3}', '{2: 3, "a": 1}', "{1: abs}", "d", "d", "d", "e"]
+ KEYS = ["0", "1", "2", "-2", '"a"', '"b"', '"1"', "a", "b", "s"]
+-STRING_SHARE = LIST_SHARE = FN_SHARE = DICT_SHARE = 0.0  # chosen per program
++STRING_SHARE = LIST_SHARE = FN_SHARE = DICT_SHARE = TAME = 0.0  # chosen per program
+ COMPARE = {
+     "==": operator.eq, "!=": operator.ne, "<": operator.lt,
+     "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+@@ -155,15 +155,91 @@ def expression(rand: random.Random, depth: int) -> str:
+     return f"{name}({args})"
+ 
+ 
++def simple(rand: random.Random, depth: int) -> str:
++    """Return an expression for use in blocks; a tame one hardly ever fails."""
++    if rand.random() >= TAME:
++        return expression(rand, depth)
++    return rand.choice(["a", "b", "c", "0", "1", "5", "a < b", "b == 1", "a % 3", "(fn(q) => q - a)(b % 9)", "f(a)", "1 - b % 5"])
++
++
++def set_statement(rand: random.Random) -> str:
++    if rand.random() < TAME:
++        name = rand.choice("lmde")
++        return rand.choice([
++            f"set {rand.choice('abc')} = {simple(rand, 1)}", f"set {name} = {rand.choice('lmde')}",
++            f"set {name} = {name}", f"set {name}[{rand.choice(['0', '1', '-1'])}] = {simple(rand, 1)}",
++            f"set {name}[0] = {rand.choice([*'lmdeabcs', f'[{name}]', f'fn() => {name}'])}",
++            f"set {name} = {rand.choice(['[a, b, 3]', '[l, m]', '{0: a}', '{1: l, 0: d}', 'f'])}",
++        ])
++    r = rand.random()
++    if r < 0.4:
++        return f"set {rand.choice('abcabcfgu')} = {simple(rand, 1)}"
++    if r < 0.6:
++        name = rand.choice("lmde")
++        return f"set {name} = {rand.choice([name, 'l', 'd', f'[{name}]', f'{{1: {name}}}', simple(rand, 1)])}"
++    index = rand.choice(["0", "1", "-1", *KEYS, simple(rand, 1)])
++    name = rand.choice("lmdelmdelmdelmdeabsf")
++    value = rand.choice([*"lmde", f"[{name}]", f"fn() => {name}", simple(rand, 1), simple(rand, 1)])
++    return f"set {name}[{index}] = {value}"
++
++
++def block(rand: random.Random, depth: int, in_loop: bool) -> list[str]:
++    """Return the lines of a block statement; `x` may serve to end a `while` loop."""
++    def body(in_loop: bool) -> list[str]:
++        lines = []
++        for _ in range(rand.randint(0, 4)):
++            r = rand.random()
++            if r < 0.3 and depth > 0:
++                lines += block(rand, depth - 1, in_loop)
++            elif r < 0.5:
++                if rand.random() < TAME:
++                    lines.append(f"let {rand.choice('abc')} = {simple(rand, 1)}")
++                    lines.append(f"let {rand.choice('lmde')} = {rand.choice(['l', 'm', 'd', 'e', '[a, b]', '{0: c}'])}")
++                    continue
++                name = rand.choice("abcflmde")
++                lines.append(f"let {name} = {rand.choice([*'lmde', simple(rand, 1)])}")
++            elif r < 0.75:
++                lines.append(set_statement(rand))
++            elif r < 0.8 and in_loop:
++                lines.append(rand.choice(["break", "continue"]))
++            else:
++                lines.append(f"print {rand.choice([*'lmdeabcs', simple(rand, 2)])}, a")
++        return ["  " + line for line in lines]
++
++    r = rand.random()
++    if r < 0.4:
++        cond = rand.choice(["0", "1", "a < b", "a == 1", "len(l) > 2", simple(rand, 1)])
++        lines = [f"if {cond} then", *body(in_loop)]
++        if rand.random() < 0.6:
++            lines += ["else", *body(in_loop)]
++        return [*lines, "end"]
++    if r < 0.8:
++        values = ["l", "m", "d", "e", "s", "[1, 2]", "range(0, 3)", "[l, l]", "[f, g]", simple(rand, 1)]
++        return [f"for {rand.choice('abclmdfg' if rand.random() > TAME else 'xyz')} in {rand.choice(values)} do", *body(True), "end"]
++    if rand.random() < 0.2:
++        return [f"while {simple(rand, 1)} do", *body(True), "  break", "end"]
++    return ["if 1 then", f"let w = {rand.randint(0, 3)}", "while w > 0 do", "  set w = w - 1", *body(True), "end", "end"]
++
++
+ def program(rand: random.Random) -> str:
+-    global STRING_SHARE, LIST_SHARE, FN_SHARE, DICT_SHARE
++    global STRING_SHARE, LIST_SHARE, FN_SHARE, DICT_SHARE, TAME
++    TAME = rand.choice([0, 0.9, 1])
+     DICT_SHARE = rand.choice([0, 0.1, 0.5, 0.9])
+     FN_SHARE = rand.choice([0, 0.1, 0.3, 0.6])
+     LIST_SHARE = rand.choice([0, 0.1, 0.5, 0.9])
+     STRING_SHARE = rand.choice([0, 0.05, 0.3, 0.8])
+-    lines = []
++    lines = ["let w = 0"]
++    block_share = rand.choice([0, 0.3, 0.7])
+     for _ in range(rand.randint(3, 9)):
+         r = rand.random()
++        if rand.random() < max(block_share, TAME):
++            if r < 0.3:
++                lines.append(set_statement(rand))
++            elif r < 0.4:
++                lines.append("print l, m, d, e, a, b, c")
++            else:
++                lines += block(rand, rand.randint(0, 5), False)
++            continue
+         if r < 0.3:
+             lines.append(f"let {rand.choice(NAMES if r < 0.03 else NAMES[:3])} = {expression(rand, 1)}")
+         elif r < 0.65:
+@@ -184,16 +260,65 @@ class Reference:
+         self.fuel = 20000
+         self.out = ""
+ 
+-    def run(self, statements: list[Statement]) -> None:
++    def run(self, statements: list[Statement], *scopes: dict[str, Any]) -> str:
++        """Run statements in the given block scopes; return the jump that ended them, or ""."""
+         for statement in statements:
++            self.fuel -= 1
++            if self.fuel < 0:
++                raise OutOfFuel
++            env = self.merged(scopes)
++            jump = ""
+             match statement:
+                 case Let(name, value):
+-                    self.globals[name] = self.eval(value, {}, 0)
++                    (scopes[-1] if scopes else self.globals)[name] = self.eval(value, env, 0)
+                 case Fn(name, params, body):
+                     self.globals[name] = Function(name, params, body, {})
+                 case Print(values):
+-                    results = [self.text(self.eval(value, {}, 0)) for value in values]
++                    results = [self.text(self.eval(value, env, 0)) for value in values]
+                     self.out += " ".join(results) + "\n"
++                case Set(name, pos, index, index_pos, value):
++                    owner = next((s for s in (*reversed(scopes), self.globals) if name in s), None)
++                    if owner is None:
++                        raise EmberError(pos, "undefined name")
++                    if index is None:
++                        owner[name] = self.eval(value, env, 0)
++                        continue
++                    i, new, old = self.eval(index, env, 0), self.eval(value, env, 0), owner[name]
++                    assert index_pos is not None
++                    if isinstance(old, dict):
++                        owner[name] = {**old, self.key(i, index_pos): new}
++                        continue
++                    if not isinstance(old, list) or not isinstance(i, int):
++                        raise EmberError(index_pos, "type error")
++                    i += len(old) if i < 0 else 0
++                    if not 0 <= i < len(old):
++                        raise EmberError(index_pos, "index out of range")
++                    owner[name] = old[:i] + [new] + old[i + 1:]
++                case IfBlock(cond, then, other, pos):
++                    chosen = then if self.integer(self.eval(cond, env, 0), pos) else other
++                    jump = self.run(chosen, *scopes, {})
++                case While(cond, body, pos):
++                    while self.integer(self.eval(cond, self.merged(scopes), 0), pos):
++                        if self.run(body, *scopes, {}) == "break":
++                            break
++                case For(name, value, body, pos):
++                    xs = self.eval(value, env, 0)
++                    if not isinstance(xs, (list, str, dict)):
++                        raise EmberError(pos, "type error")
++                    for x in xs:
++                        if self.run(body, *scopes, {name: x}) == "break":
++                            break
++                case Jump(kind):
++                    jump = kind
++            if jump:
++                return jump
++        return ""
++
++    def merged(self, scopes: tuple[dict[str, Any], ...]) -> dict[str, Any]:
++        env: dict[str, Any] = {}
++        for scope in scopes:
++            env |= scope
++        return env
+ 
+     def text(self, value: Any) -> str:
+         return value if isinstance(value, str) else self.show(value)
+@@ -464,6 +589,7 @@ def main() -> None:
+     outcomes: Counter[str] = Counter()
+     for _ in range(int(sys.argv[2])):
+         source = program(rand)
++        codegen.MAX_BLOCK_INDENT = rand.choice([2, 3, 4, 15])
+         statements = parse_program(source)
+         reference = Reference()
+         expected = actual = "ok"
+diff --git a/tests/test_ember.py b/tests/test_ember.py
+index fa6b3da..ab106f7 100644
+--- a/tests/test_ember.py
++++ b/tests/test_ember.py
+@@ -501,6 +501,89 @@ class EmberTest(unittest.TestCase):
+         body = "+".join(["1"] * 10000)
+         self.ok(f"fn f(n) = if n == 0 then 0 else {body} + f(n - 1)\nprint f(3)", "30000\n")
+ 
++    def test_block_syntax_errors(self) -> None:
++        for source, where in {
++            "if 1 then 2": "1:11", "if 1 then print 2": "1:11", "if 1 then 2 else 3": "1:11", "if 1": "1:5",
++            "if 1 do": "1:6", "while 1 then": "1:9", "while 1": "1:8", "while do": "1:7", "for x in [] then": "1:13",
++            "for 1 in x do": "1:5", "for x = 1": "1:7", "for len in x do": "1:5", "for x in do": "1:10", "for x in y do z": "1:15",
++            "else": "1:1", "end": "1:1", " end 5": "1:2", "break": "1:1", "\tcontinue 1": "1:2", "if 1 then\n  break\nend": "2:3",
++            "if 1 then\nelse\nelse\nend": "3:1", "while 1 do\nelse\nend": "2:1", "if 1 then\nfor x in y do\nelse": "3:1",
++            "while 0 do\nend\nend": "3:1", "while 0 do\nend\nbreak": "3:1", "while 1 do\nbreak 5\nend": "2:7",
++            "if 1 then\nelse print 1\nend": "2:6", "if 1 then\nend end": "2:5", "if 1 then\nfn f() = 1\nend": "2:1",
++            "if 1 then\n fn $\nend": "2:2", "print 1\nwhile 1 do\n if 1 then\n end\n  for x in y do # c\n": "5:3",
++            "while 1 do\nprint $": "2:7", "if 1 then\nwhile 1 do\nend": "1:1", "set": "1:4", "set x": "1:6", "set x 1": "1:7",
++            "set x[1]": "1:9", "set x[1][2] = 3": "1:9", "set x[] = 3": "1:7", "set x[1 = 3": "1:9", "set abs = 1": "1:5",
++            "set put[0] = 1": "1:5", "set 5 = 1": "1:5", "set x == 1": "1:7", "let end = 1": "1:5", "let do = 1": "1:5",
++            "let for = 1": "1:5", "print set": "1:7", "fn f(while) = 1": "1:6", "print break": "1:7", "print 1 end": "1:9",
++            "if if 1 then 2 else 3 then 4": "1:28", "print if 1 then\n": "1:16",
++        }.items():
++            with self.subTest(source):
++                self.fails(source, where)
++
++    def test_blocks(self) -> None:
++        for source, out in {
++            "if 0 then\nprint 1\nend\nif if 1 then 2 else 0 then # c\r\n else\nend # c\nprint 2": "2\n",
++            "for x in [1, 2] do\nend\nfor c in \"h\u00e9\" do\nprint c, [c]\nend\nfor k in {2: 1, \"a\": 3} do\nprint k\nend":
++                f'h ["h"]\n{E_ACUTE} ["{E_ACUTE}"]\n2\na\n',
++            "let x = 1\nif 1 then\nlet x = x + 1\nprint x\nlet x = x + 1\nset x = x * 2\nprint x\nend\nprint x": "2\n6\n1\n",
++            "let x = 1\nif 1 then\nset x = 5\nlet x = 2\nif 1 then\nset x = 3\nend\nprint x\nend\nprint x": "3\n5\n",
++            "let x = 9\nfor x in [1, 2] do\nset x = x * 2\nprint x\nend\nprint x": "2\n4\n9\n",
++            "let x = 1\nfn f(a) = x + a\nfor i in [1] do\nlet x = 100\nprint f(1), x\nset i = f\nprint i(0)\nend": "2 100\n1\n",
++            "let fs = []\nfor i in range(0, 3) do\nlet j = i\nset fs = push(fs, fn() => [i, j])\nset j = 9\nend\nprint map(fn(f) => f(), fs)":
++                "[[0, 0], [1, 1], [2, 2]]\n",
++            "let xs = [1, 2]\nfor x in xs do\nset xs[1] = 7\nset xs = push(xs, x)\nend\nprint xs": "[1, 7, 1, 2]\n",
++            "let d = {1: 1}\nfor k in d do\nset d[k + 1] = 0\nend\nprint d": "{1: 1, 2: 0}\n",
++            "let a = [0, 0]\nlet b = a\nset a[0] = 9\nset a[1] = a\nset a[0] = a\nprint a, b": "[[9, [9, 0]], [9, 0]] [0, 0]\n",
++            "if 1 then\nlet a = [0, 0]\nlet f = fn() => a\nset a[-1] = 1\nset a[0] = a\nprint a, f()\nend": "[[0, 1], 1] [0, 0]\n",
++            "let d = {}\nset d[1] = d\nset d[1] = [d]\nset d[\"a\"] = 2\nset d[1] = 3\nprint d": '{1: 3, "a": 2}\n',
++            "fn f(x) = x\nlet g = 1\nset g = f\nprint g(2), g\nset f = 3\nprint f, g(f)": "2 <fn f>\n3 3\n",
++            "let n = 0\nwhile n < 9 do\nset n = n + 1\nif n % 2 then\ncontinue\nend\nif n > 6 then\nbreak\nend\n"
++            "for i in [1, 2] do\nif i == 2 then\nbreak\nend\nprint n, i\nend\nend\nprint n": "2 1\n4 1\n6 1\n8\n",
++        }.items():
++            with self.subTest(source):
++                self.ok(source, out)
++
++    def test_block_runtime_errors(self) -> None:
++        head = 'let l = [1, 2]\nlet d = {}\nlet n = 1\nfn f() = 1\nprint 0\n'
++        for source, line, col, message in (
++            ('  if "a" then\nend', 1, 3, "type error"), ("while [] do\nend", 1, 1, "type error"), ("if n == l then\nend", 1, 6, "type error"),
++            ("for x in 5 do\nend", 1, 1, "type error"), ("for x in n do\nend", 1, 1, "type error"), ("for x in f do\nend", 1, 1, "type error"),
++            ("if l and 1 then\nend", 1, 6, "type error"), ("if u then\nend", 1, 4, "undefined"), ("set u = 1 / 0", 1, 5, "undefined"),
++            ("set u[1 / 0] = 1", 1, 5, "undefined"), ("set n[1 / 0] = u", 1, 9, "division"), ("set n[0] = u", 1, 12, "undefined"),
++            ("set n[0] = 1", 1, 6, "type error"), ("set f[0] = 1", 1, 6, "type error"), ("set l[2] = 1", 1, 6, "index out"),
++            ("set l[-3] = 1", 1, 6, "index out"), (f"set l[{MAX}] = 1", 1, 6, "index out"), (f"set l[{MIN}] = 1", 1, 6, "index out"),
++            ('set l["a"] = 1', 1, 6, "type error"), ("set l[l] = 1", 1, 6, "type error"), ("set d[l] = 1", 1, 6, "type error"),
++            ("set d[f] = 1", 1, 6, "type error"), ('if 1 then\nlet s = "a"\nset s[0] = "b"\nend', 3, 6, "type error"),
++            ("if 1 then\nlet x = 1\nend\nprint x", 4, 7, "undefined"), ("for x in l do\nend\nset x = 1", 3, 5, "undefined"),
++            ("set f = 1\nprint f()", 2, 7, "not a function"), ("if 1 then\nlet f = 1\nprint f()\nend", 3, 7, "not a function"),
++            ("if 1 then\nprint f(1)\nend", 2, 7, "wrong number"),
++        ):
++            with self.subTest(source):
++                self.fails(head + source + "\nprint 9", f"{line + 5}:{col}", message, "0\n")
++
++    def test_deep_blocks(self) -> None:
++        n = 1000
++        for head, jump, out in (("while 1 do", "break", n), ("if 1 then", "", 0), ("for x in [7] do", "continue", n)):
++            with self.subTest(head):
++                lines = ["let c = 0", "if 1 then", "let b = 0", *[head] * n, "set b = b + 1", "set c = c + 1"]
++                tail = [jump, "end", "set c = c + 1"] if jump else ["end"]
++                source = "\n".join([*lines, *(tail * n), "print b, c", "end"])
++                self.ok(source, f"1 {out + 1}\n")
++        nest = "\n".join([f"let x{i} = {i}\nfor y{i} in [x{i}] do" for i in range(60)])
++        self.ok(f"while 1 do\n{nest}\nset x0 = y59\nprint (fn() => x0 + y30)()\nset x1 = 5 / 1\n" + "end\n" * 60
++                + "print x0\nbreak\nend", "89\n59\n")
++        self.ok("for i in [1, 2] do\n" + "if 1 then\n" * 50 + "if i == 1 then\ncontinue\nelse\nbreak\nend\n"
++                + "end\n" * 50 + "print 9\nend\nprint 1", "1\n")
++        body = "fn f(n) = if n == 1 then 1 else 1 + f(n - 1)\nwhile 1 do\nprint f(10000)\nprint f(10001)\nend"
++        self.fails(body, "1:37", "recursion limit", "10000\n")
++
++    def test_loop_speed(self) -> None:
++        start = time.monotonic()
++        self.ok("let n = 0\nlet s = 0\nwhile n < 1000000 do\nset n = n + 1\nset s = s + n % 7\nend\nprint s", "2999998\n")
++        self.ok("let xs = [0] * 100000\nlet d = {}\nfor i in range(0, 100000) do\nset xs[i] = i\nset d[i] = xs[i]\nend\n"
++                "print xs[99999], len(d)", "99999 100000\n")
++        self.assertLess(time.monotonic() - start, 5)
++
+     def test_speed(self) -> None:
+         start = time.monotonic()
+         self.ok("fn f(n) = if n < 2 then n else f(n - 1) + f(n - 2)\nprint f(25)", "75025\n")
