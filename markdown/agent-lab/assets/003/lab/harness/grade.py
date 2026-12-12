@@ -10,7 +10,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from cases import load_cases, run_case
+from cases import run_case, valid_cases
 from common import IGNORE, WORK_ROOT, Project, tool_env
 
 BUILD_TIMEOUT = 900
@@ -42,34 +42,40 @@ def build(root: Path, arm: str, binary: str) -> tuple[list[str] | None, str]:
 
 
 def grade_cases(command: list[str] | None, project: Project, phase: int) -> dict:
-    folders = ["phase1"] if phase == 1 else ["phase1", "phase2"]
+    """Every hidden case valid at `phase` (phases 1..phase minus superseded ones)."""
     results = {}
-    for folder in folders:
-        for case in load_cases(project.path / "cases" / folder):
-            key = f"{folder}/{case.name}"
-            if command is None:
-                results[key] = {"passed": False, "crashed": False, "timed_out": False,
-                                "category": case.category, "detail": "did not build"}
-                continue
-            outcome = run_case(command, case, tool_env())
-            results[key] = {"passed": outcome.passed, "crashed": outcome.crashed,
-                            "timed_out": outcome.timed_out, "category": case.category,
-                            "detail": outcome.detail}
+    for key, case in valid_cases(project.path, phase).items():
+        if command is None:
+            results[key] = {"passed": False, "crashed": False, "timed_out": False,
+                            "category": case.category, "detail": "did not build"}
+            continue
+        outcome = run_case(command, case, tool_env())
+        results[key] = {"passed": outcome.passed, "crashed": outcome.crashed,
+                        "timed_out": outcome.timed_out, "category": case.category,
+                        "detail": outcome.detail}
     return results
 
 
+def tally_rows(rows: list[dict]) -> dict:
+    return {"passed": sum(r["passed"] for r in rows), "total": len(rows),
+            "crashed": sum(r["crashed"] for r in rows),
+            "timed_out": sum(r["timed_out"] for r in rows)}
+
+
 def summarise(results: dict) -> dict:
-    out = {}
-    for folder in ("phase1", "phase2"):
-        rows = [r for k, r in results.items() if k.startswith(folder + "/")]
-        if rows:
-            out[folder] = {"passed": sum(r["passed"] for r in rows), "total": len(rows),
-                           "crashed": sum(r["crashed"] for r in rows),
-                           "timed_out": sum(r["timed_out"] for r in rows)}
+    """`all`: every valid case; `by_phase`: grouped by the phase that introduced the case;
+    `new`: the cases introduced by this run's own phase."""
+    by_phase: dict[str, list[dict]] = {}
+    for key, row in results.items():
+        by_phase.setdefault(key.split("/")[0], []).append(row)
     robustness = [r for r in results.values() if r["category"] == "robustness"]
-    out["robustness"] = {"passed": sum(r["passed"] for r in robustness), "total": len(robustness)}
-    out["crash_cases"] = sorted(k for k, r in results.items() if r["crashed"])
-    return out
+    newest = max(by_phase, key=lambda k: int(k.removeprefix("phase"))) if by_phase else None
+    return {"all": tally_rows(list(results.values())),
+            "by_phase": {k: tally_rows(v) for k, v in sorted(by_phase.items())},
+            "new": tally_rows(by_phase[newest]) if newest else tally_rows([]),
+            "robustness": {"passed": sum(r["passed"] for r in robustness),
+                           "total": len(robustness)},
+            "crash_cases": sorted(k for k, r in results.items() if r["crashed"])}
 
 
 # ---------------------------------------------------------------- static measurements

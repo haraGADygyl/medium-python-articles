@@ -41,6 +41,23 @@ class Project:
         return json.loads((self.path / "project.json").read_text())
 
 
+def spec_dir(project: "Project", phase: int) -> Path:
+    return project.path / ("spec" if phase == 1 else f"spec{phase}")
+
+
+def last_phase(project: "Project") -> int:
+    """The highest phase with a reference implementation."""
+    return max(int(p.name.removeprefix("phase")) for p in (project.path / "reference").iterdir()
+               if p.name.startswith("phase"))
+
+
+def read_list(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [line.strip() for line in path.read_text().splitlines()
+            if line.strip() and not line.startswith("#")]
+
+
 def load_projects() -> list[Project]:
     projects = []
     for folder in sorted(p for p in PROJECTS_DIR.iterdir() if (p / "project.json").exists()):

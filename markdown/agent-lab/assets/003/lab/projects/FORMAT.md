@@ -98,3 +98,37 @@ any) matches. Separately, any run whose stderr contains `Traceback (most recent 
    output; the grader checks the agent's output against it as well as timing it.
 
 `harness/verify.py` checks all of this with no model calls.
+
+## The maintenance chain (phases 3–6, added after calibration)
+
+Calibration (24 runs) passed every hidden case in every language, Haiku included, with no
+compile errors: one change request on a ~400-line program does not separate anything. So each
+project gets **five change requests in a row** (phases 2–6), each run by a fresh agent session
+that sees only the code the previous phase left and the README of its own phase. The code
+grows to 1.5–3k lines, and regressions can accumulate.
+
+```
+projects/<id>/
+  specN/README.md              full contract at phase N; only phase N's sections carry
+                               "New in this version" (remove the marker from older sections)
+  specN/examples/*.json        new or replaced visible examples (4–8)
+  specN/REMOVE_EXAMPLES.txt    optional: example file names that no longer hold, one per line
+  cases/phaseN/*.json          new hidden cases (25–45)
+  cases/phaseN/SUPERSEDES.txt  optional: earlier hidden cases (`phase1/name`, `phase3/name`) that
+                               no longer hold because phase N changed the behaviour they test
+  reference/phaseN/main.py     reference implementation of specN/README.md
+  bad/phaseN/<name>/main.py    3–6 plausible bad solutions, at least one a regression
+```
+
+Rules for change requests 2–5 (phases 3–6):
+
+1. **Cross-cutting and substantial**: each one touches the parser, the data model and several
+   existing commands, and adds roughly 100–300 lines to the reference.
+2. **At least one of the four changes existing behaviour** instead of only adding: the kind of
+   change a product owner asks for ("negative amounts in parentheses", "the tie-break now
+   prefers fewer transfers"). The cases it invalidates go in `SUPERSEDES.txt`, with
+   replacement cases in `cases/phaseN/`, and the README says plainly what changed. This is the
+   change that tests whether the next agent finds every place the old behaviour lived.
+3. Every case valid at phase N follows from `specN/README.md`; `verify.py` checks every phase.
+4. The benchmark runs the last phase's programs with the last reference: keep
+   `bench/make_input.py` valid under the final contract (adjust it if a change breaks it).

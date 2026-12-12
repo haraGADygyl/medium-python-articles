@@ -92,3 +92,37 @@ def run_case(command: list[str], case: Case, env: dict[str, str] | None = None,
                 break
         detail = "" if passed else f"step {len(details) - 1}: {', '.join(details[-1]['problems'])}"
         return Outcome(passed, crashed, False, detail, details)
+
+
+def valid_cases(project_path: Path, phase: int) -> dict[str, Case]:
+    """Hidden cases that hold under the phase-`phase` contract: every case of phases 1..phase,
+    minus those a later phase (up to `phase`) lists in its SUPERSEDES.txt."""
+    cases: dict[str, Case] = {}
+    for n in range(1, phase + 1):
+        folder = project_path / "cases" / f"phase{n}"
+        supersedes = folder / "SUPERSEDES.txt"
+        if supersedes.exists():
+            for key in supersedes.read_text().split():
+                if key.startswith("#"):
+                    continue
+                if key not in cases:
+                    raise ValueError(f"{supersedes}: {key} is not a case of an earlier phase")
+                del cases[key]
+        for case in load_cases(folder):
+            cases[f"phase{n}/{case.name}"] = case
+    return cases
+
+
+def visible_examples(project_path: Path, phase: int) -> dict[str, Case]:
+    """The examples an agent has in its repo at `phase`: spec/examples, then for each later
+    phase drop the names in specN/REMOVE_EXAMPLES.txt and add (or overwrite) specN/examples."""
+    examples: dict[str, Case] = {}
+    for n in range(1, phase + 1):
+        spec = project_path / ("spec" if n == 1 else f"spec{n}")
+        remove = spec / "REMOVE_EXAMPLES.txt"
+        if remove.exists():
+            for name in remove.read_text().split():
+                examples.pop(name, None)
+        for path in sorted((spec / "examples").glob("*.json")):
+            examples[path.name] = load_case(path)
+    return examples

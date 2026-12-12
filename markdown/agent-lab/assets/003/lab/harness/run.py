@@ -1,7 +1,7 @@
-"""Run Claude Code headless on the grid, two phases per unit, grade each run, keep everything.
+"""Run Claude Code headless on the grid, a maintenance chain per unit, grade each run.
 
-A unit is (model, arm, project, repeat). Phase 1 builds the program from spec/; phase 2 is a
-fresh session that extends the phase-1 result with spec2/. Uses the Claude Code subscription
+A unit is (model, arm, project, repeat). Phase 1 builds the program from spec/; each later
+phase N is a fresh session that extends the phase N-1 result with specN/ (a change request). Uses the Claude Code subscription
 the `claude` CLI is logged in with (no API key). Resumable: finished runs are skipped.
 Stops scheduling new units at the first run that fails for an infrastructure reason (usage
 limit, auth, crash), without recording it.
@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from common import (ARMS, IGNORE, MODELS, RESULTS, SKELETONS, WORK_ROOT, Project, commit_all, git,
-                    load_projects, tool_env)
+                    last_phase, load_projects, read_list, spec_dir, tool_env)
 from grade import grade_repo
 from prompts import prompt
 
@@ -84,6 +84,8 @@ def done(rid: str) -> bool:
 def copy_spec(source: Path, dest: Path) -> None:
     shutil.copy(source / "README.md", dest / "README.md")
     (dest / "examples").mkdir(exist_ok=True)
+    for name in read_list(source / "REMOVE_EXAMPLES.txt"):
+        (dest / "examples" / name).unlink(missing_ok=True)
     for example in sorted((source / "examples").glob("*.json")):
         shutil.copy(example, dest / "examples" / example.name)
 
@@ -99,14 +101,14 @@ def start_phase1(work: Path, project: Project, arm: str) -> None:
     commit_all(work, "task as handed to the agent")
 
 
-def start_phase2(work: Path, project: Project, phase1_id: str) -> None:
+def start_change(work: Path, project: Project, phase: int, previous_id: str) -> None:
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
-    with tarfile.open(RESULTS / phase1_id / "repo.tar.gz") as archive:
+    with tarfile.open(RESULTS / previous_id / "repo.tar.gz") as archive:
         archive.extractall(work, filter="data")
-    copy_spec(project.path / "spec2", work)
-    commit_all(work, "phase-1 result with the extended README")
+    copy_spec(spec_dir(project, phase), work)
+    commit_all(work, f"phase-{phase - 1} result with the phase-{phase} README")
 
 
 def save_repo(work: Path, dest: Path) -> None:
@@ -221,7 +223,7 @@ def run_one(rid: str, model: str, arm: str, project: Project, repeat: int, phase
     if phase == 1:
         start_phase1(work, project, arm)
     else:
-        start_phase2(work, project, run_id(model, arm, project, repeat, 1))
+        start_change(work, project, phase, run_id(model, arm, project, repeat, phase - 1))
     text = prompt(phase, arm, project.binary)
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
            "--model", MODELS[model], "--setting-sources", "project,local", "--strict-mcp-config",
@@ -273,8 +275,8 @@ def run_one(rid: str, model: str, arm: str, project: Project, repeat: int, phase
 
 def report_line(meta: dict) -> str:
     g = meta["grade"]
-    phases = " ".join(f"{k}={g[k]['passed']}/{g[k]['total']}" for k in ("phase1", "phase2")
-                      if k in g)
+    phases = (f"all={g['all']['passed']}/{g['all']['total']} "
+              f"new={g['new']['passed']}/{g['new']['total']}")
     fb = meta["feedback"]
     return (f"  {meta['run_id']}: built={g['built']} {phases} crashes={len(g['crash_cases'])} "
             f"lines={g['lines']['program']}+{g['lines']['tests']} turns={meta['num_turns']} "
@@ -286,12 +288,12 @@ def report_line(meta: dict) -> str:
 def run_unit(unit: tuple, phases: list[int], args) -> None:
     model, arm, project, repeat = unit
     for phase in phases:
-        if STOP.is_set():
+        if STOP.is_set() or phase > last_phase(project):
             return
         rid = run_id(model, arm, project, repeat, phase)
         if done(rid):
             continue
-        if phase == 2 and not done(run_id(model, arm, project, repeat, 1)):
+        if phase > 1 and not done(run_id(model, arm, project, repeat, phase - 1)):
             return
         say(f"{rid} ...")
         meta = run_one(rid, model, arm, project, repeat, phase, args)
@@ -308,7 +310,8 @@ def main() -> None:
     parser.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
     parser.add_argument("--arms", nargs="+", default=ARMS, choices=ARMS)
     parser.add_argument("--projects", nargs="*", default=[])
-    parser.add_argument("--phases", nargs="+", type=int, default=[1, 2], choices=[1, 2])
+    parser.add_argument("--phases", nargs="+", type=int, default=[1, 2, 3, 4, 5, 6],
+                        choices=[1, 2, 3, 4, 5, 6])
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--limit", type=int, default=6, help="units (both phases) in this batch")
     parser.add_argument("--jobs", type=int, default=3, help="units run at the same time")
@@ -321,7 +324,8 @@ def main() -> None:
         sys.exit(f"sandbox needs {', '.join(missing)}")
 
     todo = [u for u in units(args.models, args.arms, args.projects, args.repeats)
-            if not all(done(run_id(*u, phase)) for phase in args.phases)]
+            if not all(done(run_id(*u, phase)) for phase in args.phases
+                       if phase <= last_phase(u[2]))]
     batch = todo[:args.limit]
     say(f"{len(todo)} unit(s) left; this batch: {len(batch)}, {args.jobs} at a time, "
         f"phases {args.phases}")

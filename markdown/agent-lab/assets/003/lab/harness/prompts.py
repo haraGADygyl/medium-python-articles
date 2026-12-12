@@ -41,6 +41,6 @@ contract.
 
 
 def prompt(phase: int, arm: str, binary: str) -> str:
-    template = PHASE1 if phase == 1 else PHASE2
+    template = PHASE1 if phase == 1 else PHASE2  # every change request uses PHASE2
     return template.format(binary=binary, language=LANGUAGE[arm],
                            run_line=RUN_LINE[arm].format(binary=binary))

@@ -4,15 +4,14 @@
     python verify.py --project tally # one project
     python verify.py --project tally --bench   # also time the reference on the benchmark
 
-For each project:
-  - project.json, both READMEs and every case file parse; case names are unique;
-  - every visible example is also passed by the reference (phase-1 examples by both references);
-  - reference/phase1 passes every phase-1 hidden case, with no crash;
-  - reference/phase2 passes every phase-1 and phase-2 hidden case, with no crash;
-  - both references are clean under mypy --strict;
-  - every sample bad solution passes every visible example of its phase and fails at least
-    one hidden case of its phase (phase-2 bad solutions: phase-1 or phase-2 cases);
-  - the benchmark input generates, and (with --bench) the reference runs it.
+For each project and each phase N (1 to the last phase with a reference):
+  - project.json, every README and every case file parse; case names are unique;
+  - reference/phaseN passes every example visible at phase N and every hidden case valid at
+    phase N (all cases of phases 1..N minus the ones listed in SUPERSEDES.txt), with no crash;
+  - every reference is clean under mypy --strict;
+  - every sample bad solution of phase N passes every example visible at phase N and fails at
+    least one hidden case valid at phase N;
+  - the benchmark input generates, and (with --bench) the last reference runs it.
 """
 
 import argparse
@@ -24,8 +23,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from cases import Case, load_cases, run_case
-from common import Project, load_projects, tool_env
+from cases import Case, load_cases, run_case, valid_cases, visible_examples
+from common import Project, last_phase, load_projects, read_list, spec_dir, tool_env
 
 
 def py(main: Path) -> list[str]:
@@ -66,38 +65,44 @@ def verify_project(project: Project, bench: bool) -> list[str]:
     for key in ("id", "binary", "title", "summary", "change_summary"):
         if key not in meta:
             errors.append(f"project.json missing {key}")
-    for readme in (root / "spec" / "README.md", root / "spec2" / "README.md"):
+    final = last_phase(project)
+    names = Counter()
+    for n in range(1, final + 1):
+        readme = spec_dir(project, n) / "README.md"
         if not readme.exists():
             errors.append(f"missing {readme.relative_to(root)}")
-    ex1 = load_cases(root / "spec" / "examples")
-    ex2 = load_cases(root / "spec2" / "examples")
-    hid1 = load_cases(root / "cases" / "phase1")
-    hid2 = load_cases(root / "cases" / "phase2")
-    names = Counter(c.name for c in ex1 + ex2 + hid1 + hid2)
+        names.update(c.name for c in load_cases(root / "cases" / f"phase{n}"))
+        names.update(c.name for c in load_cases(spec_dir(project, n) / "examples"))
     errors += [f"duplicate case name {n}" for n, k in names.items() if k > 1]
-    print(f"  {project.id}: examples {len(ex1)}+{len(ex2)}, hidden {len(hid1)}+{len(hid2)}, "
-          f"categories {sorted(Counter(c.category for c in hid1 + hid2))}")
 
-    ref1 = root / "reference" / "phase1" / "main.py"
-    ref2 = root / "reference" / "phase2" / "main.py"
-    errors += check_suite("reference/phase1", py(ref1), ex1 + hid1)
-    errors += check_suite("reference/phase2", py(ref2), ex1 + ex2 + hid1 + hid2)
-    errors += mypy_clean(ref1) + mypy_clean(ref2)
-
-    for phase, visible, hidden in (("phase1", ex1, hid1), ("phase2", ex1 + ex2, hid1 + hid2)):
-        bads = sorted((root / "bad" / phase).glob("*/main.py"))
+    for n in range(1, final + 1):
+        try:
+            hidden = valid_cases(root, n)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        visible = list(visible_examples(root, n).values())
+        new = load_cases(root / "cases" / f"phase{n}")
+        superseded = read_list(root / "cases" / f"phase{n}" / "SUPERSEDES.txt")
+        print(f"  {project.id} phase {n}: {len(visible)} visible examples, {len(new)} new hidden "
+              f"cases, {len(superseded)} superseded, {len(hidden)} valid; categories "
+              f"{dict(Counter(c.category for c in new))}")
+        ref = root / "reference" / f"phase{n}" / "main.py"
+        errors += check_suite(f"reference/phase{n}", py(ref), visible + list(hidden.values()))
+        errors += mypy_clean(ref)
+        bads = sorted((root / "bad" / f"phase{n}").glob("*/main.py"))
         if len(bads) < 3:
-            errors.append(f"bad/{phase}: {len(bads)} sample bad solutions, need at least 3")
+            errors.append(f"bad/phase{n}: {len(bads)} sample bad solutions, need at least 3")
         for bad in bads:
-            label = f"bad/{phase}/{bad.parent.name}"
+            label = f"bad/phase{n}/{bad.parent.name}"
             errors += check_suite(f"{label} (must pass visible examples)", py(bad), visible)
-            caught = first_failure(py(bad), hidden)
+            caught = first_failure(py(bad), list(hidden.values()))
             if caught is None:
                 errors.append(f"{label}: passes every hidden case, so the suite misses it")
             else:
                 print(f"    {label}: caught by {caught}")
 
-    errors += check_bench(project, ref2, bench)
+    errors += check_bench(project, root / "reference" / f"phase{final}" / "main.py", bench)
     return errors
 
 

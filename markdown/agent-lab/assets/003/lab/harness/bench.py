@@ -1,7 +1,7 @@
 """Time the finished programs on each project's large input, serially, on an idle machine.
 
-Benchmarks the phase-2 program of every unit (the final product; the benchmark input uses
-phase-2 features), plus the Python reference as a baseline. Each program runs REPEATS times;
+Benchmarks the final-phase program of every unit (the end of the maintenance chain; the
+benchmark input may use features of any phase), plus the last Python reference as a baseline. Each program runs REPEATS times;
 the median wall time and the largest peak RSS are kept, with whether the output matched the
 reference's output.
 
@@ -17,7 +17,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-from common import RESULTS, WORK_ROOT, load_projects, tool_env
+from common import RESULTS, WORK_ROOT, last_phase, load_projects, tool_env
 from grade import build
 
 REPEATS = 3
@@ -34,7 +34,7 @@ def bench_input(project) -> tuple[Path, dict, bytes]:
         folder.mkdir(parents=True, exist_ok=True)
         subprocess.run(["python3", str(project.path / "bench" / "make_input.py"), str(folder)],
                        check=True)
-        out = run_timed(["python3", str(project.path / "reference" / "phase2" / "main.py")],
+        out = run_timed(["python3", str(project.path / "reference" / f"phase{last_phase(project)}" / "main.py")],
                         folder, spec)
         expected.write_bytes(out["stdout"])
     return folder, spec, expected.read_bytes()
@@ -76,11 +76,11 @@ def main() -> None:
         refs = json.loads(ref_file.read_text()) if ref_file.exists() else {}
         if args.rerun or project.id not in refs:
             refs[project.id] = measure(
-                ["python3", str(project.path / "reference" / "phase2" / "main.py")],
+                ["python3", str(project.path / "reference" / f"phase{last_phase(project)}" / "main.py")],
                 folder, spec, expected)
             ref_file.write_text(json.dumps(refs, indent=2))
         print(f"{project.id} reference: {refs[project.id]}", flush=True)
-        for meta_file in sorted(RESULTS.glob(f"*-{project.id}-r*-p2/meta.json")):
+        for meta_file in sorted(RESULTS.glob(f"*-{project.id}-r*-p{last_phase(project)}/meta.json")):
             out_file = meta_file.with_name("bench.json")
             if out_file.exists() and not args.rerun:
                 continue
