@@ -1,0 +1,1156 @@
+ ember/codegen.py    | 188 +++++++++++++++++++++++++++++++++++++++-------------
+ ember/lexer.py      |   4 +-
+ ember/runtime.py    | 175 +++++++++++++++++++++++++++++++++++++++---------
+ ember/syntax.py     |  71 ++++++++++++++------
+ tests/fuzz.py       | 139 +++++++++++++++++++++++++++++---------
+ tests/test_ember.py | 116 ++++++++++++++++++++++++++++++--
+ 6 files changed, 559 insertions(+), 134 deletions(-)
+
+diff --git a/ember/codegen.py b/ember/codegen.py
+index 4bf9276..f048734 100644
+--- a/ember/codegen.py
++++ b/ember/codegen.py
+@@ -7,12 +7,20 @@ bookkeeping: the traceback's line number says where an error happened.
+ Names in generated code:
+     d       call depth of the running body
+     p_x     parameter x (a Python local)
+-    t0...   temporaries, reused stack-wise so that frames stay small
+-    v_x     global x when it is a value; unbound otherwise
+-    f_x     global x when it is a function; unbound otherwise
++    c_x     local name x of an enclosing function (a Python local here too)
++    t0...   temporaries, reused stack-wise so that frames stay small; `let ... in` names
++            live in them as well
++    v_x     global or built-in x
++    f_x     the same when its value is a function; unbound otherwise
+     h_N     a deeply nested sub-expression moved out to its own Python function
++    a_N     the code of an anonymous function
++    c       the tuple of values captured by an anonymous function
+ Names starting with `_` are the helpers in runtime.py.
+ 
++A function value is a Python function that takes the new call depth and the arguments. An
++anonymous one is a_N bound as a method to its captured values: unlike other callables,
++methods are called without using the C stack, which deep recursion would exhaust.
++
+ Type errors are left to Python where its rules agree with Ember's: a TypeError counts as an
+ error at the position of its line. Where they differ the code checks explicitly, except for
+ expressions that certainly give integers (`is_int` below).
+@@ -20,12 +28,13 @@ expressions that certainly give integers (`is_int` below).
+ 
+ from .errors import INT_MAX, INT_MIN, MAX_LENGTH, Pos
+ from .syntax import (
+-    BUILTINS, Arith, Call, Compare, Expr, If, Index, Int, ListOf, Logic, Name, Neg, Not,
+-    Str,
++    BUILTINS, Arith, Call, Compare, Expr, If, Index, Int, Lambda, LetIn, ListOf, Logic,
++    Name, Neg, Not, Str,
+ )
+ 
+ MAX_DEPTH = 10000
+ INT_BUILTINS = frozenset(("abs", "min", "max", "gcd", "len", "int"))
++CALLING_BUILTINS = frozenset(("map", "filter", "fold", "sort"))  # they need the call depth
+ # Python rejects source indented 100 levels or more; move code out well before that.
+ MAX_INDENT = 40
+ 
+@@ -43,28 +52,45 @@ class Unit:
+     ) -> None:
+         """Add a function that evaluates `results`; more than one gives a tuple."""
+         writer = _FunctionWriter(self, params)
+-        writer.write(name, results, is_call)
+-        # Only now, so that helpers added meanwhile are not interleaved.
++        writer.write(results, is_call)
++        self.add(writer, f"def {name}({', '.join(['d', *(f'p_{p}' for p in params)])}):")
++
++    def add(self, writer: "_FunctionWriter", *head: str) -> None:
++        """Add a finished function, preceded by lines that could not be known earlier."""
++        self.lines += head
++        self.positions += [None] * len(head)
+         self.lines += writer.lines
+         self.positions += writer.positions
+ 
++    def new_name(self, prefix: str) -> str:
++        self.next_helper += 1
++        return f"{prefix}{self.next_helper}"
++
+     def source(self) -> str:
+         return "\n".join(self.lines) + "\n"
+ 
+ 
++def _is_literal(atom: str) -> bool:
++    return atom[0].isdigit()
++
++
+ class _FunctionWriter:
+-    def __init__(self, unit: Unit, params: list[str]) -> None:
++    """Writes the body of one Python function; whoever adds it to the unit writes the `def`."""
++
++    def __init__(
++        self, unit: Unit, params: list[str], parent: "_FunctionWriter | None" = None
++    ) -> None:
+         self.unit = unit
+-        self.params = params
+-        self.param_set = frozenset(params)
+-        self.signature = "".join(f", p_{p}" for p in params)
++        self.parent = parent
++        # The atom and `is_int` (see `gen`) of every visible name bound in this function.
++        self.env: dict[str, tuple[str, bool]] = {p: (f"p_{p}", False) for p in params}
++        # The same, in the parent, for the names taken from there; here they are c_x.
++        self.captured: dict[str, tuple[str, bool]] = {}
+         self.lines: list[str] = []
+         self.positions: list[Pos | None] = []
+-        self.indent = 0
+-
+-    def write(self, name: str, results: list[Expr], is_call: bool) -> None:
+-        self.emit(f"def {name}(d{self.signature}):")
+         self.indent = 1
++
++    def write(self, results: list[Expr], is_call: bool) -> None:
+         if is_call:
+             self.emit(f"if d > {MAX_DEPTH}: raise _DepthError")
+         values = [self.gen(result, k)[0] for k, result in enumerate(results)]
+@@ -82,11 +108,29 @@ class _FunctionWriter:
+         if not is_int:
+             self.emit(f"if {atom}.__class__ is not int: raise _TypeError", pos)
+ 
++    def lookup(self, name: str) -> tuple[str, bool] | None:
++        """Find a local name, taking it from the enclosing functions if needed."""
++        writer: _FunctionWriter | None = self
++        between: list[_FunctionWriter] = []
++        while writer is not None:
++            found = writer.env.get(name)
++            if found is None and name in writer.captured:
++                found = f"c_{name}", writer.captured[name][1]
++            if found is not None:
++                if not _is_literal(found[0]):
++                    for inner in reversed(between):
++                        inner.captured[name] = found
++                        found = f"c_{name}", found[1]
++                return found
++            between.append(writer)
++            writer = writer.parent
++        return None
++
+     def gen(self, node: Expr, k: int) -> tuple[str, bool]:
+         """Emit code for `node`; return a Python atom holding its value, and `is_int`.
+ 
+-        The atom is an integer literal, a parameter or `t{k}`; temporaries below k are
+-        untouched. `is_int` is true when the value is certainly an integer.
++        The atom is an integer literal, that of a local name or `t{k}`; temporaries below k
++        are untouched. `is_int` is true when the value is certainly an integer.
+         """
+         t = f"t{k}"
+         is_int = True
+@@ -102,16 +146,16 @@ class _FunctionWriter:
+                 is_int = False
+             case Index(target, index, pos):
+                 a, _ = self.gen(target, k)
+-                if isinstance(target, Int):  # Python warns about indexing a literal
++                if _is_literal(a):  # Python warns about indexing a literal
+                     self.emit(f"{t} = {a}")
+                     a = t
+                 b, _ = self.gen(index, k + 1)
+                 self.emit(f"{t} = {a}[{b}]", pos)
+                 is_int = False
+             case Name(name, pos):
+-                if name in self.param_set:
+-                    return f"p_{name}", False
+-                # Built-ins are never bound as v_..., so they fail here as well.
++                local = self.lookup(name)
++                if local is not None:
++                    return local
+                 self.emit(f"{t} = v_{name}", pos)
+                 is_int = False
+             case Call():
+@@ -143,8 +187,42 @@ class _FunctionWriter:
+                 then_is_int = self.branch(then, k)
+                 self.emit("else:")
+                 is_int = self.branch(other, k) and then_is_int
++            case LetIn():
++                return self.let_in(node, k)
++            case Lambda():
++                self.closure(node, t)
++                is_int = False
+         return t, is_int
+ 
++    def let_in(self, node: LetIn, k: int) -> tuple[str, bool]:
++        """Do the work of `gen`. The name needs no code: it stands for its value's atom."""
++        bound = self.gen(node.value, k)
++        outer = self.env.get(node.name)
++        self.env[node.name] = bound
++        # When the name occupies t{k}, the body must leave that alone.
++        body_k = k + 1 if bound[0] == f"t{k}" else k
++        atom, is_int = self.gen(node.body, body_k)
++        if outer is None:
++            del self.env[node.name]
++        else:
++            self.env[node.name] = outer
++        if body_k != k and atom == f"t{body_k}":
++            self.emit(f"t{k} = {atom}")
++            atom = f"t{k}"
++        return atom, is_int
++
++    def closure(self, node: Lambda, target: str) -> None:
++        """Emit code that sets the target to a new function value."""
++        writer = _FunctionWriter(self.unit, node.params, self)
++        writer.write([node.body], is_call=True)
++        code = self.unit.new_name("a_")
++        head = [f"def {code}({', '.join(['c', 'd', *(f'p_{p}' for p in node.params)])}):"]
++        if writer.captured:
++            head.append(f" {''.join(f'c_{name}, ' for name in writer.captured)}= c")
++        self.unit.add(writer, *head)
++        values = "".join(f"{atom}, " for atom, _ in writer.captured.values())
++        self.emit(f"{target} = _Closure({code}, ({values}))")
++
+     def test(self, node: Expr, k: int, pos: Pos) -> tuple[str, Pos]:
+         """Emit code for a condition; it is a type error at `pos` if it gives no integer.
+ 
+@@ -154,13 +232,20 @@ class _FunctionWriter:
+         if isinstance(node, Compare):
+             a, a_is_int = self.gen(node.left, k)
+             b, b_is_int = self.gen(node.right, k + 1)
+-            # Python orders lists, and its list equality cannot handle deep nesting.
+-            if not (a_is_int or b_is_int):
+-                if node.op in ("==", "!="):
+-                    equal = f"({a} == {b} if {a}.__class__ is not list else _equal({a}, {b}))"
+-                    return equal if node.op == "==" else f"not {equal}", node.pos
++            plain = f"{a} {node.op} {b}"
++            if a_is_int and b_is_int:
++                return plain, node.pos
++            if node.op in ("==", "!="):
++                # Python compares functions, and its list equality cannot handle deep nesting.
++                if a_is_int or b_is_int:
++                    is_plain = f"{b if a_is_int else a}.__class__ is int"
++                else:
++                    is_plain = f"{a}.__class__ is {b}.__class__ in _PLAIN"
++                negation = "not " if node.op == "!=" else ""
++                return f"({plain} if {is_plain} else {negation}_equal({a}, {b}))", node.pos
++            if not (a_is_int or b_is_int):  # Python orders lists
+                 self.emit(f"if {a}.__class__ is list: raise _TypeError", node.pos)
+-            return f"{a} {node.op} {b}", node.pos
++            return plain, node.pos
+         atom, is_int = self.gen(node, k)
+         self.check_int(atom, is_int, pos)
+         return atom, pos
+@@ -197,10 +282,12 @@ class _FunctionWriter:
+ 
+     def moved(self, node: Expr) -> str:
+         """Move a sub-expression to its own Python function; return the call of it."""
+-        helper = f"h_{self.unit.next_helper}"
+-        self.unit.next_helper += 1
+-        self.unit.add_function(helper, self.params, [node])
+-        return f"{helper}(d{self.signature})"
++        writer = _FunctionWriter(self.unit, [], self)
++        writer.write([node], is_call=False)
++        helper = self.unit.new_name("h_")
++        params = "".join(f", c_{name}" for name in writer.captured)
++        self.unit.add(writer, f"def {helper}(d{params}):")
++        return f"{helper}(d{''.join(f', {atom}' for atom, _ in writer.captured.values())})"
+ 
+     def arith(self, node: Arith, k: int) -> bool:
+         """Emit code that sets t{k} to the result; return `is_int`."""
+@@ -245,22 +332,31 @@ class _FunctionWriter:
+ 
+     def call(self, node: Call, k: int) -> bool:
+         """Emit code that sets t{k} to the result; return `is_int`."""
+-        t, name, pos = f"t{k}", node.name, node.pos
+-        if name in self.param_set:
+-            # Fails before the arguments are evaluated, so they need no code.
+-            self.emit("raise _NotAFunction", pos)
+-            return False
+-        if name not in BUILTINS:
+-            # The name is looked up before the arguments are evaluated.
+-            self.emit(f"{t} = f_{name}", pos)
+-            atoms = [self.gen(arg, k + 1 + i)[0] for i, arg in enumerate(node.args)]
+-            # A wrong number of arguments is a Python TypeError on this line.
+-            self.emit(f"{t} = {t}({', '.join(['d + 1', *atoms])})", pos)
+-            return False
++        callee = node.callee
++        if isinstance(callee, Name) and callee.name in BUILTINS:
++            return self.builtin_call(callee.name, node, k)
++        t, pos = f"t{k}", node.pos
++        # The callee is evaluated and checked before the arguments are evaluated.
++        if isinstance(callee, Name) and pos == callee.pos and self.lookup(callee.name) is None:
++            self.emit(f"{t} = f_{callee.name}", pos)
++            function = t
++        else:
++            function, is_int = self.gen(callee, k)
++            if is_int:
++                self.emit("raise _NotAFunction", pos)
++                return False  # the arguments need no code
++            self.emit(f"if {function}.__class__ not in _FUNCTIONS: raise _NotAFunction", pos)
++        atoms = [self.gen(arg, k + 1 + i)[0] for i, arg in enumerate(node.args)]
++        # A wrong number of arguments is a Python TypeError on this line.
++        self.emit(f"{t} = {function}({', '.join(['d + 1', *atoms])})", pos)
++        return False
++
++    def builtin_call(self, name: str, node: Call, k: int) -> bool:
++        t, pos = f"t{k}", node.pos
+         args = [self.gen(arg, k + i) for i, arg in enumerate(node.args)]
+         atoms = [atom for atom, _ in args]
+-        count = BUILTINS[name]
+-        if (not args) if count is None else len(args) != count:
++        low, high = BUILTINS[name]
++        if not low <= len(args) <= high:
+             self.emit("raise _WrongCount", pos)
+             return False
+         if name in ("min", "max"):
+@@ -269,6 +365,8 @@ class _FunctionWriter:
+             # Python rejects a mix of types, so one integer argument vouches for all.
+             self.check_int(t, any(is_int for _, is_int in args), pos)
+             return True
++        if name in CALLING_BUILTINS:
++            atoms.insert(0, "d + 1")
+         self.emit(f"{t} = _{name}({', '.join(atoms)})", pos)
+         if name in ("abs", "gcd"):
+             self.emit(f"if {t} > {INT_MAX}: raise _Overflow", pos)
+diff --git a/ember/lexer.py b/ember/lexer.py
+index aa167b1..3505d5f 100644
+--- a/ember/lexer.py
++++ b/ember/lexer.py
+@@ -9,10 +9,10 @@ from typing import NamedTuple
+ 
+ from .errors import INT_MAX
+ 
+-KEYWORDS = frozenset("let fn print if then else and or not".split())
++KEYWORDS = frozenset("let fn print if then else and or not in".split())
+ 
+ _TOKEN = re.compile(
+-    r"(?P<int>[0-9]+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)|(?P<sym>\*\*|[=!<>]=|[-+*/%<>=(),\[\]])"
++    r"(?P<int>[0-9]+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)|(?P<sym>\*\*|=>|[=!<>]=|[-+*/%<>=(),\[\]])"
+ )
+ # The part of a string literal up to its closing quote or first problem.
+ _STRING_BODY = re.compile(r'(?:[^"\\]++|\\["\\nt])*+')
+diff --git a/ember/runtime.py b/ember/runtime.py
+index fbce275..2f0d1b8 100644
+--- a/ember/runtime.py
++++ b/ember/runtime.py
+@@ -2,7 +2,8 @@
+ 
+ import math
+ import re
+-from types import TracebackType
++from collections.abc import Callable
++from types import FunctionType, MethodType, TracebackType
+ from typing import Any, TextIO
+ 
+ from .codegen import Unit
+@@ -10,7 +11,11 @@ from .errors import INT_MAX, INT_MIN, MAX_LENGTH, EmberError, Pos
+ from .syntax import BUILTINS, Expr, Fn, Let, Print, Statement
+ 
+ 
+-type Value = int | str | list[Any]  # lists are never modified
++type Function = FunctionType | MethodType  # see codegen.py
++type Value = int | str | list[Any] | Function  # lists are never modified
++
++_FUNCTIONS = frozenset((FunctionType, MethodType))
++_PLAIN = frozenset((int, str))  # kinds for which Python's == is Ember's
+ 
+ 
+ class _RuntimeFailure(Exception):
+@@ -70,10 +75,20 @@ def _too_long(x: str | list[Any]) -> _RuntimeFailure:
+     return _StringTooLong() if isinstance(x, str) else _ListTooLong()
+ 
+ 
++def _text(x: Value) -> str:
++    """Return the text of anything but a list."""
++    if isinstance(x, FunctionType):
++        return f"<fn {x.__name__.removeprefix('f_')}>"
++    return "<fn>" if isinstance(x, MethodType) else str(x)
++
++
+ def _render(x: Value, limit: float = math.inf) -> str:
+-    """Return the text `print` writes for a value, refusing a list's text over the limit."""
++    """Return the text `print` writes for a value, refusing a text over the limit."""
+     if not isinstance(x, list):
+-        return str(x)
++        text = _text(x)
++        if len(text) > limit:
++            raise _StringTooLong
++        return text
+     # Python's own str() cannot handle deep nesting.
+     pieces = ["["]
+     length = 1
+@@ -82,7 +97,7 @@ def _render(x: Value, limit: float = math.inf) -> str:
+     while stack:
+         for item in stack[-1]:
+             nested = isinstance(item, list)
+-            piece = separator + ("[" if nested else str(item))
++            piece = separator + ("[" if nested else _text(item))
+             pieces.append(piece)
+             length += len(piece)
+             if length > limit:
+@@ -106,27 +121,28 @@ def _str(x: Value) -> str:
+     return _render(x, MAX_LENGTH)
+ 
+ 
+-def _equal(a: list[Any], b: Value) -> bool:
+-    """Compare a list with any value."""
+-    if not isinstance(b, list):
+-        return False
+-    pending = [(a, b)]
+-    # Lists may share parts; comparing no pair twice avoids exponential time.
++def _equal(a: Value, b: Value) -> bool:
++    """Compare pair by pair, strictly in order: the first function met is an error."""
++    stack = [iter([(a, b)])]
++    # Lists may share parts; comparing no pair twice avoids exponential time. A pair met
++    # again was found equal, or the comparison would have stopped.
+     seen: set[tuple[int, int]] = set()
+-    while pending:
+-        left, right = pending.pop()
+-        if len(left) != len(right):
+-            return False
+-        for x, y in zip(left, right):
+-            if x is y:
+-                continue
+-            if isinstance(x, list) and isinstance(y, list):
++    while stack:
++        for x, y in stack[-1]:
++            if x.__class__ is list and y.__class__ is list:
++                if len(x) != len(y):
++                    return False
+                 key = id(x), id(y)
+                 if key not in seen:
+                     seen.add(key)
+-                    pending.append((x, y))
++                    stack.append(zip(x, y))
++                    break
++            elif x.__class__ in _FUNCTIONS or y.__class__ in _FUNCTIONS:
++                raise _TypeError
+             elif x != y:
+                 return False
++        else:
++            stack.pop()
+     return True
+ 
+ 
+@@ -152,7 +168,7 @@ def _repeat(a: Value, b: Value) -> str | list[Any]:
+     """Multiply when at least one operand is not an integer."""
+     if isinstance(a, int):
+         a, b = b, a
+-    if isinstance(a, int) or not isinstance(b, int):
++    if not isinstance(a, (str, list)) or not isinstance(b, int):
+         raise _TypeError
+     if b < 0:
+         raise _NegativeRepeat
+@@ -210,7 +226,101 @@ def _pow(a: int, b: int) -> int:
+     return result
+ 
+ 
++# The built-ins that call functions; `d` is the call depth the bodies of those run at.
++
++
++def _check_call(f: Value, xs: Value) -> None:
++    if f.__class__ not in _FUNCTIONS or not isinstance(xs, list):
++        raise _TypeError
++
++
++def _map(d: int, f: Any, xs: list[Any]) -> list[Any]:
++    _check_call(f, xs)
++    return [f(d, x) for x in xs]
++
++
++def _filter(d: int, f: Any, xs: list[Any]) -> list[Any]:
++    _check_call(f, xs)
++    kept = []
++    for x in xs:
++        keep = f(d, x)
++        if not isinstance(keep, int):
++            raise _TypeError
++        if keep:
++            kept.append(x)
++    return kept
++
++
++def _fold(d: int, f: Any, value: Value, xs: list[Any]) -> Value:
++    _check_call(f, xs)
++    for x in xs:
++        value = f(d, value, x)
++    return value
++
++
++def _sort(d: int, xs: list[Any], *key: Any) -> list[Any]:
++    if key:
++        keys = _map(d, key[0], xs)
++    elif isinstance(xs, list):
++        keys = xs
++    else:
++        raise _TypeError
++    kinds = {x.__class__ for x in keys}
++    if len(kinds) > 1 or not kinds <= _PLAIN:
++        raise _TypeError
++    if not key:
++        return sorted(xs)
++    return [xs[i] for i in sorted(range(len(xs)), key=keys.__getitem__)]
++
++
++_CALLING: dict[str, Any] = {"map": _map, "filter": _filter, "fold": _fold, "sort": _sort}
++
++
++# Built-ins as function values. Generated code calls the helpers directly when it can.
++
++
++def _int_result(function: Callable[..., Any]) -> Callable[..., int]:
++    """Add the checks that generated code makes after calling abs, gcd, min or max."""
++
++    def checked(*args: Any) -> int:
++        # min and max accept a single argument only as a sequence.
++        result = function(*args) if len(args) > 1 or function is abs else args[0]
++        if not isinstance(result, int):
++            raise _TypeError
++        if result > INT_MAX:
++            raise _Overflow
++        return result
++
++    return checked
++
++
++def _builtin_value(name: str, function: Any) -> FunctionType:
++    low, high = BUILTINS[name]
++    needs_depth = name in _CALLING
++
++    def value(d: int, *args: Any) -> Any:
++        if not low <= len(args) <= high:
++            raise _WrongCount
++        return function(d, *args) if needs_depth else function(*args)
++
++    value.__name__ = name
++    return value
++
++
++_BUILTIN_VALUES = {
++    name: _builtin_value(name, function)
++    for name, function in {
++        "abs": _int_result(abs), "min": _int_result(min), "max": _int_result(max),
++        "gcd": _int_result(math.gcd), "len": len, "str": _str, "int": _int,
++        "push": _push, "slice": _slice, "range": _range, **_CALLING,
++    }.items()
++}
++
++
+ _HELPERS: dict[str, Any] = {
++    "_Closure": MethodType,
++    "_FUNCTIONS": _FUNCTIONS,
++    "_PLAIN": _PLAIN,
+     "_Overflow": _Overflow,
+     "_NotAFunction": _NotAFunction,
+     "_WrongCount": _WrongCount,
+@@ -232,6 +342,8 @@ _HELPERS: dict[str, Any] = {
+     "_push": _push,
+     "_slice": _slice,
+     "_range": _range,
++    **{"_" + name: function for name, function in _CALLING.items()},
++    **{"v_" + name: value for name, value in _BUILTIN_VALUES.items()},
+ }
+ 
+ 
+@@ -247,16 +359,22 @@ class Interpreter:
+             match statement:
+                 case Let(name, value):
+                     result = self.evaluate([value])
+-                    self.globals.pop("f_" + name, None)
+-                    self.globals["v_" + name] = result
++                    self.bind(name, result)
+                 case Fn(name, params, body):
+-                    self.globals.pop("v_" + name, None)
+                     self.define("f_" + name, params, [body], is_call=True)
++                    self.bind(name, self.globals["f_" + name])
+                 case Print(values):
+                     result = self.evaluate(values)
+                     results = result if len(values) > 1 else (result,)
+                     self.out.write(" ".join(map(_render, results)) + "\n")
+ 
++    def bind(self, name: str, value: Value) -> None:
++        self.globals["v_" + name] = value
++        if value.__class__ in _FUNCTIONS:
++            self.globals["f_" + name] = value
++        else:
++            self.globals.pop("f_" + name, None)
++
+     def define(self, name: str, params: list[str], results: list[Expr], is_call: bool) -> None:
+         """Compile a Python function and bind it in the generated code's globals."""
+         unit = Unit(self.next_helper)
+@@ -291,12 +409,9 @@ class Interpreter:
+         if isinstance(error, _RuntimeFailure):
+             return error.message
+         if isinstance(error, NameError):
+-            kind, name = error.name[:2], error.name[2:]
+-            if kind == "f_" and "v_" + name in self.globals:
+-                return "not a function"
+-            if kind == "v_" and ("f_" + name in self.globals or name in BUILTINS):
+-                return "not a value"
+-            return "undefined name"
++            # f_x is also unbound when x is bound to a value that is not a function.
++            bound = "v_" + error.name[2:] in self.globals
++            return _NotAFunction.message if bound else "undefined name"
+         if isinstance(error, IndexError):
+             return "index out of range"
+         # Python's TypeError: either a generated function called with a wrong number of
+diff --git a/ember/syntax.py b/ember/syntax.py
+index 48871de..e32f741 100644
+--- a/ember/syntax.py
++++ b/ember/syntax.py
+@@ -1,14 +1,17 @@
+ """Syntax tree and recursive-descent parser, one function per grammar rule."""
+ 
++import math
+ from dataclasses import dataclass
+ 
+ from .errors import EmberError, Pos
+ from .lexer import Token, tokenize
+ 
+-# Number of arguments of each built-in function; None means one or more.
+-BUILTINS: dict[str, int | None] = {
+-    "abs": 1, "min": None, "max": None, "gcd": 2, "len": 1, "str": 1, "int": 1,
+-    "push": 2, "slice": 3, "range": 2,
++# Smallest and largest number of arguments of each built-in function.
++BUILTINS: dict[str, tuple[int, float]] = {
++    "abs": (1, 1), "min": (1, math.inf), "max": (1, math.inf), "gcd": (2, 2),
++    "len": (1, 1), "str": (1, 1), "int": (1, 1),
++    "push": (2, 2), "slice": (3, 3), "range": (2, 2),
++    "map": (2, 2), "filter": (2, 2), "fold": (3, 3), "sort": (1, 2),
+ }
+ COMPARISONS = frozenset(("==", "!=", "<", "<=", ">", ">="))
+ 
+@@ -36,9 +39,9 @@ class Name:
+ 
+ @dataclass(slots=True)
+ class Call:
+-    name: str
++    callee: "Expr"
+     args: list["Expr"]
+-    pos: Pos
++    pos: Pos  # of the callee if that is a name written on its own, else of the "("
+ 
+ 
+ @dataclass(slots=True)
+@@ -92,8 +95,22 @@ class If:
+     pos: Pos
+ 
+ 
++@dataclass(slots=True)
++class LetIn:
++    name: str
++    value: "Expr"
++    body: "Expr"
++
++
++@dataclass(slots=True)
++class Lambda:
++    params: list[str]
++    body: "Expr"
++
++
+ type Expr = (
+     Int | Str | ListOf | Name | Call | Index | Neg | Not | Arith | Compare | Logic | If
++    | LetIn | Lambda
+ )
+ 
+ 
+@@ -171,14 +188,10 @@ class _LineParser:
+ 
+     def statement(self) -> Statement:
+         if self.kind == "let":
+-            self.advance()
+-            name = self.new_name("name")
+-            self.expect("=")
+-            return Let(name, self.expr())
++            return Let(*self.binding())
+         if self.kind == "fn":
+             self.advance()
+             name = self.new_name("function name")
+-            self.expect("(")
+             params = self.params()
+             self.expect("=")
+             return Fn(name, params, self.expr())
+@@ -191,6 +204,13 @@ class _LineParser:
+             return Print(values)
+         raise self.fail("expected a statement")
+ 
++    def binding(self) -> tuple[str, Expr]:
++        """Parse `let NAME = expr`."""
++        self.expect("let")
++        name = self.new_name("name")
++        self.expect("=")
++        return name, self.expr()
++
+     def new_name(self, description: str) -> str:
+         if self.kind == "name":
+             text = self.tokens[self.index].text
+@@ -199,6 +219,8 @@ class _LineParser:
+         return self.expect("name", description).text
+ 
+     def params(self) -> list[str]:
++        """Parse a parameter list with its parentheses."""
++        self.expect("(")
+         params: dict[str, None] = {}
+         if self.kind != ")":
+             while True:
+@@ -214,6 +236,15 @@ class _LineParser:
+     # Expressions
+ 
+     def expr(self) -> Expr:
++        if self.kind == "let":
++            name, value = self.binding()
++            self.expect("in")
++            return LetIn(name, value, self.expr())
++        if self.kind == "fn":
++            self.advance()
++            params = self.params()
++            self.expect("=>")
++            return Lambda(params, self.expr())
+         if self.kind != "if":
+             return self.or_()
+         pos = self.pos()
+@@ -287,12 +318,16 @@ class _LineParser:
+         return base
+ 
+     def postfix(self) -> Expr:
++        name_pos = self.pos() if self.kind == "name" else None
+         target = self.atom()
+-        while self.kind == "[":
++        while self.kind in ("[", "("):
+             pos = self.pos()
+-            self.advance()
+-            target = Index(target, self.expr(), pos)
+-            self.expect("]")
++            if self.advance().kind == "[":
++                target = Index(target, self.expr(), pos)
++                self.expect("]")
++            else:
++                target = Call(target, self.items(")"), name_pos or pos)
++            name_pos = None
+         return target
+ 
+     def atom(self) -> Expr:
+@@ -302,11 +337,7 @@ class _LineParser:
+             return Str(self.advance().text)
+         if self.kind == "name":
+             pos = self.pos()
+-            name = self.advance().text
+-            if self.kind != "(":
+-                return Name(name, pos)
+-            self.advance()
+-            return Call(name, self.items(")"), pos)
++            return Name(self.advance().text, pos)
+         if self.kind == "[":
+             self.advance()
+             return ListOf(self.items("]"))
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index ad63ddf..c6feac4 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -10,6 +10,7 @@ import random
+ import re
+ import sys
+ from collections import Counter
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -19,8 +20,8 @@ from ember import codegen, runtime
+ from ember.errors import INT_MAX, INT_MIN, EmberError, Pos
+ from ember.runtime import Interpreter
+ from ember.syntax import (
+-    BUILTINS, Arith, Call, Compare, Expr, Fn, If, Index, Int, Let, ListOf, Logic, Name, Neg,
+-    Not, Print, Statement, Str, parse_program,
++    BUILTINS, Arith, Call, Compare, Expr, Fn, If, Index, Int, Lambda, Let, LetIn, ListOf,
++    Logic, Name, Neg, Not, Print, Statement, Str, parse_program,
+ )
+ 
+ DEPTH = 12
+@@ -33,7 +34,7 @@ NAMES = list("abcfgh")
+ ATOMS = ["0", "1", "2", "3", "7", "63", str(INT_MAX), f"(-{INT_MAX} - 1)", *list("abcabcabcabc")]
+ STRINGS = ['""', '"a"', '"b"', '"ab"', '"12"', '"+7"', '"-9223372036854775808"', '"\\n"', '"\u00e9"', "s", "s"]
+ LISTS = ["[]", "[1]", "[1, 2]", '["a", 1]', "[[1], []]", "l", "l", "l", "m"]
+-STRING_SHARE = LIST_SHARE = 0.0  # chosen per program
++STRING_SHARE = LIST_SHARE = FN_SHARE = 0.0  # chosen per program
+ COMPARE = {
+     "==": operator.eq, "!=": operator.ne, "<": operator.lt,
+     "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+@@ -54,11 +55,45 @@ class OutOfFuel(Exception):
+     pass
+ 
+ 
++@dataclass
++class Function:
++    name: str | None
++    params: list[str]
++    body: Expr | None  # None for built-ins
++    env: dict[str, Any]
++
++
+ def expression(rand: random.Random, depth: int) -> str:
+     def sub() -> str:
+         return expression(rand, depth - 1)
+ 
++    def function(params: int) -> str:
++        if rand.random() < 0.3:
++            return rand.choice([*"fghabc", *BUILTINS, f"({sub()})"])
++        params = params if rand.random() < 0.95 else rand.randint(0, 3)
++        return f"fn({', '.join(rand.sample('abcfs', params))}) => {sub()}"
++
+     r = rand.random()
++    if depth > 0 and rand.random() < FN_SHARE:
++        if r < 0.25:
++            return f"(let {rand.choice('abcfgs')} = {sub()} in {sub()})"
++        if r < 0.35:
++            return f"(let {rand.choice('abcfgs')} = {function(1)} in {sub()})"
++        if r < 0.5:
++            count = rand.randint(0, 2)
++            return f"({function(count)})({', '.join(sub() for _ in range(count))})"
++        if r < 0.55:
++            return f"({function(1)})"
++        if r < 0.6:
++            return f"{rand.choice('fgh')}({sub()})({sub()})"
++        items = f"{rand.choice(['range(0, 3)', 'l', '[b, a, c, 1]', sub()])}"
++        name = rand.choice(["map", "filter", "fold", "sort", "sort"])
++        called = name if rand.random() < 0.8 else f"({name})"
++        if name == "fold":
++            return f"{called}({function(2)}, {sub()}, {items})"
++        if name == "sort":
++            return f"sort({items}{rand.choice(['', ', ' + function(1)])})"
++        return f"{called}({function(1)}, {items})"
+     if rand.random() < LIST_SHARE / 2:
+         if depth <= 0:
+             return rand.choice(LISTS)
+@@ -96,7 +131,8 @@ def expression(rand: random.Random, depth: int) -> str:
+ 
+ 
+ def program(rand: random.Random) -> str:
+-    global STRING_SHARE, LIST_SHARE
++    global STRING_SHARE, LIST_SHARE, FN_SHARE
++    FN_SHARE = rand.choice([0, 0.1, 0.3, 0.6])
+     LIST_SHARE = rand.choice([0, 0.1, 0.5, 0.9])
+     STRING_SHARE = rand.choice([0, 0.05, 0.3, 0.8])
+     lines = []
+@@ -116,7 +152,9 @@ def program(rand: random.Random) -> str:
+ 
+ class Reference:
+     def __init__(self) -> None:
+-        self.globals: dict[str, int | str | list[Any] | Fn] = {}
++        self.globals: dict[str, Any] = {
++            name: Function(name, [], None, {}) for name in BUILTINS
++        }
+         self.fuel = 20000
+         self.out = ""
+ 
+@@ -125,8 +163,8 @@ class Reference:
+             match statement:
+                 case Let(name, value):
+                     self.globals[name] = self.eval(value, {}, 0)
+-                case Fn(name):
+-                    self.globals[name] = statement
++                case Fn(name, params, body):
++                    self.globals[name] = Function(name, params, body, {})
+                 case Print(values):
+                     results = [self.show(self.eval(value, {}, 0)) for value in values]
+                     self.out += " ".join(results) + "\n"
+@@ -134,13 +172,17 @@ class Reference:
+     def show(self, value: Any) -> str:
+         if isinstance(value, list):
+             return "[" + ", ".join(map(self.show, value)) + "]"
++        if isinstance(value, Function):
++            return f"<fn {value.name}>" if value.name else "<fn>"
+         return str(value)
+ 
+-    def equal(self, a: Any, b: Any) -> bool:
++    def equal(self, a: Any, b: Any, pos: Pos) -> bool:
++        if isinstance(a, Function) or isinstance(b, Function):
++            raise EmberError(pos, "type error")
+         if type(a) is not type(b):
+             return False
+         if isinstance(a, list):
+-            return len(a) == len(b) and all(map(self.equal, a, b))
++            return len(a) == len(b) and all(self.equal(x, y, pos) for x, y in zip(a, b))
+         return a == b
+ 
+     def check(self, value: int, pos: Pos) -> int:
+@@ -170,7 +212,7 @@ class Reference:
+                 return [ev(item) for item in items]
+             case Index(target, index, pos):
+                 x, i = ev(target), ev(index)
+-                if isinstance(x, int) or not isinstance(i, int):
++                if not isinstance(x, (str, list)) or not isinstance(i, int):
+                     raise EmberError(pos, "type error")
+                 i += len(x) if i < 0 else 0
+                 if not 0 <= i < len(x):
+@@ -178,10 +220,13 @@ class Reference:
+                 return x[i]
+             case Name(name, pos):
+                 bound = env.get(name, self.globals.get(name))
+-                if isinstance(bound, (int, str, list)):
+-                    return bound
+-                known = bound is not None or name in BUILTINS
+-                raise EmberError(pos, "not a value" if known else "undefined name")
++                if bound is None:
++                    raise EmberError(pos, "undefined name")
++                return bound
++            case LetIn(name, value, body):
++                return self.eval(body, env | {name: ev(value)}, depth)
++            case Lambda(params, body):
++                return Function(None, params, body, env)
+             case Neg(operand, pos):
+                 return self.check(-self.integer(ev(operand), pos), pos)
+             case Not(operand, pos):
+@@ -189,8 +234,8 @@ class Reference:
+             case Compare(op, left, right, pos):
+                 a, b = ev(left), ev(right)
+                 if op in ("==", "!="):
+-                    return int(self.equal(a, b) == (op == "=="))
+-                if type(a) is not type(b) or isinstance(a, list):
++                    return int(self.equal(a, b, pos) == (op == "=="))
++                if type(a) is not type(b) or isinstance(a, (list, Function)):
+                     raise EmberError(pos, "type error")
+                 return int(COMPARE[op](a, b))
+             case Logic(op, left, right, pos):
+@@ -208,6 +253,8 @@ class Reference:
+                 return self.call(node, env, depth)
+ 
+     def sequence_arith(self, op: str, a: Any, b: Any, pos: Pos) -> Any:
++        if isinstance(a, Function) or isinstance(b, Function):
++            raise EmberError(pos, "type error")
+         if op == "+" and type(a) is type(b):
+             result_length = len(a) + len(b)
+         elif op == "*" and (isinstance(a, int) or isinstance(b, int)):
+@@ -242,31 +289,63 @@ class Reference:
+         return quotient if op == "/" else a - quotient * b
+ 
+     def call(self, node: Call, env: dict[str, Any], depth: int) -> Any:
+-        name, pos = node.name, node.pos
+-        bound: Any = BUILTINS if name in BUILTINS else env.get(name, self.globals.get(name))
+-        if bound is None:
+-            raise EmberError(pos, "undefined name")
+-        if isinstance(bound, (int, str, list)):
+-            raise EmberError(pos, "not a function")
+-        args = [self.eval(arg, env, depth) for arg in node.args]
+-        if isinstance(bound, Fn):
++        function = self.eval(node.callee, env, depth)
++        if not isinstance(function, Function):
++            raise EmberError(node.pos, "not a function")
++        return self.apply(
++            function, [self.eval(arg, env, depth) for arg in node.args], node.pos, depth
++        )
++
++    def apply(self, bound: Function, args: list[Any], pos: Pos, depth: int) -> Any:
++        name = bound.name
++        if bound.body is not None:
+             if len(args) != len(bound.params):
+                 raise EmberError(pos, "wrong number of arguments")
+             if depth >= DEPTH:
+                 raise EmberError(pos, "recursion limit")
+-            return self.eval(bound.body, dict(zip(bound.params, args)), depth + 1)
++            return self.eval(bound.body, bound.env | dict(zip(bound.params, args)), depth + 1)
+         if not args or len(args) != {
+             "abs": 1, "gcd": 2, "len": 1, "str": 1, "int": 1,
+-            "push": 2, "slice": 3, "range": 2,
+-        }.get(name, len(args)):
++            "push": 2, "slice": 3, "range": 2, "map": 2, "filter": 2, "fold": 3,
++        }.get(name, len(args)) or name == "sort" and len(args) > 2:
+             raise EmberError(pos, "wrong number of arguments")
++        if name in ("map", "filter", "fold", "sort"):
++            if name == "sort":
++                xs, f = args[0], args[1] if len(args) == 2 else None
++            else:
++                f, xs = args[0], args[-1]
++            if not isinstance(xs, list) or not (isinstance(f, Function) or f is None):
++                raise EmberError(pos, "type error")
++            if name == "fold":
++                value = args[1]
++                for x in xs:
++                    value = self.apply(f, [value, x], pos, depth)
++                return value
++            results = []
++            for x in xs:
++                results.append(x if f is None else self.apply(f, [x], pos, depth))
++                if name == "filter":
++                    self.integer(results[-1], pos)
++            if name == "map":
++                return results
++            if name == "filter":
++                return [x for x, keep in zip(xs, results) if keep != 0]
++            if not (all(isinstance(x, int) for x in results) or all(isinstance(x, str) for x in results)):
++                raise EmberError(pos, "type error")
++            done: list[tuple[Any, Any]] = []  # insertion sort
++            for key, x in zip(results, xs):
++                at = len(done)
++                while at and done[at - 1][0] > key:
++                    at -= 1
++                done.insert(at, (key, x))
++            return [x for _, x in done]
+         if name == "len":
+-            if isinstance(args[0], int):
++            if not isinstance(args[0], (str, list)):
+                 raise EmberError(pos, "type error")
+             return len(args[0])
+         if name == "str":
+             text = self.show(args[0])
+-            if isinstance(args[0], list) and len(text) > MAX_LENGTH:
++            if len(text) > MAX_LENGTH:
+                 raise EmberError(pos, "string too long")
+             return text
+         if name == "push":
+@@ -277,7 +356,7 @@ class Reference:
+             return args[0] + [args[1]]
+         if name == "slice":
+             x, *bounds = args
+-            if isinstance(x, int) or not all(isinstance(bound, int) for bound in bounds):
++            if not isinstance(x, (str, list)) or not all(isinstance(bound, int) for bound in bounds):
+                 raise EmberError(pos, "type error")
+             low, high = (
+                 min(max(bound + len(x) if bound < 0 else bound, 0), len(x)) for bound in bounds
+diff --git a/tests/test_ember.py b/tests/test_ember.py
+index fa51653..7299088 100644
+--- a/tests/test_ember.py
++++ b/tests/test_ember.py
+@@ -114,8 +114,8 @@ class EmberTest(unittest.TestCase):
+             ("abs(1, 1 / 0)", "7:16", "division by zero"), ("abs(1, 2)", "7:7", "wrong number"),
+             ("min()", "7:7", "wrong number"), ("gcd(1)", "7:7", "wrong number"),
+             ("abs(m)", "7:7", "integer overflow"), ("gcd(m, 0)", "7:7", "integer overflow"),
+-            ("gcd(m, m)", "7:7", "integer overflow"), ("f + 1", "7:7", "not a value"),
+-            ("abs", "7:7", "not a value"), ("u + 1 / 0", "7:7", "undefined name"),
++            ("gcd(m, m)", "7:7", "integer overflow"), ("f + 1", "7:9", "type error"),
++            ("-abs", "7:7", "type error"), ("u + 1 / 0", "7:7", "undefined name"),
+             ("1 / 0 + u", "7:9", "division by zero"), ("1 and u", "7:13", "undefined name"),
+         ):
+             with self.subTest(expr):
+@@ -151,7 +151,7 @@ class EmberTest(unittest.TestCase):
+             (r'print 1 2 "\q"', 9, ""), ('print "a" "b"', 11, ""), (f'print "{EMOJI}{E_ACUTE}" $', 12, ""),
+             ('let "a" = 1', 5, ""), ("let len = 1", 5, ""), ("fn str() = 1", 4, ""),
+             ("fn f(int) = 1", 6, ""), ('"a"', 1, ""), ("print 'a'", 7, ""), ('print "let" = 1', 13, ""),
+-            ('print "a"(1)', 10, ""), (f'print "{E_ACUTE}" + 1', 11, "type error"),
++            ('print "a"(1 / 0)', 10, "not a function"), (f'print "{E_ACUTE}" + 1', 11, "type error"),
+             ('print 1 + "a"', 9, "type error"), ('print "a" * "b"', 11, "type error"),
+             ('print "a" - "b"', 11, "type error"), ('print "a" / 0', 11, "type error"),
+             ('print -5 / "a"', 10, "type error"), ('print 5 % "a"', 9, "type error"),
+@@ -169,7 +169,7 @@ class EmberTest(unittest.TestCase):
+             ('print gcd("a", 1)', 7, "type error"), ("print len(5)", 7, "type error"),
+             ('print abs("a", 1)', 7, "wrong number"), ("print len()", 7, "wrong number"),
+             ('print str(1, 2)', 7, "wrong number"), ('print int("1", 1 / 0)', 18, "division"),
+-            ("print len", 7, "not a value"), ('print "a" * -1', 11, "negative repeat"),
++            ("print len + 1", 11, "type error"), ('print "a" * -1', 11, "negative repeat"),
+             ('print -1 * ""', 10, "negative repeat"), ('print "a" * 1000001', 11, "string too long"),
+             (f'print {MAX} * "ab"', 27, "string too long"),
+             ('print "a" * 1000000 + "b"', 21, "string too long"),
+@@ -220,8 +220,8 @@ class EmberTest(unittest.TestCase):
+             ("print 5[0]", 8, "type error"), ("print 5[1 / 0]", 11, "division"),
+             ('print xs["0"]', 9, "type error"), ("print xs[[0]]", 9, "type error"),
+             ("print xs[0][0]", 12, "type error"), ("print u[1 / 0]", 7, "undefined"),
+-            ("print f[0]", 7, "not a value"), ("print xs(1)", 7, "not a function"),
+-            ("print len[0]", 7, "not a value"), ('print "abc" + [1]', 13, "type error"),
++            ("print f[0]", 8, "type error"), ("print xs(1)", 7, "not a function"),
++            ("print len[0]", 10, "type error"), ('print "abc" + [1]', 13, "type error"),
+             ("print [1] + 1", 11, "type error"), ("print 1 + [1]", 9, "type error"),
+             ("print [1] * [1]", 11, "type error"), ('print "a" * [1]', 11, "type error"),
+             ("print [1] - [1]", 11, "type error"), ("print [1] / 0", 11, "type error"),
+@@ -276,10 +276,112 @@ class EmberTest(unittest.TestCase):
+     def test_binding(self) -> None:
+         self.ok("let x = 1\nfn x(x) = x + g()\nfn g() = 2\nprint x(5)\nlet x = x(1)\nprint x", "7\n3\n")
+         self.fails("fn x() = 1\nlet x = 2\nprint x()", "3:7", "not a function")
+-        self.fails("let x = 2\nfn x() = 1\nprint x", "3:7", "not a value")
++        self.ok("let x = 2\nfn x() = 1\nprint x", "<fn x>\n")
+         self.fails("let x = x", "1:9", "undefined name")
+         self.ok("fn f(None, d, t0, v_x) = None - d - t0 - v_x\nlet def = 9\nprint f(def, 1, 2, 3)", "3\n")
+ 
++    def test_functions(self) -> None:
++        head = (
++            "fn f(x) = x + 1\nfn f_g() = 1\nlet y = 5\nfn add(a) = fn(b) => a + b\n"
++            "let fs = [f, abs, fn(x) => x * 2]\nfn k(y) = fn() => y\nfn see(q) = y\n"
++        )
++        for expr, value in {
++            "f, f_g, abs, map, add(1), fs": "<fn f> <fn f_g> <fn abs> <fn map> <fn> [<fn f>, <fn abs>, <fn>]",
++            "str(f) + str(add(1)), len(str([f]))": "<fn f><fn> 8",
++            "add(1)(2), fs[0](3), (fn(x) => x)(4), fs[-1](fs[1](-3)), (f)(1), (abs)(-1)": "3 4 4 6 2 1",
++            "let x = 4 in x * x, let x = 1 in let y = x + 1 in [x, y]": "16 [1, 2]",
++            "let y = y + 1 in let y = y * 2 in y, y": "12 5",
++            "[let x = 1 + 1 in x, let x = 2 + 2 in x, let x = 3 in x]": "[2, 4, 3]",
++            "(let x = f(1) in fn() => x)() + (let x = f(2) in x)": "5",
++            "(let x = 1 in let g = fn() => x in let x = 2 in [g(), x])": "[1, 2]",
++            "(fn(a) => fn(b) => fn(c) => [a, b, c, y])(1)(2)(3)": "[1, 2, 3, 5]",
++            "(fn(a) => fn(a) => a)(1)(2), k(7)(), see(8), let y = 9 in see(y)": "2 7 5 5",
++            "let abs_ = fn(x) => -x in abs_(3), let g = abs in g(-3)": "-3 3",
++            "let g = gcd in g(4, 6), let m = min in m(3, 1, 2), let m = max in m(7)": "2 1 7",
++            "map(fn(x) => x * 2, [1, 2]), filter(fn(x) => x % 2, range(0, 6)), map(abs, [])": "[2, 4] [1, 3, 5] []",
++            'fold(fn(a, x) => a * 10 + x, 0, [1, 2, 3]), fold(min, 5, [7, 3]), fold(f, "i", [])': "123 3 i",
++            'sort([3, 1, 2]), sort(["b", "", "ab"]), sort([]), sort([], f)': "[1, 2, 3] [, ab, b] [] []",
++            'sort([[2, "a"], [1, "b"], [2, "c"], [1, "d"]], fn(p) => p[0])': "[[1, b], [1, d], [2, a], [2, c]]",
++            "map(map, []), map(fn(g) => g(-2), fs), map(str, [f])": "[] [-1, 2, -4] [<fn f>]",
++            "(let m = map in m(abs, [-1])), map(fn(x) => map(add(x), [1, 2]), [1, 2])": "[1] [[2, 3], [3, 4]]",
++            "[1, abs] == [2, abs], [abs] == [], [abs] != 1, [f, 1] == [f, 1, 2]": "0 0 1 0",
++            "[[1], abs] == [[2], abs], [1, [2, f]] != [1, [3, f]]": "0 1",
++            "if 1 then fn(x) => x else fn(x) => -x, [fn() => 1, 2]": "<fn> [<fn>, 2]",
++            "(if 0 then abs else f)(-1), (fn() => fn() => 3)()()": "0 3",
++        }.items():
++            with self.subTest(expr):
++                self.ok(f"{head}print {expr}", f"{value}\n")
++        self.ok("let f = fn(n) => if n == 0 then 0 else n + f(n - 1)\nprint f(4), f\nlet f = abs\nprint f, f(-1)",
++                "10 <fn>\n<fn abs> 1\n")
++
++    def test_function_errors(self) -> None:
++        for line, col, message in (
++            ("let x = 1 in x", 11, ""), ("print 1 + let x = 1 in x", 11, ""), ("print 1 + fn() => 1", 11, ""),
++            ("let in = 1", 5, ""), ("print let abs = 1 in 2", 11, ""), ("print let x = 1", 16, ""),
++            ("print fn(a, a) => 1", 13, ""), ("print fn(map) => 1", 10, ""), ("print fn(a) = 1", 13, ""),
++            ("let sort = 1", 5, ""), ("fn fold() = 1", 4, ""), ("fn f(filter) = 1", 6, ""),
++            ("fn (x) => x", 4, ""), ("fn g() => 1", 8, ""), ("print f(1,)", 11, ""), ("print fn(a,) => 1", 12, ""),
++            ("print not fn() => 1", 11, ""), ("print let 1 = 2 in 3", 11, ""), ("print 1 => 2", 9, ""),
++            ("print f(1)(2)", 11, "not a function"), ("print [1][0](1 / 0)", 13, "not a function"),
++            ("print (y)(1)", 10, "not a function"), ("print (f)(1, 2)", 10, "wrong number"),
++            ("print (u)(1)", 8, "undefined"), ("print u(1 / 0)", 7, "undefined"), ("print 5(1 / 0)", 8, "not a function"),
++            ("print let g = 5 in g(1 / 0)", 20, "not a function"), ("print (abs)()", 12, "wrong number"),
++            ("print (abs)([])", 12, "type error"), ("print let g = min in g(f)", 22, "type error"),
++            ("print let g = min in g()", 22, "wrong number"), ("print let g = len in g(1, 2)", 22, "wrong number"),
++            (f"print let g = abs in g(-{MAX} - 1)", 22, "integer overflow"),
++            (f"print map(abs, [-{MAX} - 1])", 7, "integer overflow"), ("print map(fn(x) => 1 / x, [0])", 22, "division"),
++            ("print map(1, [])", 7, "type error"), ("print map(f, 1)", 7, "type error"), ("print map(f)", 7, "wrong number"),
++            ("print map(fn() => 1, [1])", 7, "wrong number"), ("print map(gcd, [1])", 7, "wrong number"),
++            ("print filter(str, [1])", 7, "type error"), ("print filter(f, 1)", 7, "type error"),
++            ("print fold(f, 0, [1])", 7, "wrong number"), ("print fold(f, 0, 1)", 7, "type error"),
++            ('print sort([1, "a"])', 7, "type error"), ("print sort([[1]])", 7, "type error"),
++            ("print sort([1], 1)", 7, "type error"), ("print sort(1)", 7, "type error"), ("print sort()", 7, "wrong number"),
++            ("print sort([f])", 7, "type error"), ("print sort([1, 2], fn(x) => [x])", 7, "type error"),
++            ("print abs == abs", 11, "type error"), ("print 1 == f", 9, "type error"), ("print f != 1", 9, "type error"),
++            ("print [1] == f", 11, "type error"), ('print f == "a"', 9, "type error"), ("print [abs] == [abs]", 13, "type error"),
++            ("print fs == fs", 10, "type error"), ("print [[f], 1] == [[f], 2]", 16, "type error"),
++            ("print [1, 2] != [1, f]", 14, "type error"), ("print [[]] == [f]", 12, "type error"),
++            ("print f < f", 9, "type error"), ("print f >= 1", 9, "type error"), ("print f * -1", 9, "type error"),
++            ("print 2 * f", 9, "type error"), ("print f * [1]", 9, "type error"), ("print f + f", 9, "type error"),
++            ("print f - 1", 9, "type error"), ("print 1 / f", 9, "type error"), ("print f % 0", 9, "type error"),
++            ("print f ** -1", 9, "type error"), ("print not f", 7, "type error"), ("print f and 1", 9, "type error"),
++            ("print 0 or f", 9, "type error"), ("print if f then 1 else 2", 7, "type error"), ("print [1][f]", 10, "type error"),
++            ("print len(f)", 7, "type error"), ("print int(f)", 7, "type error"), ("print abs(f)", 7, "type error"),
++            ("print min(1, f)", 7, "type error"), ("print push(f, 1)", 7, "type error"), ("print range(0, f)", 7, "type error"),
++            ("print slice(f, 0, 1)", 7, "type error"), ('print slice("a", f, 1)', 7, "type error"),
++            ("print (let z = 1 in z) + z", 26, "undefined"), ("print let z = z in z", 15, "undefined"),
++        ):
++            with self.subTest(line):
++                self.fails(
++                    f"fn f(x) = x\nlet y = 1\nlet fs = [f]\nprint 0\n{line}\nprint 9",
++                    f"5:{col}", message, "0\n" if message else "",
++                )
++
++    def test_deep_functions(self) -> None:
++        for call in (
++            "f(n - 1)", "map(f, [n - 1])[0]", "(let m = map in m)(f, [n - 1])[0]", "g(n - 1)",
++            "fold(fn(a, x) => a, f(n - 1), [1])", "len(filter(f, [n - 1]))", "sort([n - 1], f)[0] - n + 2",
++        ):
++            with self.subTest(call):
++                head = f"let f = fn(n) => if n == 1 then 1 else {call}\nlet g = fn(n) => f(n)\n"
++                # The calls to g and to fold's function take a level of their own.
++                levels = 5000 if call[0] == "g" else 9999 if call[:4] == "fold" else 10000
++                self.ok(head + f"print f({levels})", "1\n")
++                self.assertIn(": recursion limit", ember(head + "print f(10001)")[2])
++        self.fails("fn f(n) = map(f, [n])\nprint f(1)", "1:11", "recursion limit")
++        n = 9000
++        chain = f"let h = fold(fn(g, i) => fn(x) => g(x) + 1, fn(x) => x, range(0, {n}))\n"
++        self.ok(chain + "print h(1)\nlet h = 1", f"{n + 1}\n")
++        self.ok("let h = fold(fn(g, i) => fn(x) => g(x), abs, range(0, 1000000))\nprint h\nlet h = 1", "<fn>\n")
++        n = 2000
++        self.ok("print (" + "".join(f"fn(a{i}) => " for i in range(n)) + f"a0 + a{n - 1})" + "(1)" * n, "2\n")
++        self.ok("print " + "".join(f"let a{i} = {i} + 1 in " for i in range(n)) + f"a0 + a{n - 1}", f"{n + 1}\n")
++        self.ok("print " + "(fn(x) => " * n + "x" + ")(1)" * n, "1\n")
++        deep = "if n > 0 then " * 100 + "(let m = n in fn(k) => f(m - k))(1)" + " else 0" * 100
++        self.ok(f"fn f(n) = {deep}\nprint f(4999)", "0\n")
++        double = "let a = [1]\nlet b = [1]\n" + "".join(f"let {x} = [{x}, {x}]\n" * 60 for x in "ab")
++        self.ok(double + "print a == a, a == b", "1 1\n")
++
+     def test_depth(self) -> None:
+         head = "fn f(n) = if n == 1 then 1 else 1 + f(n - 1)\n"
+         self.ok(head + "print f(10000)", "10000\n")

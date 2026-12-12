@@ -102,9 +102,9 @@ def valid_cases(project_path: Path, phase: int) -> dict[str, Case]:
         folder = project_path / "cases" / f"phase{n}"
         supersedes = folder / "SUPERSEDES.txt"
         if supersedes.exists():
-            for key in supersedes.read_text().split():
-                if key.startswith("#"):
-                    continue
+            keys = [line.strip() for line in supersedes.read_text().splitlines()
+                    if line.strip() and not line.strip().startswith("#")]
+            for key in keys:
                 if key not in cases:
                     raise ValueError(f"{supersedes}: {key} is not a case of an earlier phase")
                 del cases[key]

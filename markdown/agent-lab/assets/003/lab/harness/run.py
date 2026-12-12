@@ -317,6 +317,8 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=3, help="units run at the same time")
     parser.add_argument("--max-turns", type=int, default=250)
     parser.add_argument("--timeout", type=int, default=3600, help="seconds per run")
+    parser.add_argument("--started", action="store_true",
+                        help="only continue units whose phase 1 has already run")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     missing = [tool for tool in ("bwrap", "socat") if not shutil.which(tool)]
@@ -326,6 +328,8 @@ def main() -> None:
     todo = [u for u in units(args.models, args.arms, args.projects, args.repeats)
             if not all(done(run_id(*u, phase)) for phase in args.phases
                        if phase <= last_phase(u[2]))]
+    if args.started:
+        todo = [u for u in todo if done(run_id(*u, 1))]
     batch = todo[:args.limit]
     say(f"{len(todo)} unit(s) left; this batch: {len(batch)}, {args.jobs} at a time, "
         f"phases {args.phases}")

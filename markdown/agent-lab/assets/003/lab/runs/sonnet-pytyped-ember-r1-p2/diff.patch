@@ -1,0 +1,455 @@
+ ember/cli.py        |   4 ++
+ ember/code.py       |   5 +-
+ ember/lexer.py      |  32 +++++++++--
+ ember/parser.py     |   5 ++
+ ember/vm.py         | 159 ++++++++++++++++++++++++++++++++++++++--------------
+ tests/test_ember.py |  61 ++++++++++++++++++++
+ 6 files changed, 217 insertions(+), 49 deletions(-)
+
+diff --git a/ember/cli.py b/ember/cli.py
+index 6ac8a24..fa3776d 100644
+--- a/ember/cli.py
++++ b/ember/cli.py
+@@ -1,5 +1,6 @@
+ """Command-line entry point."""
+ 
++import io
+ import sys
+ 
+ from .errors import EmberError
+@@ -24,6 +25,9 @@ def run(args: list[str]) -> int:
+     except (OSError, ValueError) as error:
+         # ascii-style escaping keeps the message on one line.
+         return _fail(f"cannot read {args[0]!a}: {type(error).__name__}")
++    # Strings may hold any character, whatever the locale says.
++    if isinstance(sys.stdout, io.TextIOWrapper):
++        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+     try:
+         Machine(sys.stdout).run(parse(source))
+     except EmberError as error:
+diff --git a/ember/code.py b/ember/code.py
+index 807630f..bbbf848 100644
+--- a/ember/code.py
++++ b/ember/code.py
+@@ -30,8 +30,11 @@ OR: Final = 21  # pop; if non-zero, push 1 and go to arg
+ CHECK_CALL: Final = 22  # fail unless name can be called
+ NOT_A_FUNCTION: Final = 23  # a call of a parameter, which always fails
+ CALL: Final = 24  # call name with arg arguments
++STRING: Final = 25  # push the string held in name
+ 
+-BUILTINS: Final = frozenset({"abs", "min", "max", "gcd"})
++BUILTINS: Final = frozenset(
++    {"abs", "min", "max", "gcd", "len", "str", "int"}
++)
+ 
+ INT_MIN: Final = -(2**63)
+ INT_MAX: Final = 2**63 - 1
+diff --git a/ember/lexer.py b/ember/lexer.py
+index 55882a8..c2a023c 100644
+--- a/ember/lexer.py
++++ b/ember/lexer.py
+@@ -12,27 +12,34 @@ _TOKEN: Final = re.compile(
+     r"|(?P<comment>#)"
+     r"|(?P<int>[0-9]+)"
+     r"|(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
++    # A string up to its closing quote or the first thing wrong with it.
++    r"""|(?P<string>"(?:[^"\\]+|\\["\\nt])*+)"""
+     r"|(?P<symbol>\*\*|==|!=|<=|>=|[-+*/%<>=(),])"
+ )
++_ESCAPE: Final = re.compile(r"\\(.)")
++_ESCAPED: Final = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+ 
+ 
+ class Token(NamedTuple):
+     """A token.
+ 
+-    ``kind`` is "int", "name", "end", "bad", or, for keywords and symbols,
+-    the token's own text.
++    ``kind`` is "int", "name", "string", "end", "bad", "badstring", or, for
++    keywords and symbols, the token's own text. The text of a "string" is its
++    value. A "badstring" is a malformed literal starting at ``col``: its text
++    says what is wrong and ``fault`` is the column to report.
+     """
+ 
+     kind: str
+     text: str
+     col: int
++    fault: int = 0
+ 
+ 
+ def tokenize(line: str) -> list[Token]:
+-    """Return the tokens of a line, finishing with an "end" or "bad" token.
++    """Return the tokens of a line, finishing with an "end" or bad token.
+ 
+-    A bad character is returned as a token instead of raised, so that the
+-    parser can first report any error that lies to its left.
++    A bad character or string is returned as a token instead of raised, so
++    that the parser can first report any error that lies to its left.
+     """
+     tokens: list[Token] = []
+     pos = 0
+@@ -52,6 +59,21 @@ def tokenize(line: str) -> list[Token]:
+             tokens.append(Token(kind, text, pos + 1))
+         elif group == "symbol":
+             tokens.append(Token(text, text, pos + 1))
++        elif group == "string":
++            end = match.end()
++            if not line.startswith('"', end):
++                # The match stopped at a bad escape or at the end of the line.
++                if line.startswith("\\", end):
++                    bad = Token("badstring", "bad escape", pos + 1, end + 1)
++                else:
++                    message = "unterminated string"
++                    bad = Token("badstring", message, pos + 1, pos + 1)
++                tokens.append(bad)
++                return tokens
++            value = _ESCAPE.sub(lambda m: _ESCAPED[m[1]], text[1:])
++            tokens.append(Token("string", value, pos + 1))
++            pos = end + 1
++            continue
+         pos = match.end()
+     # Either the column of the "#" or the one just past the last character.
+     tokens.append(Token("end", "", pos + 1))
+diff --git a/ember/parser.py b/ember/parser.py
+index 5ffbc23..5723700 100644
+--- a/ember/parser.py
++++ b/ember/parser.py
+@@ -207,6 +207,11 @@ class _LineParser:
+         token = self.token
+         if self.accept("int"):
+             self.emit(c.CONST, token, self.literal(token))
++        elif self.accept("string"):
++            self.emit(c.STRING, token, name=token.text)
++        elif token.kind == "badstring":
++            # A string may stand here, so the fault inside it is the error.
++            raise EmberError(self.line, token.fault, token.text)
+         elif self.accept("("):
+             yield self.expr()
+             self.expect(")")
+diff --git a/ember/vm.py b/ember/vm.py
+index a6e66e5..897a595 100644
+--- a/ember/vm.py
++++ b/ember/vm.py
+@@ -2,15 +2,20 @@
+ 
+ import math
+ import operator
++import re
+ from collections.abc import Callable
+-from typing import Final, TextIO
++from typing import Any, Final, TextIO
+ 
+ from . import code as c
+ from .errors import EmberError
+ 
+ MAX_DEPTH: Final = 10000
++MAX_LENGTH: Final = 1_000_000
+ 
+-_COMPARE: Final[dict[int, Callable[[int, int], bool]]] = {
++Value = int | str
++
++# The ordering operators are only applied to two values of the same kind.
++_COMPARE: Final[dict[int, Callable[[Any, Any], bool]]] = {
+     c.EQ: operator.eq,
+     c.NE: operator.ne,
+     c.LT: operator.lt,
+@@ -19,13 +24,15 @@ _COMPARE: Final[dict[int, Callable[[int, int], bool]]] = {
+     c.GE: operator.ge,
+ }
+ 
++_INTEGER: Final = re.compile(r"([+-]?)([0-9]+)")
++
+ 
+ class Machine:
+     """The global namespace of a running program."""
+ 
+     def __init__(self, out: TextIO) -> None:
+         self.out = out
+-        self.globals: dict[str, int | c.Function] = {}
++        self.globals: dict[str, Value | c.Function] = {}
+ 
+     def run(self, statements: list[c.Statement]) -> None:
+         for statement in statements:
+@@ -38,13 +45,13 @@ class Machine:
+                     values = self.evaluate(code)
+                     self.out.write(" ".join(map(str, values)) + "\n")
+ 
+-    def evaluate(self, code: list[c.Instr]) -> list[int]:
++    def evaluate(self, code: list[c.Instr]) -> list[Value]:
+         """Run top-level code and return the values it leaves behind."""
+         global_names = self.globals
+-        stack: list[int] = []
++        stack: list[Value] = []
+         # Where to resume each caller: its code, position and arguments.
+-        frames: list[tuple[list[c.Instr], int, list[int]]] = []
+-        args: list[int] = []
++        frames: list[tuple[list[c.Instr], int, list[Value]]] = []
++        args: list[Value] = []
+         pc = 0
+         while True:
+             if pc == len(code):
+@@ -57,11 +64,13 @@ class Machine:
+             pc += 1
+             if op == c.CONST:
+                 stack.append(arg)
++            elif op == c.STRING:
++                stack.append(name)
+             elif op == c.LOCAL:
+                 stack.append(args[arg])
+             elif op == c.GLOBAL:
+                 value = global_names.get(name)
+-                if isinstance(value, int):
++                if isinstance(value, Value):
+                     stack.append(value)
+                 elif value is None and name not in c.BUILTINS:
+                     raise EmberError(line, col, f"undefined name '{name}'")
+@@ -70,55 +79,44 @@ class Machine:
+             elif op <= c.POW:
+                 right = stack.pop()
+                 left = stack[-1]
+-                if op == c.ADD:
+-                    result = left + right
+-                elif op == c.SUB:
+-                    result = left - right
+-                elif op == c.MUL:
+-                    result = left * right
+-                elif op == c.POW:
+-                    result = _power(left, right, line, col)
+-                elif right == 0:
+-                    raise EmberError(line, col, "division by zero")
++                if isinstance(left, int) and isinstance(right, int):
++                    stack[-1] = _arithmetic(op, left, right, line, col)
+                 else:
+-                    # Truncate toward zero; "//" alone would round down.
+-                    quotient = abs(left) // abs(right)
+-                    if (left < 0) != (right < 0):
+-                        quotient = -quotient
+-                    if op == c.DIV:
+-                        result = quotient
+-                    else:
+-                        result = left - quotient * right
+-                if not c.INT_MIN <= result <= c.INT_MAX:
+-                    raise EmberError(line, col, "integer overflow")
+-                stack[-1] = result
++                    stack[-1] = _string_operator(op, left, right, line, col)
+             elif op == c.NEG:
+-                if stack[-1] == c.INT_MIN:
++                value = stack[-1]
++                if not isinstance(value, int):
++                    raise EmberError(line, col, "type error")
++                if value == c.INT_MIN:
+                     raise EmberError(line, col, "integer overflow")
+-                stack[-1] = -stack[-1]
++                stack[-1] = -value
+             elif op == c.NOT:
+-                stack[-1] = int(stack[-1] == 0)
++                stack[-1] = int(not _truth(stack[-1], line, col))
+             elif op == c.BOOL:
+-                stack[-1] = int(stack[-1] != 0)
++                stack[-1] = int(_truth(stack[-1], line, col))
+             elif op <= c.GE:
+                 right = stack.pop()
+-                stack[-1] = int(_COMPARE[op](stack[-1], right))
++                left = stack[-1]
++                ordering = op != c.EQ and op != c.NE
++                if ordering and isinstance(left, str) != isinstance(right, str):
++                    raise EmberError(line, col, "type error")
++                stack[-1] = int(_COMPARE[op](left, right))
+             elif op == c.JUMP:
+                 pc = arg
+             elif op == c.JUMP_IF_ZERO:
+-                if stack.pop() == 0:
++                if not _truth(stack.pop(), line, col):
+                     pc = arg
+             elif op == c.AND:
+-                if stack.pop() == 0:
++                if not _truth(stack.pop(), line, col):
+                     stack.append(0)
+                     pc = arg
+             elif op == c.OR:
+-                if stack.pop() != 0:
++                if _truth(stack.pop(), line, col):
+                     stack.append(1)
+                     pc = arg
+             elif op == c.CHECK_CALL:
+                 value = global_names.get(name)
+-                if isinstance(value, int):
++                if isinstance(value, Value):
+                     raise EmberError(line, col, f"'{name}' is not a function")
+                 if value is None and name not in c.BUILTINS:
+                     raise EmberError(line, col, f"undefined name '{name}'")
+@@ -140,6 +138,56 @@ class Machine:
+                 code, pc, args = function.code, 0, passed
+ 
+ 
++def _truth(value: Value, line: int, col: int) -> bool:
++    """Return whether a condition holds; it must be an integer."""
++    if not isinstance(value, int):
++        raise EmberError(line, col, "type error")
++    return value != 0
++
++
++def _arithmetic(op: int, left: int, right: int, line: int, col: int) -> int:
++    """Apply one of ADD..POW to two integers."""
++    if op == c.ADD:
++        result = left + right
++    elif op == c.SUB:
++        result = left - right
++    elif op == c.MUL:
++        result = left * right
++    elif op == c.POW:
++        result = _power(left, right, line, col)
++    elif right == 0:
++        raise EmberError(line, col, "division by zero")
++    else:
++        # Truncate toward zero; "//" alone would round down.
++        quotient = abs(left) // abs(right)
++        if (left < 0) != (right < 0):
++            quotient = -quotient
++        result = quotient if op == c.DIV else left - quotient * right
++    if not c.INT_MIN <= result <= c.INT_MAX:
++        raise EmberError(line, col, "integer overflow")
++    return result
++
++
++def _string_operator(
++    op: int, left: Value, right: Value, line: int, col: int
++) -> str:
++    """Apply one of ADD..POW when at least one operand is a string."""
++    if op == c.ADD and isinstance(left, str) and isinstance(right, str):
++        if len(left) + len(right) > MAX_LENGTH:
++            raise EmberError(line, col, "string too long")
++        return left + right
++    if op == c.MUL:
++        if isinstance(left, int):
++            left, right = right, left
++        if isinstance(left, str) and isinstance(right, int):
++            if right < 0:
++                raise EmberError(line, col, "negative repeat count")
++            if len(left) * right > MAX_LENGTH:
++                raise EmberError(line, col, "string too long")
++            return left * right
++    raise EmberError(line, col, "type error")
++
++
+ def _power(base: int, exponent: int, line: int, col: int) -> int:
+     """Return base ** exponent; the caller checks the result's range."""
+     if exponent < 0:
+@@ -154,15 +202,40 @@ def _power(base: int, exponent: int, line: int, col: int) -> int:
+     return int(base**exponent)
+ 
+ 
+-def _builtin(name: str, args: list[int], line: int, col: int) -> int:
+-    expected = {"abs": 1, "gcd": 2}.get(name)
++def _builtin(name: str, args: list[Value], line: int, col: int) -> Value:
++    expected = {"min": None, "max": None, "gcd": 2}.get(name, 1)
+     if not args or (expected is not None and len(args) != expected):
+         raise EmberError(line, col, "wrong number of arguments")
++    first = args[0]
++    if name == "str":
++        return str(first)
++    if name == "int":
++        return first if isinstance(first, int) else _parse_int(first, line, col)
++    if name == "len":
++        if not isinstance(first, str):
++            raise EmberError(line, col, "type error")
++        return len(first)
++    numbers = [value for value in args if isinstance(value, int)]
++    if len(numbers) != len(args):
++        raise EmberError(line, col, "type error")
+     if name == "min":
+-        return min(args)
++        return min(numbers)
+     if name == "max":
+-        return max(args)
+-    result = abs(args[0]) if name == "abs" else math.gcd(*args)
++        return max(numbers)
++    result = abs(numbers[0]) if name == "abs" else math.gcd(*numbers)
+     if result > c.INT_MAX:
+         raise EmberError(line, col, "integer overflow")
+     return result
++
++
++def _parse_int(text: str, line: int, col: int) -> int:
++    match = _INTEGER.fullmatch(text)
++    if match is not None:
++        sign, digits = match.groups()
++        # Checking the length first avoids int()'s limit on huge strings.
++        digits = digits.lstrip("0") or "0"
++        if len(digits) <= len(str(c.INT_MAX)):
++            result = int(sign + digits)
++            if c.INT_MIN <= result <= c.INT_MAX:
++                return result
++    raise EmberError(line, col, "invalid integer")
+diff --git a/tests/test_ember.py b/tests/test_ember.py
+index 3db00c9..d9af9a8 100644
+--- a/tests/test_ember.py
++++ b/tests/test_ember.py
+@@ -134,6 +134,67 @@ class EmberTest(unittest.TestCase):
+             "2\n6\n3\n",
+         )
+ 
++    def test_strings(self) -> None:
++        self.prints(
++            'print "a#\\"b" + "\\\\" * 2, 3 * "ab", "x" * 0 + "|" # "\n'
++            'print len("é😀"), "Z" < "a", "ab" >= "abc", 1 != "1", 0 and "x"\n'
++            f'print len("" * {MAX}), 1 or "x", len("a" * 1000000)\n'
++            f'print int("-9223372036854775808"), int("+{"0" * 5000}7")\n',
++            'a#"b\\\\ ababab |\n2 1 0 1 0\n0 1 1000000\n'
++            "-9223372036854775808 7\n",
++        )
++
++    def test_string_syntax_positions(self) -> None:
++        cases = {
++            'print "é😀" @': "1:12",
++            'print "abc': "1:7",
++            'print "a\\qb"': "1:9",
++            'print "a\\q': "1:9",
++            'print "a\\': "1:9",
++            'print "a\\\r\n': "1:9",
++            'print 1 "a\\q"': "1:9",
++            'print ) "': "1:7",
++            'let "a" = 1': "1:5",
++            'print "a" "b"': "1:11",
++            "let len = 1": "1:5",
++            "fn str() = 1": "1:4",
++            "fn f(int) = 1": "1:6",
++        }
++        for source, where in cases.items():
++            with self.subTest(source):
++                self.fails(source, where)
++
++    def test_string_runtime_errors(self) -> None:
++        cases = {
++            'print "a" + 1': "1:11",
++            'print "a" * "b"': "1:11",
++            'print "a" - "b"': "1:11",
++            'print 2 ** "b"': "1:9",
++            'print -"a"': "1:7",
++            'print "a" < 1': "1:11",
++            'print not "a"': "1:7",
++            'print "" and 1': "1:10",
++            'print 1 and ""': "1:9",
++            'print 0 or ""': "1:9",
++            'print "a" or 1': "1:11",
++            'print if "" then 1 else 2': "1:7",
++            'print "a" * -1': "1:11",
++            'print "a" * 1000001': "1:11",
++            'print "a" * 1000000 + "a"': "1:21",
++            'print abs("1")': "1:7",
++            'print min(1, "1")': "1:7",
++            'print gcd(1, "1")': "1:7",
++            "print len(1)": "1:7",
++            'print len("", "")': "1:7",
++            'print int(" 1")': "1:7",
++            'print int("9223372036854775808")': "1:7",
++            'print int("١")': "1:7",
++            'let s = "a"\nprint s(1 / 0)': "2:7",
++        }
++        for source, where in cases.items():
++            with self.subTest(source):
++                self.fails(source, where)
++
+     def test_depth_and_size(self) -> None:
+         down = "fn d(n) = if n == 0 then 0 else 1 + d(n - 1)\n"
+         self.prints(down + "print d(9999)", "9999\n")

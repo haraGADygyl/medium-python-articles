@@ -1,8 +1,9 @@
 """Write ember's benchmark program, bench.em, into the directory given as the only argument.
 
-Integers only, so phase-1 and phase-2 builds can both run it. Function-call heavy (naive
-fib, Collatz walks, modular exponentiation, divide-and-conquer sums) with negative
-truncating division and remainders throughout; ranges come from a fixed seed.
+Function-call heavy (naive fib, Collatz walks, modular exponentiation, divide-and-conquer
+sums) with negative truncating division and remainders throughout, then a phase-6 section
+of while/for loops with set, dictionaries and lists (the benchmark runs the last phase's
+contract). Ranges come from a fixed seed.
 """
 
 import random
@@ -22,6 +23,41 @@ fn gsum(lo, hi, k) = if lo == hi then gcd(lo * k, k * k + lo) else gsum(lo, (lo 
 fn down(n) = if n == 0 then 0 else 1 + down(n - 1)
 fn clamp(x) = if x > 1000 or x < -1000 and not x == -5000 then x % 1000 else -2 ** 2 + x
 """
+
+LOOPS = """\
+let total = 0
+let i = 0
+while i < {steps} do
+  set total = (total + i * i - i / 3) % 1000003
+  set i = i + 1
+end
+print total
+let counts = {{}}
+for w in [{words}] * 300 do
+  if has(counts, w) then
+    set counts[w] = counts[w] + 1
+  else
+    set counts[w] = 1
+  end
+end
+print counts
+let primes = []
+for n in range(2, {limit}) do
+  let prime = 1
+  for q in primes do
+    if q * q > n then
+      break
+    end
+    if n % q == 0 then
+      set prime = 0
+      break
+    end
+  end
+  if prime then
+    set primes = push(primes, n)
+  end
+end
+print len(primes), primes[-1], fold(fn(a, q) => (a * 31 + q) % 1000003, 0, primes)"""
 
 
 def main() -> None:
@@ -44,6 +80,9 @@ def main() -> None:
         lines.append(f"print gsum({lo}, {lo + 1999}, {rng.randint(2, 5000)})")
     lines.append("print down(9999), down(5000) + down(3000)")
     lines.append("print " + ", ".join(f"clamp({rng.randint(-9000, 9000)})" for _ in range(20)))
+    words = ", ".join(f'"{rng.choice("abcdef")}{rng.choice("xyz")}"' for _ in range(12))
+    lines.append(LOOPS.format(steps=rng.randint(40000, 45000), words=words,
+                              limit=rng.randint(4000, 4500)))
     (out / "bench.em").write_text("\n".join(lines) + "\n")
 
 

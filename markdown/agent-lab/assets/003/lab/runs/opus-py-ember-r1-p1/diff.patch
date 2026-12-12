@@ -1,0 +1,1186 @@
+ ember/__init__.py   |   1 +
+ ember/cli.py        |  36 +++++++
+ ember/codegen.py    | 177 +++++++++++++++++++++++++++++++++
+ ember/errors.py     |  18 ++++
+ ember/lexer.py      |  51 ++++++++++
+ ember/runtime.py    | 151 ++++++++++++++++++++++++++++
+ ember/syntax.py     | 279 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ main.py             |   7 +-
+ tests/fuzz.py       | 221 +++++++++++++++++++++++++++++++++++++++++
+ tests/test_ember.py | 170 ++++++++++++++++++++++++++++++++
+ 10 files changed, 1106 insertions(+), 5 deletions(-)
+
+diff --git a/ember/__init__.py b/ember/__init__.py
+new file mode 100644
+index 0000000..24a4aa8
+--- /dev/null
++++ b/ember/__init__.py
+@@ -0,0 +1 @@
++"""An implementation of the Ember language (see README.md)."""
+diff --git a/ember/cli.py b/ember/cli.py
+new file mode 100644
+index 0000000..34bbba3
+--- /dev/null
++++ b/ember/cli.py
+@@ -0,0 +1,36 @@
++"""Command line entry point."""
++
++import gc
++import sys
++
++from .errors import EmberError
++from .runtime import Interpreter
++from .syntax import parse_program
++
++
++def main(args: list[str]) -> int:
++    if len(args) != 1:
++        return _fail("usage: ember FILE")
++    try:
++        with open(args[0], "rb") as file:
++            source = file.read().decode("utf-8")
++    except (OSError, ValueError) as error:
++        return _fail(f"cannot read {ascii(args[0])}: {ascii(str(error))}")
++
++    # Python-to-Python calls live on the heap, so deep nesting and Ember's 10000 levels
++    # of calls need no more than a higher limit.
++    sys.setrecursionlimit(2**31 - 1)
++    # Syntax trees and frames hold no cycles; collecting would only rescan them.
++    gc.disable()
++    try:
++        Interpreter(sys.stdout).run(parse_program(source))
++    except EmberError as error:
++        return _fail(str(error))
++    sys.stdout.flush()
++    return 0
++
++
++def _fail(message: str) -> int:
++    sys.stdout.flush()
++    sys.stderr.write(f"error: {message}\n")
++    return 1
+diff --git a/ember/codegen.py b/ember/codegen.py
+new file mode 100644
+index 0000000..c23913c
+--- /dev/null
++++ b/ember/codegen.py
+@@ -0,0 +1,177 @@
++"""Translates Ember expressions into Python source.
++
++Every sub-expression becomes its own Python statement, and each generated line remembers
++the Ember position its errors belong to. The running program therefore does no position
++bookkeeping: the traceback's line number says where an error happened.
++
++Names in generated code:
++    d       call depth of the running body
++    p_x     parameter x (a Python local)
++    t0...   temporaries, reused stack-wise so that frames stay small
++    v_x     global x when it is an integer; unbound otherwise
++    f_x     global x when it is a function; unbound otherwise
++    h_N     a deeply nested sub-expression moved out to its own Python function
++Names starting with `_` are the helpers in runtime.py.
++"""
++
++from .errors import INT_MAX, INT_MIN, Pos
++from .syntax import BUILTINS, Arith, Call, Compare, Expr, If, Int, Logic, Name, Neg, Not
++
++MAX_DEPTH = 10000
++# Python rejects source indented 100 levels or more; move code out well before that.
++MAX_INDENT = 40
++
++
++class Unit:
++    """Python source made of one or more functions, with a position for every line."""
++
++    def __init__(self, first_helper: int) -> None:
++        self.lines: list[str] = []
++        self.positions: list[Pos | None] = []
++        self.next_helper = first_helper
++
++    def add_function(
++        self, name: str, params: list[str], results: list[Expr], is_call: bool = False
++    ) -> None:
++        """Add a function that evaluates `results`; more than one gives a tuple."""
++        writer = _FunctionWriter(self, params)
++        writer.write(name, results, is_call)
++        # Only now, so that helpers added meanwhile are not interleaved.
++        self.lines += writer.lines
++        self.positions += writer.positions
++
++    def source(self) -> str:
++        return "\n".join(self.lines) + "\n"
++
++
++class _FunctionWriter:
++    def __init__(self, unit: Unit, params: list[str]) -> None:
++        self.unit = unit
++        self.params = params
++        self.param_set = frozenset(params)
++        self.signature = "".join(f", p_{p}" for p in params)
++        self.lines: list[str] = []
++        self.positions: list[Pos | None] = []
++        self.indent = 0
++
++    def write(self, name: str, results: list[Expr], is_call: bool) -> None:
++        self.emit(f"def {name}(d{self.signature}):")
++        self.indent = 1
++        if is_call:
++            self.emit(f"if d > {MAX_DEPTH}: raise _DepthError")
++        values = [self.gen(result, k) for k, result in enumerate(results)]
++        self.emit(f"return {', '.join(values)}")
++
++    def emit(self, text: str, pos: Pos | None = None) -> None:
++        self.lines.append(" " * self.indent + text)
++        self.positions.append(pos)
++
++    def emit_nested(self, text: str) -> None:
++        self.lines.append(" " * (self.indent + 1) + text)
++        self.positions.append(None)
++
++    def gen(self, node: Expr, k: int) -> str:
++        """Emit code for `node` and return a Python atom holding its value.
++
++        The atom is a literal, a parameter or `t{k}`; temporaries below k are untouched.
++        """
++        t = f"t{k}"
++        match node:
++            case Int(value):
++                return value
++            case Name(name, pos):
++                if name in self.param_set:
++                    return f"p_{name}"
++                # Built-ins are never bound as v_..., so they fail here as well.
++                self.emit(f"{t} = v_{name}", pos)
++            case Call():
++                self.call(node, k)
++            case Arith(op, left, right, pos):
++                a = self.gen(left, k)
++                b = self.gen(right, k + 1)
++                self.arith(op, t, a, b, pos)
++            case Neg(operand, pos):
++                a = self.gen(operand, k)
++                self.emit(f"{t} = -{a}", pos)
++                self.emit(f"if {t} > {INT_MAX}: raise _Overflow", pos)
++            case Not(operand):
++                self.emit(f"{t} = 0 if {self.test(operand, k)} else 1")
++            case Compare():
++                self.emit(f"{t} = 1 if {self.test(node, k)} else 0")
++            case Logic("and", left, right):
++                self.emit(f"if {self.test(left, k)}:")
++                self.branch(right, k, as_truth=True)
++                self.emit("else:")
++                self.emit_nested(f"{t} = 0")
++            case Logic(_, left, right):
++                self.emit(f"if {self.test(left, k)}:")
++                self.emit_nested(f"{t} = 1")
++                self.emit("else:")
++                self.branch(right, k, as_truth=True)
++            case If(cond, then, other):
++                self.emit(f"if {self.test(cond, k)}:")
++                self.branch(then, k)
++                self.emit("else:")
++                self.branch(other, k)
++        return t
++
++    def test(self, node: Expr, k: int) -> str:
++        """Like gen, but the returned Python expression only has the right truth value."""
++        if isinstance(node, Compare):
++            a = self.gen(node.left, k)
++            b = self.gen(node.right, k + 1)
++            return f"{a} {node.op} {b}"
++        return self.gen(node, k)
++
++    def branch(self, node: Expr, k: int, as_truth: bool = False) -> None:
++        """Emit an indented block that sets t{k} to the node's value, or its truth."""
++        self.indent += 1
++        if self.indent >= MAX_INDENT and not isinstance(node, (Int, Name)):
++            helper = f"h_{self.unit.next_helper}"
++            self.unit.next_helper += 1
++            self.unit.add_function(helper, self.params, [node])
++            value = f"{helper}(d{self.signature})"
++        elif as_truth:
++            value = self.test(node, k)
++        else:
++            value = self.gen(node, k)
++        if as_truth:
++            value = f"1 if {value} else 0"
++        self.emit(f"t{k} = {value}")
++        self.indent -= 1
++
++    def arith(self, op: str, t: str, a: str, b: str, pos: Pos) -> None:
++        match op:
++            case "+" | "-" | "*":
++                self.emit(f"{t} = {a} {op} {b}", pos)
++                self.emit(f"if not {INT_MIN} <= {t} <= {INT_MAX}: raise _Overflow", pos)
++            case "/":
++                self.emit(f"{t} = {a} // {b} if {a} >= 0 < {b} else _div({a}, {b})", pos)
++            case "%":
++                self.emit(f"{t} = {a} % {b} if {a} >= 0 < {b} else _rem({a}, {b})", pos)
++            case _:
++                self.emit(f"{t} = _pow({a}, {b})", pos)
++
++    def call(self, node: Call, k: int) -> None:
++        t, name, pos = f"t{k}", node.name, node.pos
++        if name in self.param_set:
++            # Fails before the arguments are evaluated, so they need no code.
++            self.emit("raise _NotAFunction", pos)
++            return
++        if name not in BUILTINS:
++            # The name is looked up before the arguments are evaluated.
++            self.emit(f"{t} = f_{name}", pos)
++            args = [self.gen(arg, k + 1 + i) for i, arg in enumerate(node.args)]
++            # A wrong number of arguments is a Python TypeError on this line.
++            self.emit(f"{t} = {t}({', '.join(['d + 1', *args])})", pos)
++            return
++        args = [self.gen(arg, k + i) for i, arg in enumerate(node.args)]
++        if not args or (name == "abs" and len(args) != 1) or (name == "gcd" and len(args) != 2):
++            self.emit("raise _WrongCount", pos)
++        elif name in ("abs", "gcd"):
++            self.emit(f"{t} = _{name}({', '.join(args)})", pos)
++            self.emit(f"if {t} > {INT_MAX}: raise _Overflow", pos)
++        elif len(args) == 1:
++            self.emit(f"{t} = {args[0]}")
++        else:
++            self.emit(f"{t} = _{name}({', '.join(args)})")
+diff --git a/ember/errors.py b/ember/errors.py
+new file mode 100644
+index 0000000..4a2037a
+--- /dev/null
++++ b/ember/errors.py
+@@ -0,0 +1,18 @@
++"""Shared error type and integer limits."""
++
++INT_MIN = -(2**63)
++INT_MAX = 2**63 - 1
++
++type Pos = tuple[int, int]
++
++
++class EmberError(Exception):
++    """A syntax or runtime error at a known LINE:COL position."""
++
++    def __init__(self, pos: Pos, message: str) -> None:
++        super().__init__(message)
++        self.pos = pos
++        self.message = message
++
++    def __str__(self) -> str:
++        return f"{self.pos[0]}:{self.pos[1]}: {self.message}"
+diff --git a/ember/lexer.py b/ember/lexer.py
+new file mode 100644
+index 0000000..d7518c5
+--- /dev/null
++++ b/ember/lexer.py
+@@ -0,0 +1,51 @@
++"""Turns one source line into tokens.
++
++Lexical errors become "bad" tokens instead of being raised, so that the parser reports
++whichever error comes first on the line, be it lexical or grammatical.
++"""
++
++import re
++from typing import NamedTuple
++
++from .errors import INT_MAX
++
++KEYWORDS = frozenset("let fn print if then else and or not".split())
++
++_TOKEN = re.compile(
++    r"(?P<int>[0-9]+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)|(?P<sym>\*\*|[=!<>]=|[-+*/%<>=(),])"
++)
++_BLANK = re.compile(r"[ \t]*")
++
++
++class Token(NamedTuple):
++    kind: str  # "int", "name", "bad", "end", or the keyword/symbol itself
++    text: str  # for "bad" tokens, the error message
++    col: int
++
++
++def tokenize(line: str) -> list[Token]:
++    """Tokenize a line; the result always finishes with an "end" or "bad" token."""
++    tokens: list[Token] = []
++    i = 0
++    while True:
++        blank = _BLANK.match(line, i)
++        assert blank is not None
++        i = blank.end()
++        if i == len(line) or line[i] == "#":
++            tokens.append(Token("end", "end of line", i + 1))
++            return tokens
++        match = _TOKEN.match(line, i)
++        if match is None:
++            tokens.append(Token("bad", f"unexpected character {ascii(line[i])}", i + 1))
++            return tokens
++        kind, text = match.lastgroup or "", match.group()
++        if kind == "sym" or text in KEYWORDS:
++            kind = text
++        elif kind == "int":
++            # Strip zeros first: int() refuses very long digit strings.
++            text = text.lstrip("0") or "0"
++            if len(text) > 19 or int(text) > INT_MAX:
++                tokens.append(Token("bad", "integer literal too large", i + 1))
++                return tokens
++        tokens.append(Token(kind, text, i + 1))
++        i = match.end()
+diff --git a/ember/runtime.py b/ember/runtime.py
+new file mode 100644
+index 0000000..cb8a85a
+--- /dev/null
++++ b/ember/runtime.py
+@@ -0,0 +1,151 @@
++"""Runs a parsed program by compiling each statement to Python just before it runs."""
++
++import math
++from types import TracebackType
++from typing import Any, TextIO
++
++from .codegen import Unit
++from .errors import INT_MAX, INT_MIN, EmberError, Pos
++from .syntax import BUILTINS, Expr, Fn, Let, Print, Statement
++
++
++class _RuntimeFailure(Exception):
++    message = ""
++
++
++class _Overflow(_RuntimeFailure):
++    message = "integer overflow"
++
++
++class _DivisionByZero(_RuntimeFailure):
++    message = "division by zero"
++
++
++class _NegativeExponent(_RuntimeFailure):
++    message = "negative exponent"
++
++
++class _NotAFunction(_RuntimeFailure):
++    message = "not a function"
++
++
++class _WrongCount(_RuntimeFailure):
++    message = "wrong number of arguments"
++
++
++class _DepthError(_RuntimeFailure):
++    """Raised by the called body, but reported at the call."""
++
++    message = "recursion limit"
++
++
++def _div(a: int, b: int) -> int:
++    if b == 0:
++        raise _DivisionByZero
++    quotient = abs(a) // abs(b)
++    if (a < 0) != (b < 0):
++        return -quotient
++    if quotient > INT_MAX:  # the minimum value / -1
++        raise _Overflow
++    return quotient
++
++
++def _rem(a: int, b: int) -> int:
++    if b == 0:
++        raise _DivisionByZero
++    remainder = abs(a) % abs(b)
++    return -remainder if a < 0 else remainder
++
++
++def _pow(a: int, b: int) -> int:
++    if b < 0:
++        raise _NegativeExponent
++    if -1 <= a <= 1:
++        return a ** (b if b < 2 else 2 - b % 2)  # same parity, same result
++    if b > 63:
++        raise _Overflow
++    result = a**b
++    if not INT_MIN <= result <= INT_MAX:
++        raise _Overflow
++    return result
++
++
++_HELPERS: dict[str, Any] = {
++    "_Overflow": _Overflow,
++    "_NotAFunction": _NotAFunction,
++    "_WrongCount": _WrongCount,
++    "_DepthError": _DepthError,
++    "_div": _div,
++    "_rem": _rem,
++    "_pow": _pow,
++    "_abs": abs,
++    "_min": min,
++    "_max": max,
++    "_gcd": math.gcd,
++}
++
++
++class Interpreter:
++    def __init__(self, out: TextIO) -> None:
++        self.out = out
++        self.globals: dict[str, Any] = dict(_HELPERS)
++        self.positions: dict[str, list[Pos | None]] = {}  # by generated file name
++        self.next_helper = 0  # helper names are unique in the whole program
++
++    def run(self, program: list[Statement]) -> None:
++        for statement in program:
++            match statement:
++                case Let(name, value):
++                    result = self.evaluate([value])
++                    self.globals.pop("f_" + name, None)
++                    self.globals["v_" + name] = result
++                case Fn(name, params, body):
++                    self.globals.pop("v_" + name, None)
++                    self.define("f_" + name, params, [body], is_call=True)
++                case Print(values):
++                    result = self.evaluate(values)
++                    if len(values) > 1:
++                        result = " ".join(map(str, result))
++                    self.out.write(f"{result}\n")
++
++    def define(self, name: str, params: list[str], results: list[Expr], is_call: bool) -> None:
++        """Compile a Python function and bind it in the generated code's globals."""
++        unit = Unit(self.next_helper)
++        unit.add_function(name, params, results, is_call)
++        self.next_helper = unit.next_helper
++        filename = f"<ember {len(self.positions)}>"
++        self.positions[filename] = unit.positions
++        exec(compile(unit.source(), filename, "exec"), self.globals)
++
++    def evaluate(self, results: list[Expr]) -> Any:
++        """Evaluate top-level expressions: one gives an int, more give a tuple."""
++        self.define("_top", [], results, is_call=False)
++        try:
++            return self.globals["_top"](0)
++        except (_RuntimeFailure, NameError, TypeError) as error:
++            pos = self.locate(error.__traceback__, isinstance(error, _DepthError))
++            if pos is None:
++                raise  # not an Ember error: a bug in this program
++            raise EmberError(pos, self.describe(error)) from None
++
++    def locate(self, trace: TracebackType | None, at_caller: bool) -> Pos | None:
++        """Find the Ember position of the innermost generated line in a traceback."""
++        pos = caller = None
++        while trace is not None:
++            positions = self.positions.get(trace.tb_frame.f_code.co_filename)
++            if positions is not None:
++                caller, pos = pos, positions[trace.tb_lineno - 1]
++            trace = trace.tb_next
++        return caller if at_caller else pos
++
++    def describe(self, error: Exception) -> str:
++        if isinstance(error, _RuntimeFailure):
++            return error.message
++        if isinstance(error, NameError):
++            kind, name = error.name[:2], error.name[2:]
++            if kind == "f_" and "v_" + name in self.globals:
++                return "not a function"
++            if kind == "v_" and ("f_" + name in self.globals or name in BUILTINS):
++                return "not a value"
++            return "undefined name"
++        return _WrongCount.message  # a TypeError from calling a generated function
+diff --git a/ember/syntax.py b/ember/syntax.py
+new file mode 100644
+index 0000000..5ad1c2b
+--- /dev/null
++++ b/ember/syntax.py
+@@ -0,0 +1,279 @@
++"""Syntax tree and recursive-descent parser, one function per grammar rule."""
++
++from dataclasses import dataclass
++
++from .errors import EmberError, Pos
++from .lexer import Token, tokenize
++
++BUILTINS = frozenset(("abs", "min", "max", "gcd"))
++COMPARISONS = frozenset(("==", "!=", "<", "<=", ">", ">="))
++
++
++@dataclass(slots=True)
++class Int:
++    value: str
++
++
++@dataclass(slots=True)
++class Name:
++    name: str
++    pos: Pos
++
++
++@dataclass(slots=True)
++class Call:
++    name: str
++    args: list["Expr"]
++    pos: Pos
++
++
++@dataclass(slots=True)
++class Neg:
++    operand: "Expr"
++    pos: Pos
++
++
++@dataclass(slots=True)
++class Not:
++    operand: "Expr"
++
++
++@dataclass(slots=True)
++class Arith:
++    op: str
++    left: "Expr"
++    right: "Expr"
++    pos: Pos
++
++
++@dataclass(slots=True)
++class Compare:
++    op: str
++    left: "Expr"
++    right: "Expr"
++
++
++@dataclass(slots=True)
++class Logic:
++    op: str  # "and" or "or"
++    left: "Expr"
++    right: "Expr"
++
++
++@dataclass(slots=True)
++class If:
++    cond: "Expr"
++    then: "Expr"
++    other: "Expr"
++
++
++type Expr = Int | Name | Call | Neg | Not | Arith | Compare | Logic | If
++
++
++@dataclass(slots=True)
++class Let:
++    name: str
++    value: Expr
++
++
++@dataclass(slots=True)
++class Fn:
++    name: str
++    params: list[str]
++    body: Expr
++
++
++@dataclass(slots=True)
++class Print:
++    values: list[Expr]
++
++
++type Statement = Let | Fn | Print
++
++
++def parse_program(source: str) -> list[Statement]:
++    """Parse the whole program, raising EmberError for its first syntax error."""
++    lines = source.split("\n")
++    program: list[Statement] = []
++    for number, line in enumerate(lines, 1):
++        if number < len(lines):  # only a CR directly before a line feed is ignored
++            line = line.removesuffix("\r")
++        statement = _LineParser(number, tokenize(line)).line()
++        if statement is not None:
++            program.append(statement)
++    return program
++
++
++class _LineParser:
++    def __init__(self, number: int, tokens: list[Token]) -> None:
++        self.number = number
++        self.tokens = tokens
++        self.index = 0
++        self.kind = tokens[0].kind  # kind of the current token
++
++    def advance(self) -> Token:
++        """Consume the current token, which is never the final "end" or "bad" one."""
++        token = self.tokens[self.index]
++        self.index += 1
++        self.kind = self.tokens[self.index].kind
++        return token
++
++    def fail(self, message: str) -> EmberError:
++        token = self.tokens[self.index]
++        if token.kind == "bad":
++            message = token.text
++        return EmberError((self.number, token.col), message)
++
++    def expect(self, kind: str, description: str = "") -> Token:
++        if self.kind != kind:
++            raise self.fail(f"expected {description or repr(kind)}")
++        return self.advance()
++
++    def pos(self) -> Pos:
++        return self.number, self.tokens[self.index].col
++
++    # Statements
++
++    def line(self) -> Statement | None:
++        if self.kind == "end":
++            return None
++        statement = self.statement()
++        if self.kind != "end":
++            raise self.fail("unexpected " + repr(self.tokens[self.index].text))
++        return statement
++
++    def statement(self) -> Statement:
++        if self.kind == "let":
++            self.advance()
++            name = self.new_name("name")
++            self.expect("=")
++            return Let(name, self.expr())
++        if self.kind == "fn":
++            self.advance()
++            name = self.new_name("function name")
++            self.expect("(")
++            params = self.params()
++            self.expect("=")
++            return Fn(name, params, self.expr())
++        if self.kind == "print":
++            self.advance()
++            values = [self.expr()]
++            while self.kind == ",":
++                self.advance()
++                values.append(self.expr())
++            return Print(values)
++        raise self.fail("expected a statement")
++
++    def new_name(self, description: str) -> str:
++        if self.kind == "name":
++            text = self.tokens[self.index].text
++            if text in BUILTINS:
++                raise self.fail(f"'{text}' is a built-in function")
++        return self.expect("name", description).text
++
++    def params(self) -> list[str]:
++        params: dict[str, None] = {}
++        if self.kind != ")":
++            while True:
++                if self.kind == "name" and self.tokens[self.index].text in params:
++                    raise self.fail("duplicate parameter name")
++                params[self.new_name("parameter name")] = None
++                if self.kind != ",":
++                    break
++                self.advance()
++        self.expect(")")
++        return list(params)
++
++    # Expressions
++
++    def expr(self) -> Expr:
++        if self.kind != "if":
++            return self.or_()
++        self.advance()
++        cond = self.expr()
++        self.expect("then")
++        then = self.expr()
++        self.expect("else")
++        return If(cond, then, self.expr())
++
++    def or_(self) -> Expr:
++        left = self.and_()
++        while self.kind == "or":
++            self.advance()
++            left = Logic("or", left, self.and_())
++        return left
++
++    def and_(self) -> Expr:
++        left = self.not_()
++        while self.kind == "and":
++            self.advance()
++            left = Logic("and", left, self.not_())
++        return left
++
++    def not_(self) -> Expr:
++        if self.kind == "not":
++            self.advance()
++            return Not(self.not_())
++        return self.compare()
++
++    def compare(self) -> Expr:
++        left = self.sum()
++        if self.kind in COMPARISONS:
++            op = self.advance().kind
++            return Compare(op, left, self.sum())
++        return left
++
++    def sum(self) -> Expr:
++        left = self.product()
++        while self.kind in ("+", "-"):
++            pos = self.pos()
++            op = self.advance().kind
++            left = Arith(op, left, self.product(), pos)
++        return left
++
++    def product(self) -> Expr:
++        left = self.unary()
++        while self.kind in ("*", "/", "%"):
++            pos = self.pos()
++            op = self.advance().kind
++            left = Arith(op, left, self.unary(), pos)
++        return left
++
++    def unary(self) -> Expr:
++        if self.kind == "-":
++            pos = self.pos()
++            self.advance()
++            return Neg(self.unary(), pos)
++        return self.power()
++
++    def power(self) -> Expr:
++        base = self.atom()
++        if self.kind == "**":
++            pos = self.pos()
++            self.advance()
++            return Arith("**", base, self.unary(), pos)
++        return base
++
++    def atom(self) -> Expr:
++        if self.kind == "int":
++            return Int(self.advance().text)
++        if self.kind == "name":
++            pos = self.pos()
++            name = self.advance().text
++            if self.kind != "(":
++                return Name(name, pos)
++            self.advance()
++            args: list[Expr] = []
++            if self.kind != ")":
++                args.append(self.expr())
++                while self.kind == ",":
++                    self.advance()
++                    args.append(self.expr())
++            self.expect(")")
++            return Call(name, args, pos)
++        if self.kind == "(":
++            self.advance()
++            inner = self.expr()
++            self.expect(")")
++            return inner
++        raise self.fail("expected an expression")
+diff --git a/main.py b/main.py
+index fb3d081..53275e8 100644
+--- a/main.py
++++ b/main.py
+@@ -1,9 +1,6 @@
+ import sys
+ 
+-
+-def main() -> None:
+-    sys.exit("not implemented yet")
+-
++from ember.cli import main
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main(sys.argv[1:]))
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+new file mode 100644
+index 0000000..9adbc4c
+--- /dev/null
++++ b/tests/fuzz.py
+@@ -0,0 +1,221 @@
++"""Compares ember with a naive tree-walking evaluator: `python3 tests/fuzz.py SEED COUNT`.
++
++Limits are lowered so that moved-out code and the recursion limit are exercised often.
++"""
++
++import io
++import math
++import operator
++import random
++import sys
++from collections import Counter
++from pathlib import Path
++from typing import Any
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++
++from ember import codegen
++from ember.errors import INT_MAX, INT_MIN, EmberError, Pos
++from ember.runtime import Interpreter
++from ember.syntax import (
++    BUILTINS, Arith, Call, Compare, Expr, Fn, If, Int, Let, Logic, Name, Neg, Not, Print,
++    Statement, parse_program,
++)
++
++DEPTH = 12
++codegen.MAX_DEPTH = DEPTH
++codegen.MAX_INDENT = 3
++
++NAMES = list("abcfgh")
++ATOMS = ["0", "1", "2", "3", "7", "63", str(INT_MAX), f"(-{INT_MAX} - 1)", *list("abcabcabcabc")]
++COMPARE = {
++    "==": operator.eq, "!=": operator.ne, "<": operator.lt,
++    "<=": operator.le, ">": operator.gt, ">=": operator.ge,
++}
++PRELUDE = """let a = 1
++let b = -2
++let c = 3
++fn f(a) = a
++fn g(a, b) = b - a
++fn h(x) = if x > 0 then x + h(x - 1) else 0
++"""
++
++
++class OutOfFuel(Exception):
++    pass
++
++
++def expression(rand: random.Random, depth: int) -> str:
++    def sub() -> str:
++        return expression(rand, depth - 1)
++
++    r = rand.random()
++    if depth <= 0 or r < 0.15:
++        return rand.choice(["abs", "f", "u"]) if rand.random() < 0.01 else rand.choice(ATOMS)
++    if r < 0.5:
++        return f"({sub()}) {rand.choice(['+', '-', '*', '/', '%', '**'])} ({sub()})"
++    if r < 0.6:
++        return rand.choice([f"-({sub()})", f"(not ({sub()}))"])
++    if r < 0.67:
++        return f"(({sub()}) {rand.choice(list(COMPARE))} ({sub()}))"
++    if r < 0.78:
++        return f"(({sub()}) {rand.choice(['and', 'or'])} ({sub()}))"
++    if r < 0.88:
++        return f"(if {sub()} then {sub()} else {sub()})"
++    name = rand.choice([*"fghfghfghfgh", *"abcu", "abs", "min", "max", "gcd"])
++    count = {"f": 1, "g": 2, "h": 1, "abs": 1}.get(name, 2)
++    if rand.random() < 0.05:
++        count = rand.randint(0, 3)
++    args = ", ".join(sub() for _ in range(count))
++    return f"{name}({args})"
++
++
++def program(rand: random.Random) -> str:
++    lines = []
++    for _ in range(rand.randint(3, 9)):
++        r = rand.random()
++        if r < 0.3:
++            lines.append(f"let {rand.choice(NAMES if r < 0.03 else NAMES[:3])} = {expression(rand, 1)}")
++        elif r < 0.65:
++            name = rand.choice("fgh")
++            params = ", ".join(rand.sample("abc", 2 if name == "g" else 1))
++            lines.append(f"fn {name}({params}) = {expression(rand, 4)}")
++        else:
++            values = [expression(rand, 3) for _ in range(rand.randint(1, 3))]
++            lines.append("print " + ", ".join(values))
++    return (PRELUDE if rand.random() < 0.9 else "") + "\n".join(lines)
++
++
++class Reference:
++    def __init__(self) -> None:
++        self.globals: dict[str, int | Fn] = {}
++        self.fuel = 20000
++        self.out = ""
++
++    def run(self, statements: list[Statement]) -> None:
++        for statement in statements:
++            match statement:
++                case Let(name, value):
++                    self.globals[name] = self.eval(value, {}, 0)
++                case Fn(name):
++                    self.globals[name] = statement
++                case Print(values):
++                    results = [str(self.eval(value, {}, 0)) for value in values]
++                    self.out += " ".join(results) + "\n"
++
++    def check(self, value: int, pos: Pos) -> int:
++        if not INT_MIN <= value <= INT_MAX:
++            raise EmberError(pos, "integer overflow")
++        return value
++
++    def eval(self, node: Expr, env: dict[str, int], depth: int) -> int:
++        self.fuel -= 1
++        if self.fuel < 0:
++            raise OutOfFuel
++
++        def ev(child: Expr) -> int:
++            return self.eval(child, env, depth)
++
++        match node:
++            case Int(value):
++                return int(value)
++            case Name(name, pos):
++                bound = env.get(name, self.globals.get(name))
++                if isinstance(bound, int):
++                    return bound
++                known = bound is not None or name in BUILTINS
++                raise EmberError(pos, "not a value" if known else "undefined name")
++            case Neg(operand, pos):
++                return self.check(-ev(operand), pos)
++            case Not(operand):
++                return int(ev(operand) == 0)
++            case Compare(op, left, right):
++                a, b = ev(left), ev(right)
++                return int(COMPARE[op](a, b))
++            case Logic(op, left, right):
++                if (ev(left) != 0) == (op == "or"):
++                    return int(op == "or")
++                return int(ev(right) != 0)
++            case If(cond, then, other):
++                return ev(then) if ev(cond) else ev(other)
++            case Arith(op, left, right, pos):
++                a, b = ev(left), ev(right)
++                return self.check(self.arith(op, a, b, pos), pos)
++            case Call():
++                return self.call(node, env, depth)
++
++    def arith(self, op: str, a: int, b: int, pos: Pos) -> int:
++        match op:
++            case "+":
++                return a + b
++            case "-":
++                return a - b
++            case "*":
++                return a * b
++            case "**":
++                if b < 0:
++                    raise EmberError(pos, "negative exponent")
++                if a == -1:
++                    return -1 if b % 2 else 1
++                return a ** min(b, 70)
++        if b == 0:
++            raise EmberError(pos, "division by zero")
++        quotient = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
++        return quotient if op == "/" else a - quotient * b
++
++    def call(self, node: Call, env: dict[str, int], depth: int) -> int:
++        name, pos = node.name, node.pos
++        bound: Any = name if name in BUILTINS else env.get(name, self.globals.get(name))
++        if bound is None:
++            raise EmberError(pos, "undefined name")
++        if isinstance(bound, int):
++            raise EmberError(pos, "not a function")
++        args = [self.eval(arg, env, depth) for arg in node.args]
++        if isinstance(bound, Fn):
++            if len(args) != len(bound.params):
++                raise EmberError(pos, "wrong number of arguments")
++            if depth >= DEPTH:
++                raise EmberError(pos, "recursion limit")
++            return self.eval(bound.body, dict(zip(bound.params, args)), depth + 1)
++        if not args or len(args) != {"abs": 1, "gcd": 2}.get(name, len(args)):
++            raise EmberError(pos, "wrong number of arguments")
++        match name:
++            case "abs":
++                return self.check(abs(args[0]), pos)
++            case "gcd":
++                return self.check(math.gcd(*args), pos)
++            case "min":
++                return sorted(args)[0]
++        return sorted(args)[-1]
++
++
++def main() -> None:
++    sys.setrecursionlimit(10**6)
++    rand = random.Random(int(sys.argv[1]))
++    outcomes: Counter[str] = Counter()
++    for _ in range(int(sys.argv[2])):
++        source = program(rand)
++        statements = parse_program(source)
++        reference = Reference()
++        expected = actual = "ok"
++        try:
++            reference.run(statements)
++        except EmberError as error:
++            expected = str(error)
++        except OutOfFuel:
++            outcomes["skipped"] += 1
++            continue
++        out = io.StringIO()
++        try:
++            Interpreter(out).run(statements)
++        except EmberError as error:
++            actual = str(error)
++        if (reference.out, expected) != (out.getvalue(), actual):
++            print(source, reference.out, expected, out.getvalue(), actual, sep="\n---\n")
++            sys.exit("MISMATCH")
++        outcomes[expected.split(": ")[-1]] += 1
++    print(dict(outcomes))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_ember.py b/tests/test_ember.py
+new file mode 100644
+index 0000000..29bc666
+--- /dev/null
++++ b/tests/test_ember.py
+@@ -0,0 +1,170 @@
++"""Run with `python3 -m unittest discover tests`."""
++
++import json
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++MAX = 9223372036854775807
++MIN = f"(-{MAX} - 1)"
++BOM, E_ACUTE, ARABIC_3, VTAB = chr(0xFEFF), chr(0xE9), chr(0x663), chr(11)
++
++
++def ember(source: str | bytes) -> tuple[str, int, str]:
++    with tempfile.TemporaryDirectory() as directory:
++        path = Path(directory, "p.em")
++        path.write_bytes(source.encode() if isinstance(source, str) else source)
++        return run([str(path)])
++
++
++def run(args: list[str], cwd: str | None = None) -> tuple[str, int, str]:
++    done = subprocess.run(
++        [sys.executable, str(ROOT / "main.py"), *args], capture_output=True, text=True, cwd=cwd
++    )
++    return done.stdout, done.returncode, done.stderr
++
++
++class EmberTest(unittest.TestCase):
++    def ok(self, source: str | bytes, expected: str) -> None:
++        self.assertEqual(ember(source), (expected, 0, ""))
++
++    def fails(self, source: str | bytes, where: str, message: str = "", out: str = "") -> None:
++        got_out, code, err = ember(source)
++        self.assertEqual((got_out, code), (out, 1), (source[:80], err[-500:]))
++        self.assertTrue(err.startswith(f"error: {where}: {message}"), (source[:80], err[-500:]))
++        self.assertEqual(err.count("\n"), 1)
++
++    def test_examples(self) -> None:
++        for path in sorted((ROOT / "examples").glob("*.json")):
++            case = json.loads(path.read_text())
++            with self.subTest(path.name), tempfile.TemporaryDirectory() as directory:
++                for name, text in case["files"].items():
++                    Path(directory, name).write_bytes(text.encode())
++                out, code, err = run(case["args"], directory)
++                self.assertEqual((out, code), (case["stdout"], case["exit"]))
++                self.assertTrue(err.startswith(case["stderr_prefix"] or ""), err)
++
++    def test_usage(self) -> None:
++        for args in ([], ["a", "b"], ["/nonexistent"], ["/"]):
++            out, code, err = run(args)
++            self.assertEqual((out, code, err[:7], err.count("\n")), ("", 1, "error: ", 1))
++        self.assertEqual(ember(b"print 1\n\xff")[:2], ("", 1))
++
++    def test_values(self) -> None:
++        for expr, value in {
++            "10 - 3 - 2": 5, "2 ** 3 ** 2": 512, "-2 ** 2": -4, "not 1 == 2": 1,
++            "-7 / 2": -3, "-7 % 2": -1, "7 % -2": 1, "7 / -2": -3, "-7 / -2": 3, "-6 % 3": 0,
++            f"{MIN} % -1": 0, f"{MIN} / 1": -MAX - 1, "0 ** 0": 1, f"(-1) ** {MAX}": -1,
++            f"(-1) ** {MAX - 1}": 1, f"0 ** {MAX}": 0, f"1 ** {MAX}": 1, "(-2) ** 63": -MAX - 1,
++            "2 ** 62": 2**62, "0 and 1 / 0": 0, "2 and 3": 1, "2 or 1 / 0": 1, "0 or 7": 1,
++            "0 or 0": 0, "5 and 0": 0, "not not 5": 1, "-not_x": -4, "if 0 then 1/0 else 2": 2,
++            "1 + (if 1 then 2 else 1/0)": 3, "if 1 then 2 else 3 + 4": 2,
++            "if if 0 then 1 else 0 then 1 else if 1 then 8 else 9": 8,
++            "abs(-3)": 3, "min(3)": 3, "min(3, 1, 2)": 1, "max(3, 1, 4, 2)": 4,
++            "gcd(0, 0)": 0, "gcd(-12, 18)": 6, f"gcd({MIN}, 6)": 2, "007": 7,
++            "0" * 5000 + "1": 1, "- - 3": 3, "2 * -3": -6, "1 - 2 * 3 % 4": -1,
++            "1 == 1 and 2 != 2 or 3 >= 3": 1, "1 or 0 and 0": 1, "5 % 3 * 2": 4,
++        }.items():
++            with self.subTest(expr):
++                self.ok(f"let not_x = 4\nprint {expr}", f"{value}\n")
++
++    def test_syntax_errors(self) -> None:
++        for line, col in {
++            "print 1 + if 1 then 2 else 3": 11, "print 1 < 2 < 3": 13, "print 1 + not 0": 11,
++            "print 9223372036854775808": 7, "print -9223372036854775808": 8,
++            "print " + "9" * 5000: 7, "let abs = 1": 5, "fn gcd() = 1": 4, "fn f(a, min) = 1": 9,
++            "fn f(a, b, a) = 1": 12, "print (1": 9, "print 1 +  # c": 12, "print 1 +  ": 12,
++            "print 1 +\t\r": 11, "foo = 1": 1, "print": 6, "let x": 6, "let if = 1": 5,
++            "print 1 2": 9, "print 12ab": 9, "print 1 ) $": 9, "print $ )": 7,
++            "print " + E_ACUTE: 7, BOM + "print 1": 1, "print 1 ! 2": 9, "print 2 *** 3": 11,
++            "fn f(a,) = 1": 8, "print f(1,)": 11, "print 1,": 9, "print 1\r ": 8,
++            "print (1 2": 10, "let x == 1": 7, "print if 1 then 2": 18, "print 1 == not 2": 12,
++            "print " + ARABIC_3: 7, "print 1 1" + E_ACUTE: 9, "let x = 1 let": 11,
++            "fn f() = 1, 2": 11, "print ()": 8, "print 1" + VTAB: 8, "print 1\r\r": 8,
++        }.items():
++            with self.subTest(line[:40]):
++                self.fails(f"print 1\n{line}\nprint (\n", f"2:{col}")
++        self.fails("print 1\r", "1:8")
++
++    def test_lexical_ok(self) -> None:
++        self.ok(f"# {E_ACUTE}\r x\r\n\n \t\r\nprint\t1#{E_ACUTE}\r\nprint(2),3", "1\n2 3\n")
++        self.ok("", "")
++
++    def test_runtime_errors(self) -> None:
++        head = (
++            "fn f(a) = a / 0\nfn z() = y\nfn p(q) = q(1 / 0)\n"
++            f"let n = 1\nlet m = {MIN}\nprint 0\n"
++        )
++        for expr, where, message in (
++            (f"{MAX} + 1", "7:27", "integer overflow"), ("m - 1", "7:9", "integer overflow"),
++            ("m * -1", "7:9", "integer overflow"), ("-m", "7:7", "integer overflow"),
++            ("1 + -m", "7:11", "integer overflow"), ("m / -1", "7:9", "integer overflow"),
++            ("2 ** 63", "7:9", "integer overflow"), (f"2 ** {MAX}", "7:9", "integer overflow"),
++            ("2 ** -1", "7:9", "negative exponent"), ("1 ** -1", "7:9", "negative exponent"),
++            ("1 % 0", "7:9", "division by zero"), ("m / 0", "7:9", "division by zero"),
++            ("n, f(3)", "1:13", "division by zero"), ("z()", "2:10", "undefined name"),
++            ("p(1)", "3:11", "not a function"), ("n(1 / 0)", "7:7", "not a function"),
++            ("u(1 / 0)", "7:7", "undefined name"), ("f(1 / 0, 2)", "7:11", "division by zero"),
++            ("f(1, 2)", "7:7", "wrong number"), ("f()", "7:7", "wrong number"),
++            ("abs(1, 1 / 0)", "7:16", "division by zero"), ("abs(1, 2)", "7:7", "wrong number"),
++            ("min()", "7:7", "wrong number"), ("gcd(1)", "7:7", "wrong number"),
++            ("abs(m)", "7:7", "integer overflow"), ("gcd(m, 0)", "7:7", "integer overflow"),
++            ("gcd(m, m)", "7:7", "integer overflow"), ("f + 1", "7:7", "not a value"),
++            ("abs", "7:7", "not a value"), ("u + 1 / 0", "7:7", "undefined name"),
++            ("1 / 0 + u", "7:9", "division by zero"), ("1 and u", "7:13", "undefined name"),
++        ):
++            with self.subTest(expr):
++                self.fails(head + f"print {expr}\nprint 9", where, message, "0\n")
++
++    def test_binding(self) -> None:
++        self.ok("let x = 1\nfn x(x) = x + g()\nfn g() = 2\nprint x(5)\nlet x = x(1)\nprint x", "7\n3\n")
++        self.fails("fn x() = 1\nlet x = 2\nprint x()", "3:7", "not a function")
++        self.fails("let x = 2\nfn x() = 1\nprint x", "3:7", "not a value")
++        self.fails("let x = x", "1:9", "undefined name")
++        self.ok("fn f(None, d, t0, v_x) = None - d - t0 - v_x\nlet def = 9\nprint f(def, 1, 2, 3)", "3\n")
++
++    def test_depth(self) -> None:
++        head = "fn f(n) = if n == 1 then 1 else 1 + f(n - 1)\n"
++        self.ok(head + "print f(10000)", "10000\n")
++        self.fails(head + "print f(10000)\nprint f(10001)", "1:37", "recursion limit", "10000\n")
++        self.ok(head + "fn g(n) = abs(f(n))\nprint g(9999), f(1)", "9999 1\n")
++        self.fails(head + "fn g(n) = abs(f(n))\nprint g(10000)", "1:37", "recursion limit")
++
++    def test_nesting(self) -> None:
++        n = 5000
++        self.ok("print " + "(" * n + "1" + ")" * n, "1\n")
++        self.ok("print " + "not " * n + "1", "1\n")
++        self.ok("print " + "-" * n + "1", "1\n")
++        self.ok("print " + "-(" * n + "1" + ")" * n, "1\n")
++        self.ok("print " + "1 + (" * n + "1" + ")" * n, f"{n + 1}\n")
++        self.ok("print " + "1 and (0 or (" * n + "7" + "))" * n, "1\n")
++        self.ok("print " + "abs(" * n + "7" + ")" * n, "7\n")
++        chain = "".join(f"if a == {i} then b + {i} else " for i in range(n))
++        self.ok(f"fn f(a, b) = {chain} 1 / b\nprint f({n - 1}, 2)", f"{n + 1}\n")
++        self.fails(f"fn f(a, b) = {chain} 1 / b\nprint f(-1, 0)", f"1:{17 + len(chain)}")
++        deep = "if n > 0 then " * 100 + "f(n - 1)" + " else 0" * 100
++        self.ok(f"fn f(n) = {deep}\nprint f(9999)", "0\n")
++        self.fails(f"fn f(n) = {deep}\nprint f(10000)", "1:1411", "recursion limit")
++
++    def test_long_lines(self) -> None:
++        n = 20000
++        for op, value in (("+", n + 1), ("*", 1), ("and", 1), ("or", 1), ("-", 1 - n), ("**", 1)):
++            with self.subTest(op):
++                self.ok("print " + f" {op} ".join(["1"] * (n + 1)), f"{value}\n")
++        self.ok("print " + ", ".join(["1"] * n), " ".join(["1"] * n) + "\n")
++        body = "+".join(["1"] * 10000)
++        self.ok(f"fn f(n) = if n == 0 then 0 else {body} + f(n - 1)\nprint f(3)", "30000\n")
++
++    def test_speed(self) -> None:
++        start = time.monotonic()
++        self.ok("fn f(n) = if n < 2 then n else f(n - 1) + f(n - 2)\nprint f(25)", "75025\n")
++        self.ok("".join(f"let a{i} = {i} * 2\n" for i in range(10000)) + "print a9", "18\n")
++        self.assertLess(time.monotonic() - start, 5)
++
++
++if __name__ == "__main__":
++    unittest.main()
