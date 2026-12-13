@@ -83,7 +83,7 @@ output tokens                            8.6M        9.5M        11.2M
 API-equivalent cost, all 288 runs        $156        $172         $210
 ```
 
-The costs are Claude Code's estimates at API prices. My subscription paid for the runs, and the grid came to $537 in total.
+The costs are Claude Code's estimates at API prices. My subscription paid for the runs, and the grid came to $537 in total. The 864 sessions added up to 71.6 hours of agent time: 23.8 for Python, 24.4 for typed Python and 23.4 for Rust. Running five at a time, the grid took about 15 hours. The agents wrote 29.3 million output tokens. They read 829 million input tokens from the prompt cache and wrote 63 million to it.
 
 Correctness was a tie. The language-specific traps caught nobody: every Rust program checked for overflow, and every Python program truncated division correctly. All six chains with failures were small misses that I checked by hand against the README. Five of the six were Haiku's.
 
