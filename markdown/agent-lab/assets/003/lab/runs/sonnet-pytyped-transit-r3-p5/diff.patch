@@ -1,0 +1,757 @@
+ tests/test_transit.py   |  22 ++++
+ transit/alternatives.py | 328 ++++++++++++++++++++++++++++++++++++++++++++++++
+ transit/cli.py          | 165 +++++++++++++++++++-----
+ transit/search.py       |  21 ++++
+ transit/via.py          |  63 ++++++++++
+ 5 files changed, 570 insertions(+), 29 deletions(-)
+
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+index adf7cb5..c442d5f 100644
+--- a/tests/test_transit.py
++++ b/tests/test_transit.py
+@@ -72,6 +72,15 @@ class Errors(unittest.TestCase):
+             ["route", "f", "a", "b", "--max-transfers", "-1"],
+             ["batch", "f", "q", "--max-transfers", "1000001"],
+             ["reach", "f", "a", "1", "--max-transfers", "1", "--max-transfers", "1"],
++            ["reach", "f", "a", "1", "--via", "a"],
++            ["reach", "f", "a", "1", "--alternatives", "2"],
++            ["batch", "f", "q", "--alternatives", "2"],
++            ["route", "f", "a", "b", "--via"],
++            ["route", "f", "a", "b", "--alternatives"],
++            ["route", "f", "a", "b", "--alternatives", "0"],
++            ["route", "f", "a", "b", "--alternatives", "101"],
++            ["route", "f", "a", "b", "--alternatives", "1", "--alternatives", "1"],
++            ["route", "f", "a", "b", "--alternatives", "1", "--via", "a"],
+         ]
+         budgets = ("-1", "+1", "1.0", "", "١", str(2**63))
+         cases += [["reach", "f", "a", budget] for budget in budgets]
+@@ -119,6 +128,19 @@ class Errors(unittest.TestCase):
+         self.check(["route", "f", "a", "a", "--avoid", "a\nb"], files, 2, unknown)
+ 
+ 
++class ViaErrors(unittest.TestCase):
++    def test_order(self) -> None:
++        files = {"f": b"stop a\n"}
++        clash = ["--via", "a", "--avoid", "a"]
++        args = ["route", "f", "a", "a", *clash, "--via", "z"]
++        result = run(args, files)
++        self.assertEqual((result.code, result.out), (2, ""))
++        self.assertTrue(result.err.startswith("error: unknown stop "), result.err)
++        result = run(["batch", "f", "missing", *clash], files)
++        self.assertEqual((result.code, result.out), (2, ""))
++        self.assertTrue(result.err.startswith("error: via stop "), result.err)
++
++
+ class Format(unittest.TestCase):
+     def test_line_endings_names_and_limits(self) -> None:
+         network = (
+diff --git a/transit/alternatives.py b/transit/alternatives.py
+new file mode 100644
+index 0000000..042a75f
+--- /dev/null
++++ b/transit/alternatives.py
+@@ -0,0 +1,328 @@
++"""The K best routes that never visit a stop twice.
++
++A best-first search over partial routes. A partial route is ordered by a lower
++bound on the (arrival, transfers, links) of its completions, then by its stops
++and labels, so complete routes leave the queue in tie-break order.
++
++The first bound comes from one backward search that ignores timetables and may
++revisit stops. Where that is too hopeful (waiting, or a way on that is cut off
++by the stops already visited), a partial route is bounded again by a forward
++search that avoids those stops. That also discards dead ends.
++"""
++
++from heapq import heappop, heappush
++from typing import NamedTuple
++
++from .network import Network, Service
++from .search import Router
++from .timetable import arrive
++
++Cost = tuple[int, int, int]
++"""(arrival, transfers, links)."""
++
++_PATIENCE = 200
++"""Partial routes taken without finding a route before every one is checked,
++in a network without timetables."""
++
++
++class Alternative(NamedTuple):
++    minutes: int
++    waiting: int
++    stops: list[int]
++    labels: list[int]
++
++
++class _Partial(NamedTuple):
++    """A queue entry. Entries are unique in (ranks, labels), so comparison never
++    goes past them."""
++
++    bound: Cost
++    ranks: tuple[int, ...]
++    """The ID order of each stop."""
++    labels: tuple[int, ...]
++    stops: tuple[int, ...]
++    time: int
++    transfers: int
++    ridden: int
++    penalties: int
++    checked: bool
++
++
++class _Way(NamedTuple):
++    """One more link from the end of a partial route."""
++
++    bound: Cost
++    stop: int
++    label: int
++    time: int
++    transfers: int
++    ridden: int
++    penalty: int
++
++
++def _between(
++    hops: list[dict[tuple[int, int], tuple[Service, ...]]],
++    banned: set[int],
++    source: int,
++    target: int,
++) -> set[int]:
++    """The stops that may lie on a route from `source` to `target` that repeats
++    no stop. Any other stop hangs behind a single stop that such a route would
++    have to pass twice.
++
++    These are the stops of the biconnected component, ignoring directions, of an
++    added link between `source` and `target`, found by Tarjan's algorithm.
++    """
++    near: list[set[int]] = [set() for _ in hops]
++    for u, out in enumerate(hops):
++        for v, _ in out:
++            if u not in banned and v not in banned:
++                near[u].add(v)
++                near[v].add(u)
++    order = {source: 0, target: 1}
++    low = {source: 0, target: 0}
++    # The stops of components not yet closed.
++    open_stops = [target]
++    path = [(target, iter(near[target]))]
++    while path:
++        u, rest = path[-1]
++        for v in rest:
++            if v in order:
++                low[u] = min(low[u], order[v])
++            else:
++                order[v] = low[v] = len(order)
++                open_stops.append(v)
++                path.append((v, iter(near[v])))
++                break
++        else:
++            path.pop()
++            if path:
++                parent = path[-1][0]
++                low[parent] = min(low[parent], low[u])
++                if low[u] >= order[parent]:
++                    # A component that hangs off `parent`.
++                    while open_stops.pop() != u:
++                        pass
++    return {source, *open_stops}
++
++
++class _Search:
++    def __init__(
++        self,
++        network: Network,
++        avoid: set[int],
++        max_transfers: int | None,
++        source: int,
++        target: int,
++    ) -> None:
++        self._source = source
++        self._target = target
++        self._banned = avoid - {target}
++        self._max = max_transfers
++        self._penalties = network.transfers
++        self._timed = network.timetables is not None
++
++        self._hops: list[dict[tuple[int, int], tuple[Service, ...]]]
++        if network.timetables is None:
++            self._hops = [
++                {key: ((minutes, 1, 0),) for key, minutes in out.items()}
++                for out in network.links
++            ]
++            lower = network
++        else:
++            self._hops = network.timetables
++            links = [
++                {key: min(s[0] for s in services) for key, services in out.items()}
++                for out in network.timetables
++            ]
++            lower = Network(
++                network.ids,
++                network.names,
++                network.index,
++                links,
++                network.labels,
++                network.transfers,
++                None,
++            )
++        if source != target:
++            kept = _between(self._hops, self._banned - {source}, source, target)
++            self._banned |= set(range(len(network.ids))) - kept
++        self._router = Router(lower, avoid, max_transfers)
++        self._bounds = self._router.remaining(target)
++        self._states = {
++            (self._router.stop_of[node], self._router.label_of[node]): node
++            for node in range(len(network.ids), len(self._router.stop_of))
++        }
++
++    def _bound(self, node: int, transfers: int) -> Cost | None:
++        """The least (minutes, transfers, links) still needed from `node`."""
++        for cost in self._bounds.get(node, ()):
++            if self._max is None or transfers + cost[1] <= self._max:
++                return cost
++        return None
++
++    def _check(self, partial: _Partial) -> Cost | None:
++        """The best cost of a way on that avoids the stops visited, though it
++        may revisit later ones. None if there is no way on."""
++        router = self._router
++        visited = set(partial.stops)
++        here = partial.stops[-1]
++        node = self._states[here, partial.labels[-1]] if partial.labels else here
++        start = self._bound(node, partial.transfers)
++        if start is None:
++            return None
++        queue = [
++            (
++                partial.time + start[0],
++                partial.transfers,
++                len(partial.labels),
++                partial.time,
++                node,
++            )
++        ]
++        seen: dict[int, list[Cost]] = {}
++        while queue:
++            estimate, transfers, links, time, u = heappop(queue)
++            stop = router.stop_of[u]
++            if stop == self._target:
++                return estimate, transfers, links
++            known = seen.setdefault(u, [])
++            if any(t <= time and c <= transfers and n <= links for t, c, n in known):
++                continue
++            known.append((time, transfers, links))
++            for v, _ in router.forward[u]:
++                after = router.stop_of[v]
++                if v < len(self._hops):
++                    # Changing lines at this stop.
++                    reached = time + self._penalties[stop]
++                    changed, taken = transfers + 1, links
++                else:
++                    if after in visited or after in self._banned:
++                        continue
++                    services = self._hops[stop][after, router.label_of[v]]
++                    reached = arrive(services, time)[0]
++                    changed, taken = transfers, links + 1
++                if self._max is not None and changed > self._max:
++                    continue
++                rest = self._bound(v, changed)
++                if rest is not None:
++                    entry = (reached + rest[0], changed, taken, reached, v)
++                    heappush(queue, entry)
++        return None
++
++    def _ways(
++        self,
++        here: int,
++        previous: int | None,
++        time: int,
++        transfers: int,
++        links: int,
++        visited: set[int],
++    ) -> list[_Way]:
++        found: list[_Way] = []
++        for (v, label), services in self._hops[here].items():
++            if v in visited or v in self._banned:
++                continue
++            change = previous is not None and previous != label
++            made = transfers + change
++            if self._max is not None and made > self._max:
++                continue
++            rest = self._bound(self._states[v, label], made)
++            if rest is None:
++                continue
++            penalty = self._penalties[here] if change else 0
++            reached, minutes = arrive(services, time + penalty)
++            bound = reached + rest[0], made + rest[1], links + 1 + rest[2]
++            found.append(_Way(bound, v, label, reached, made, minutes, penalty))
++        return found
++
++    def best(self, count: int, start: int, ids: list[str]) -> list[Alternative]:
++        rank = [0] * len(ids)
++        for position, stop in enumerate(sorted(range(len(ids)), key=ids.__getitem__)):
++            rank[stop] = position
++
++        first = _Partial(
++            bound=(start, 0, 0),
++            ranks=(rank[self._source],),
++            labels=(),
++            stops=(self._source,),
++            time=start,
++            transfers=0,
++            ridden=0,
++            penalties=0,
++            checked=False,
++        )
++        queue = [first]
++        found: list[Alternative] = []
++        fruitless = 0
++        while queue and len(found) < count:
++            partial = heappop(queue)
++            if partial.stops[-1] == self._target:
++                minutes = partial.time - start
++                waiting = minutes - partial.ridden - partial.penalties
++                stops, labels = list(partial.stops), list(partial.labels)
++                found.append(Alternative(minutes, waiting, stops, labels))
++                fruitless = 0
++                continue
++            fruitless += 1
++            if not partial.checked and (self._timed or fruitless > _PATIENCE):
++                cost = self._check(partial)
++                if cost is None:
++                    continue
++                if cost > partial.bound:
++                    heappush(queue, partial._replace(bound=cost, checked=True))
++                    continue
++            self._extend(partial, rank, queue)
++        return found
++
++    def _extend(
++        self, partial: _Partial, rank: list[int], queue: list[_Partial]
++    ) -> None:
++        stops, labels = list(partial.stops), list(partial.labels)
++        visited = set(stops)
++        time, transfers = partial.time, partial.transfers
++        ridden, penalties = partial.ridden, partial.penalties
++        while True:
++            previous = labels[-1] if labels else None
++            ways = self._ways(
++                stops[-1], previous, time, transfers, len(labels), visited
++            )
++            # A forced step is taken at once, so that a long corridor does not
++            # copy the route at every stop.
++            if len(ways) != 1 or ways[0].stop == self._target:
++                break
++            way = ways[0]
++            stops.append(way.stop)
++            labels.append(way.label)
++            visited.add(way.stop)
++            time, transfers = way.time, way.transfers
++            ridden += way.ridden
++            penalties += way.penalty
++        ranks = tuple(rank[stop] for stop in stops)
++        for way in ways:
++            extended = _Partial(
++                bound=way.bound,
++                ranks=(*ranks, rank[way.stop]),
++                labels=(*labels, way.label),
++                stops=(*stops, way.stop),
++                time=way.time,
++                transfers=way.transfers,
++                ridden=ridden + way.ridden,
++                penalties=penalties + way.penalty,
++                checked=False,
++            )
++            heappush(queue, extended)
++
++
++def alternatives(
++    network: Network,
++    avoid: set[int],
++    max_transfers: int | None,
++    source: int,
++    target: int,
++    start: int,
++    count: int,
++) -> list[Alternative]:
++    """Up to `count` routes without a repeated stop, best first."""
++    search = _Search(network, avoid, max_transfers, source, target)
++    return search.best(count, start, network.ids)
+diff --git a/transit/cli.py b/transit/cli.py
+index 5af0793..d119dc3 100644
+--- a/transit/cli.py
++++ b/transit/cli.py
+@@ -2,24 +2,29 @@
+ 
+ import sys
+ from collections.abc import Sequence
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from itertools import groupby
+ 
++from .alternatives import alternatives
+ from .errors import TransitError
+ from .network import MAX_TIME, Network, parse_network
+ from .search import Router
+ from .text import parse_number, read_file, significant_lines
+ from .timetable import TimedRouter
++from .via import Layers
+ 
+ MAX_BUDGET = 2**63 - 1
+ MAX_TRANSFER_LIMIT = 10**6
++MAX_ALTERNATIVES = 100
+ NO_ROUTE_EXIT = 3
+ 
+ _POSITIONALS = {"route": 3, "reach": 3, "batch": 2}
+ _USAGE = (
+     "usage: transit route FILE FROM TO [--at TIME] [--max-transfers N] "
+-    "[--avoid STOP]... | reach FILE FROM MINUTES [--at TIME] [--max-transfers N] | "
+-    "batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]..."
++    "[--avoid STOP]... [--via STOP]... [--alternatives K] | "
++    "reach FILE FROM MINUTES [--at TIME] [--max-transfers N] | "
++    "batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]... "
++    "[--via STOP]..."
+ )
+ 
+ 
+@@ -33,6 +38,9 @@ class Arguments:
+     at: int = 0
+     """The start time."""
+     max_transfers: int | None = None
++    via: list[str] = field(default_factory=list)
++    alternatives: int | None = None
++    """Only meaningful for `route`."""
+ 
+ 
+ def _usage_error() -> TransitError:
+@@ -51,6 +59,20 @@ def parse_arguments(argv: Sequence[str]) -> Arguments:
+             if value is None or args.command == "reach":
+                 raise _usage_error()
+             args.avoid.append(value)
++        elif arg == "--via":
++            value = next(rest, None)
++            if value is None or args.command == "reach":
++                raise _usage_error()
++            args.via.append(value)
++        elif arg == "--alternatives":
++            value = next(rest, None)
++            if value is None or args.command != "route":
++                raise _usage_error()
++            if args.alternatives is not None:
++                raise _usage_error()
++            args.alternatives = parse_number(value, MAX_ALTERNATIVES)
++            if args.alternatives is None or args.alternatives < 1:
++                raise _usage_error()
+         elif arg == "--at":
+             value = next(rest, None)
+             if value is None or at is not None:
+@@ -69,6 +91,8 @@ def parse_arguments(argv: Sequence[str]) -> Arguments:
+             raise _usage_error()
+         else:
+             args.positionals.append(arg)
++    if args.via and args.alternatives is not None:
++        raise _usage_error()
+     if len(args.positionals) != _POSITIONALS[args.command]:
+         raise _usage_error()
+     if args.command == "reach":
+@@ -87,35 +111,80 @@ def _stop(network: Network, stop: str) -> int:
+     return found
+ 
+ 
++def _avoid_and_via(network: Network, args: Arguments) -> tuple[set[int], list[int]]:
++    avoid = {_stop(network, stop) for stop in args.avoid}
++    via = [_stop(network, stop) for stop in args.via]
++    for stop in via:
++        if stop in avoid:
++            name = network.ids[stop]
++            raise TransitError(f"error: via stop {name!a} is also avoided", 2)
++    return avoid, via
++
++
++def _describe(
++    network: Network,
++    minutes: int,
++    waiting: int,
++    stops: list[int],
++    labels: list[int],
++) -> list[str]:
++    """The lines for one route."""
++    lines = [
++        f"route: {_sequence(network, stops)}",
++        f"minutes: {minutes}",
++        f"links: {len(labels)}",
++    ]
++    if network.timetables is not None:
++        lines.append(f"waiting: {waiting}")
++    if any(labels):
++        lines += _segments(network, stops, labels)
++    return lines
++
++
+ def _route(
+     network: Network,
+     avoid: set[int],
++    via: list[int],
+     source: int,
+     target: int,
+     start: int,
+     max_transfers: int | None,
+ ) -> tuple[list[str], int]:
+-    waiting: int | None = None
++    if via:
++        layers = Layers(network, via)
++        avoid = layers.avoid(avoid - {source, target})
++        network = layers.network
++        source, target = layers.source(source), layers.target(target)
+     if network.timetables is None:
+         found = Router(network, avoid, max_transfers).route(source, target)
+         if found is None:
+             return ["no route"], NO_ROUTE_EXIT
+         minutes, stops, labels = found
+-    else:
+-        router = TimedRouter(network, avoid, max_transfers)
+-        journey = router.route(source, target, start)
+-        if journey is None:
+-            return ["no route"], NO_ROUTE_EXIT
+-        minutes, waiting, stops, labels = journey
+-    lines = [
+-        f"route: {_sequence(network, stops)}",
+-        f"minutes: {minutes}",
+-        f"links: {len(labels)}",
+-    ]
+-    if waiting is not None:
+-        lines.append(f"waiting: {waiting}")
+-    if any(labels):
+-        lines += _segments(network, stops, labels)
++        return _describe(network, minutes, 0, stops, labels), 0
++    router = TimedRouter(network, avoid, max_transfers)
++    journey = router.route(source, target, start)
++    if journey is None:
++        return ["no route"], NO_ROUTE_EXIT
++    return _describe(network, *journey), 0
++
++
++def _alternatives(
++    network: Network,
++    avoid: set[int],
++    source: int,
++    target: int,
++    start: int,
++    max_transfers: int | None,
++    count: int,
++) -> tuple[list[str], int]:
++    found = alternatives(network, avoid, max_transfers, source, target, start, count)
++    if not found:
++        return ["no route"], NO_ROUTE_EXIT
++    lines: list[str] = []
++    for route in found:
++        if lines:
++            lines.append("")
++        lines += _describe(network, *route)
+     return lines, 0
+ 
+ 
+@@ -179,18 +248,54 @@ def _queries(network: Network, path: str, at: int) -> list[tuple[int, int, int]]
+     return queries
+ 
+ 
+-def _batch(
++def _answers(
+     network: Network,
+     avoid: set[int],
+     queries: list[tuple[int, int, int]],
+     max_transfers: int | None,
+-) -> list[str]:
+-    answers: list[tuple[int, int, int] | None]
++) -> list[tuple[int, int, int] | None]:
+     if network.timetables is None:
+         router = Router(network, avoid, max_transfers)
+-        answers = router.many([(source, target) for source, target, _ in queries])
++        return router.many([(source, target) for source, target, _ in queries])
++    return TimedRouter(network, avoid, max_transfers).many(queries)
++
++
++def _via_answers(
++    layers: Layers,
++    avoid: set[int],
++    queries: list[tuple[int, int, int]],
++    max_transfers: int | None,
++) -> list[tuple[int, int, int] | None]:
++    # Avoiding a query's own endpoints has no effect, anywhere in its route, so
++    # queries share a search only if they avoid the same stops.
++    groups: dict[frozenset[int], list[int]] = {}
++    for number, (source, target, _) in enumerate(queries):
++        groups.setdefault(frozenset(avoid - {source, target}), []).append(number)
++    answers: list[tuple[int, int, int] | None] = [None] * len(queries)
++    for avoided, numbers in groups.items():
++        asked = [
++            (layers.source(source), layers.target(target), start)
++            for source, target, start in (queries[number] for number in numbers)
++        ]
++        closed = layers.avoid(avoided)
++        found = _answers(layers.network, closed, asked, max_transfers)
++        for number, answer in zip(numbers, found, strict=True):
++            answers[number] = answer
++    return answers
++
++
++def _batch(
++    network: Network,
++    avoid: set[int],
++    via: list[int],
++    queries: list[tuple[int, int, int]],
++    max_transfers: int | None,
++) -> list[str]:
++    if via:
++        layers = Layers(network, via)
++        answers = _via_answers(layers, avoid, queries, max_transfers)
+     else:
+-        answers = TimedRouter(network, avoid, max_transfers).many(queries)
++        answers = _answers(network, avoid, queries, max_transfers)
+     lines: list[str] = []
+     for (source, target, _), answer in zip(queries, answers, strict=True):
+         pair = f"{network.ids[source]} {network.ids[target]}"
+@@ -208,9 +313,9 @@ def execute(argv: Sequence[str]) -> tuple[list[str], int]:
+     network = parse_network(read_file(args.positionals[0]))
+ 
+     if args.command == "batch":
+-        avoid = {_stop(network, stop) for stop in args.avoid}
++        avoid, via = _avoid_and_via(network, args)
+         queries = _queries(network, args.positionals[1], args.at)
+-        return _batch(network, avoid, queries, args.max_transfers), 0
++        return _batch(network, avoid, via, queries, args.max_transfers), 0
+ 
+     source = _stop(network, args.positionals[1])
+     if args.command == "reach":
+@@ -218,9 +323,11 @@ def execute(argv: Sequence[str]) -> tuple[list[str], int]:
+         return lines, 0
+ 
+     target = _stop(network, args.positionals[2])
+-    avoid = {_stop(network, stop) for stop in args.avoid}
+-    limit = args.max_transfers
+-    return _route(network, avoid, source, target, args.at, limit)
++    avoid, via = _avoid_and_via(network, args)
++    limit, count = args.max_transfers, args.alternatives
++    if count is not None:
++        return _alternatives(network, avoid, source, target, args.at, limit, count)
++    return _route(network, avoid, via, source, target, args.at, limit)
+ 
+ 
+ def run(argv: Sequence[str]) -> int:
+diff --git a/transit/search.py b/transit/search.py
+index 68ac812..fafbd65 100644
+--- a/transit/search.py
++++ b/transit/search.py
+@@ -68,6 +68,8 @@ class Router:
+                     self._label.append(label)
+                     self._arrivals[stop].append(node)
+ 
++        self.stop_of = self._stop
++        self.label_of = self._label
+         self._scale = len(states) + 2
+         self._minute = self._scale * self._scale
+         """The cost of one minute."""
+@@ -90,6 +92,7 @@ class Router:
+         for node in range(self._hubs, len(self._stop)):
+             stop = self._stop[node]
+             self._forward[node].append((stop, self._penalties[stop]))
++        self.forward = self._forward
+         self._backward: Graph | None = None
+ 
+     def _transfers(self, cost: int) -> int:
+@@ -200,6 +203,24 @@ class Router:
+                     heappush(queue, (total, v))
+         return found
+ 
++    def remaining(self, target: int) -> dict[int, list[tuple[int, int, int]]]:
++        """For each node, the (minutes, transfers, links) left to reach stop
++        `target`: the best, then with a transfer limit each dearer one that
++        has fewer transfers."""
++        fronts: Iterable[tuple[int, list[int]]]
++        if self._max is None:
++            costs = self._search(target, backward=True)
++            fronts = ((node, [cost]) for node, cost in costs.items())
++        else:
++            fronts = self._bounded(target, backward=True).items()
++        return {
++            node: [
++                (cost // self._minute, self._transfers(cost), cost % self._scale)
++                for cost in front
++            ]
++            for node, front in fronts
++        }
++
+     def reach(self, source: int, budget: int) -> dict[int, int]:
+         """The minutes to each stop whose best route takes at most `budget`."""
+         limit = budget * self._minute + self._minute - 1
+diff --git a/transit/via.py b/transit/via.py
+new file mode 100644
+index 0000000..59661ff
+--- /dev/null
++++ b/transit/via.py
+@@ -0,0 +1,63 @@
++"""Via stops, as an ordinary search through a layered copy of the network.
++
++Layer k holds the positions of a route that has passed the first k via stops.
++Stop `s` of layer k is number `k * n + s`, and a link leads to the next layer
++when it ends at the next via stop. The valid routes are then exactly the routes
++from the start layer of FROM to the last layer of TO, with the same minutes,
++transfers, links, IDs and labels, so the usual searches choose among them.
++"""
++
++from collections.abc import Sequence, Set
++from typing import TypeVar
++
++from .network import Network
++
++_Value = TypeVar("_Value")
++
++
++class Layers:
++    def __init__(self, network: Network, via: Sequence[int]) -> None:
++        self._count = len(network.ids)
++        self._via = via
++        copies = len(via) + 1
++        timetables = network.timetables
++        self.network = Network(
++            ids=network.ids * copies,
++            names=network.names * copies,
++            index=network.index,
++            links=self._copy(network.links),
++            labels=network.labels,
++            transfers=network.transfers * copies,
++            timetables=None if timetables is None else self._copy(timetables),
++        )
++
++    def _copy(
++        self, links: list[dict[tuple[int, int], _Value]]
++    ) -> list[dict[tuple[int, int], _Value]]:
++        count, via = self._count, self._via
++        copied: list[dict[tuple[int, int], _Value]] = []
++        for layer in range(len(via) + 1):
++            wanted = via[layer] if layer < len(via) else None
++            for out in links:
++                copied.append(
++                    {
++                        ((layer + (v == wanted)) * count + v, label): value
++                        for (v, label), value in out.items()
++                    }
++                )
++        return copied
++
++    def source(self, stop: int) -> int:
++        passed = bool(self._via) and self._via[0] == stop
++        return passed * self._count + stop
++
++    def target(self, stop: int) -> int:
++        return len(self._via) * self._count + stop
++
++    def avoid(self, stops: Set[int]) -> set[int]:
++        """Every copy of `stops`, which must not include FROM or TO."""
++        return {
++            layer * self._count + stop
++            for layer in range(len(self._via) + 1)
++            for stop in stops
++        }

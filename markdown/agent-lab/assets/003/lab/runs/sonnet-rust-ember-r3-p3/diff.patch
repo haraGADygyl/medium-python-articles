@@ -1,0 +1,988 @@
+ src/code.rs   |  10 ++
+ src/lexer.rs  |   4 +
+ src/list.rs   | 330 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/main.rs   |   1 +
+ src/parser.rs |  34 +++++-
+ src/value.rs  | 168 ++++++++++++++++++++++++++++--
+ src/vm.rs     | 124 ++++++++++++++++++++--
+ tests/cli.rs  |  96 +++++++++++++++++
+ 8 files changed, 745 insertions(+), 22 deletions(-)
+
+diff --git a/src/code.rs b/src/code.rs
+index d714d38..4084b39 100644
+--- a/src/code.rs
++++ b/src/code.rs
+@@ -30,6 +30,9 @@ pub enum Builtin {
+     Len,
+     Str,
+     Int,
++    Push,
++    Slice,
++    Range,
+ }
+ 
+ impl Builtin {
+@@ -42,6 +45,9 @@ impl Builtin {
+             "len" => Some(Self::Len),
+             "str" => Some(Self::Str),
+             "int" => Some(Self::Int),
++            "push" => Some(Self::Push),
++            "slice" => Some(Self::Slice),
++            "range" => Some(Self::Range),
+             _ => None,
+         }
+     }
+@@ -57,6 +63,10 @@ pub enum Instr {
+     PushStr(Rc<Str>),
+     Param(usize),
+     Global(NameId, Pos),
++    /// Replaces that many top values by a list of them.
++    MakeList(usize),
++    /// Pops the index, then the list or string; holds the position of the `[`.
++    Index(Pos),
+     /// A built-in name used as a value.
+     NotAValue(Pos),
+     Neg(Pos),
+diff --git a/src/lexer.rs b/src/lexer.rs
+index 3e8b78b..a20978b 100644
+--- a/src/lexer.rs
++++ b/src/lexer.rs
+@@ -34,6 +34,8 @@ pub enum Tok {
+     LParen,
+     RParen,
+     Comma,
++    LBracket,
++    RBracket,
+     /// An illegal character, a malformed string or an oversized literal. It matches no grammar rule, so the
+     /// parser reports it only if nothing earlier on the line is wrong.
+     Bad(&'static str),
+@@ -137,6 +139,8 @@ pub fn lex(text: &str, line: usize) -> Vec<(Tok, Pos)> {
+             '(' => Tok::LParen,
+             ')' => Tok::RParen,
+             ',' => Tok::Comma,
++            '[' => Tok::LBracket,
++            ']' => Tok::RBracket,
+             _ => Tok::Bad("unexpected character"),
+         };
+         let bad = matches!(tok, Tok::Bad(_));
+diff --git a/src/list.rs b/src/list.rs
+new file mode 100644
+index 0000000..e959e44
+--- /dev/null
++++ b/src/list.rs
+@@ -0,0 +1,330 @@
++//! Immutable lists that share storage.
++//!
++//! A list is a window onto a tree with 32-way branching. Slicing only moves the window, and
++//! pushing copies one path of the tree, so a recursion that builds or consumes a list one
++//! element at a time does not keep a full copy of it in every frame.
++
++use std::rc::Rc;
++
++use crate::value::Value;
++
++/// The longest list an operation may produce.
++pub const MAX_ELEMENTS: usize = 1_000_000;
++
++const BITS: u32 = 5;
++const WIDTH: usize = 1 << BITS;
++
++enum Node {
++    Leaf(Vec<Value>),
++    /// Holds the number of index bits below this level. All children but the last are full.
++    Branch(u32, Vec<Rc<Node>>),
++}
++
++impl Node {
++    fn capacity(&self) -> usize {
++        match self {
++            Node::Leaf(_) => WIDTH,
++            Node::Branch(shift, _) => WIDTH << shift,
++        }
++    }
++
++    fn size(&self) -> usize {
++        match self {
++            Node::Leaf(values) => values.len(),
++            Node::Branch(shift, children) => children
++                .last()
++                .map_or(0, |last| ((children.len() - 1) << shift) + last.size()),
++        }
++    }
++
++    /// A tree of height `shift` holding only `value`.
++    fn path(shift: u32, value: Value) -> Rc<Node> {
++        Rc::new(if shift == 0 {
++            Node::Leaf(vec![value])
++        } else {
++            Node::Branch(shift, vec![Node::path(shift - BITS, value)])
++        })
++    }
++
++    /// A copy with `value` at `index`, which is at most the size and below the capacity.
++    fn with(&self, index: usize, value: Value) -> Rc<Node> {
++        Rc::new(match self {
++            Node::Leaf(values) => {
++                let mut copy = Vec::with_capacity(values.len() + 1);
++                copy.extend_from_slice(values);
++                match copy.get_mut(index) {
++                    Some(slot) => *slot = value,
++                    None => copy.push(value),
++                }
++                Node::Leaf(copy)
++            }
++            Node::Branch(shift, children) => {
++                let mut copy = children.clone();
++                let child = index >> shift;
++                let rest = index & ((1 << shift) - 1);
++                match copy.get_mut(child) {
++                    Some(slot) => *slot = slot.with(rest, value),
++                    None => copy.push(Node::path(shift - BITS, value)),
++                }
++                Node::Branch(*shift, copy)
++            }
++        })
++    }
++
++    /// Empties this node, moving the lists it solely owns to `pending`. Recurses only
++    /// within one tree, whose height is small.
++    fn dismantle(&mut self, pending: &mut Vec<Value>) {
++        match self {
++            Node::Leaf(values) => pending.extend(
++                values
++                    .drain(..)
++                    .filter(|value| matches!(value, Value::List(_))),
++            ),
++            Node::Branch(_, children) => {
++                for child in children.drain(..) {
++                    if let Some(mut child) = Rc::into_inner(child) {
++                        child.dismantle(pending);
++                    }
++                }
++            }
++        }
++    }
++}
++
++/// Lists may nest arbitrarily deep, so they are freed without recursing on that depth.
++impl Drop for Node {
++    fn drop(&mut self) {
++        let mut pending = Vec::new();
++        self.dismantle(&mut pending);
++        while let Some(value) = pending.pop() {
++            if let Value::List(list) = value
++                && let Some(mut node) = Rc::into_inner(list.root)
++            {
++                node.dismantle(&mut pending);
++            }
++        }
++    }
++}
++
++#[derive(Clone)]
++pub struct List {
++    root: Rc<Node>,
++    start: u32,
++    len: u32,
++}
++
++/// Tree positions are bounded by available memory long before they reach `u32::MAX`.
++fn narrow(n: usize) -> u32 {
++    u32::try_from(n).expect("list too large for memory")
++}
++
++impl List {
++    /// Does not apply the length limit, which covers only operations.
++    pub fn new(values: Vec<Value>) -> List {
++        let len = narrow(values.len());
++        let mut values = values.into_iter();
++        let mut level = Vec::with_capacity(values.len().div_ceil(WIDTH));
++        while values.len() > 0 {
++            let leaf = values.by_ref().take(WIDTH).collect();
++            level.push(Rc::new(Node::Leaf(leaf)));
++        }
++        let mut shift = BITS;
++        while level.len() > 1 {
++            let mut nodes = level.into_iter();
++            let mut above = Vec::with_capacity(nodes.len().div_ceil(WIDTH));
++            while nodes.len() > 0 {
++                let children = nodes.by_ref().take(WIDTH).collect();
++                above.push(Rc::new(Node::Branch(shift, children)));
++            }
++            level = above;
++            shift += BITS;
++        }
++        let root = level
++            .pop()
++            .unwrap_or_else(|| Rc::new(Node::Leaf(Vec::new())));
++        List {
++            root,
++            start: 0,
++            len,
++        }
++    }
++
++    pub fn len(&self) -> usize {
++        self.len as usize
++    }
++
++    /// `index` must be below the length.
++    pub fn get(&self, index: usize) -> &Value {
++        debug_assert!(index < self.len());
++        let mut index = self.start as usize + index;
++        let mut node = &*self.root;
++        loop {
++            match node {
++                Node::Leaf(values) => return &values[index],
++                Node::Branch(shift, children) => {
++                    node = &children[index >> shift];
++                    index &= (1 << shift) - 1;
++                }
++            }
++        }
++    }
++
++    pub fn iter(&self) -> impl Iterator<Item = &Value> {
++        (0..self.len()).map(|i| self.get(i))
++    }
++
++    /// Whether both are the same window onto the same storage.
++    pub fn same(&self, other: &List) -> bool {
++        Rc::ptr_eq(&self.root, &other.root) && self.start == other.start && self.len == other.len
++    }
++
++    /// Identifies the window while the list is alive.
++    pub fn key(&self) -> (usize, u32, u32) {
++        (Rc::as_ptr(&self.root) as usize, self.start, self.len)
++    }
++
++    /// `None` if the result would be too long.
++    pub fn push(&self, value: Value) -> Option<List> {
++        (self.len() < MAX_ELEMENTS).then(|| self.appended(value))
++    }
++
++    fn appended(&self, value: Value) -> List {
++        // Reclaim storage once most of it lies before the window.
++        if self.start as usize > self.len() + WIDTH {
++            let mut values: Vec<Value> = self.iter().cloned().collect();
++            values.push(value);
++            return List::new(values);
++        }
++        let end = self.start as usize + self.len();
++        let root = if end == self.root.capacity() {
++            // Only a tree that is full up to its capacity gets here.
++            debug_assert_eq!(end, self.root.size());
++            let shift = match *self.root {
++                Node::Leaf(_) => BITS,
++                Node::Branch(shift, _) => shift + BITS,
++            };
++            let sibling = Node::path(shift - BITS, value);
++            Rc::new(Node::Branch(shift, vec![self.root.clone(), sibling]))
++        } else {
++            self.root.with(end, value)
++        };
++        List {
++            root,
++            start: self.start,
++            len: self.len + 1,
++        }
++    }
++
++    /// `None` if the result would be too long.
++    pub fn concat(&self, other: &List) -> Option<List> {
++        let len = self.len() + other.len();
++        if len > MAX_ELEMENTS {
++            return None;
++        }
++        Some(if other.len() <= WIDTH {
++            other
++                .iter()
++                .fold(self.clone(), |list, value| list.appended(value.clone()))
++        } else {
++            List::new(self.iter().chain(other.iter()).cloned().collect())
++        })
++    }
++
++    /// `None` if the result would be too long.
++    pub fn repeat(&self, count: u64) -> Option<List> {
++        // An empty list stays empty however large the count is.
++        if self.len == 0 {
++            return Some(self.clone());
++        }
++        let count = usize::try_from(count).ok()?;
++        let len = self.len().checked_mul(count)?;
++        (len <= MAX_ELEMENTS).then(|| {
++            let mut values = Vec::with_capacity(len);
++            for _ in 0..count {
++                values.extend(self.iter().cloned());
++            }
++            List::new(values)
++        })
++    }
++
++    /// The elements from `from` up to `to`, where `from <= to <= len`. `None` if the result
++    /// would be too long.
++    pub fn slice(&self, from: usize, to: usize) -> Option<List> {
++        if to - from > MAX_ELEMENTS {
++            return None;
++        }
++        Some(if from == to {
++            List::new(Vec::new())
++        } else {
++            List {
++                root: self.root.clone(),
++                start: self.start + narrow(from),
++                len: narrow(to - from),
++            }
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ints(list: &List) -> Vec<i64> {
++        list.iter()
++            .map(|value| match value {
++                Value::Int(n) => *n,
++                _ => panic!("not an integer"),
++            })
++            .collect()
++    }
++
++    #[test]
++    fn matches_a_vector() {
++        let mut seed: u64 = 1;
++        let mut random = move |below: usize| {
++            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
++            (seed >> 33) as usize % below
++        };
++        let mut pool = vec![(List::new(Vec::new()), Vec::new())];
++        for step in 0..10_000 {
++            let (list, mut model) = pool[random(pool.len())].clone();
++            let next = match random(5) {
++                0 | 1 => {
++                    model.push(step);
++                    list.push(Value::Int(step))
++                }
++                2 => {
++                    let from = random(model.len() + 1) / 4;
++                    let to = model.len() - random(model.len() - from + 1) / 4;
++                    model = model[from..to].to_vec();
++                    list.slice(from, to)
++                }
++                3 => {
++                    let (other, tail) = &pool[random(pool.len())];
++                    model.extend_from_slice(tail);
++                    list.concat(other)
++                }
++                _ if random(10) == 0 => {
++                    model = (0..random(3000) as i64).collect();
++                    Some(List::new(model.iter().map(|&n| Value::Int(n)).collect()))
++                }
++                _ => {
++                    model.push(step);
++                    list.push(Value::Int(step))
++                }
++            };
++            let next = next.expect("below the limit");
++            assert_eq!(ints(&next), model);
++            assert_eq!(ints(&list).len(), list.len());
++            if model.len() > 5000 {
++                continue;
++            }
++            if pool.len() < 30 {
++                pool.push((next, model));
++            } else {
++                let at = random(30);
++                pool[at] = (next, model);
++            }
++        }
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 1b3993f..d81ad34 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,6 @@
+ mod code;
+ mod lexer;
++mod list;
+ mod parser;
+ mod value;
+ mod vm;
+diff --git a/src/parser.rs b/src/parser.rs
+index e6bb77f..01606b7 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -63,6 +63,12 @@ enum Goal {
+     Power,
+     PowerTail,
+     Atom,
++    /// Follows an atom; takes any number of indexings.
++    Postfix,
++    /// Follows an index; holds the position of the `[`.
++    CloseIndex(Pos),
++    /// Follows a list element; holds the number of elements so far.
++    Elements(usize),
+     Emit(Instr),
+     Close,
+     /// Follows an argument; holds the call and the number of arguments so far.
+@@ -344,7 +350,25 @@ impl LineParser<'_> {
+                         goals.push(Goal::Power);
+                     }
+                 }
+-                Goal::Power => goals.extend([Goal::PowerTail, Goal::Atom]),
++                Goal::Power => goals.extend([Goal::PowerTail, Goal::Postfix, Goal::Atom]),
++                Goal::Postfix => {
++                    let pos = self.pos();
++                    if self.eat(&Tok::LBracket) {
++                        goals.extend([Goal::Postfix, Goal::CloseIndex(pos), Goal::Expr]);
++                    }
++                }
++                Goal::CloseIndex(pos) => {
++                    self.expect(Tok::RBracket, "expected ']'")?;
++                    self.code.push(Instr::Index(pos));
++                }
++                Goal::Elements(count) => {
++                    if self.eat(&Tok::Comma) {
++                        goals.extend([Goal::Elements(count + 1), Goal::Expr]);
++                    } else {
++                        self.expect(Tok::RBracket, "expected ',' or ']'")?;
++                        self.code.push(Instr::MakeList(count));
++                    }
++                }
+                 Goal::PowerTail => {
+                     if let Some(instr) = self.operator(3) {
+                         goals.extend([Goal::Emit(instr), Goal::Unary]);
+@@ -381,6 +405,14 @@ impl LineParser<'_> {
+                 self.advance();
+                 goals.extend([Goal::Close, Goal::Expr]);
+             }
++            Tok::LBracket => {
++                self.advance();
++                if self.eat(&Tok::RBracket) {
++                    self.code.push(Instr::MakeList(0));
++                } else {
++                    goals.extend([Goal::Elements(1), Goal::Expr]);
++                }
++            }
+             Tok::Name(name) => {
+                 self.advance();
+                 let param = self.params.get(&name).copied();
+diff --git a/src/value.rs b/src/value.rs
+index 57f9b22..3543958 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -1,23 +1,46 @@
+-//! Runtime values and the string operations that have a length limit.
++//! Runtime values and strings.
+ 
++use std::cell::OnceCell;
++use std::collections::HashSet;
+ use std::fmt;
+ use std::rc::Rc;
+ 
++use crate::list::List;
++
+ /// The longest string an operation may produce, in code points.
+ const MAX_CHARS: usize = 1_000_000;
+ 
++/// Every how many code points the byte offset of a non-ASCII string is recorded.
++const STRIDE: usize = 64;
++
+ /// An immutable string that remembers its length in code points.
+-#[derive(Debug, PartialEq)]
++#[derive(Debug)]
+ pub struct Str {
+     text: String,
+     chars: usize,
++    /// Byte offsets of every `STRIDE`th code point, built when first needed.
++    offsets: OnceCell<Vec<usize>>,
++}
++
++impl PartialEq for Str {
++    fn eq(&self, other: &Str) -> bool {
++        self.text == other.text
++    }
+ }
+ 
+ impl Str {
+     /// Does not apply the length limit, which covers only operations.
+     pub fn new(text: String) -> Rc<Self> {
+         let chars = text.chars().count();
+-        Rc::new(Self { text, chars })
++        Self::counted(text, chars)
++    }
++
++    fn counted(text: String, chars: usize) -> Rc<Self> {
++        Rc::new(Self {
++            text,
++            chars,
++            offsets: OnceCell::new(),
++        })
+     }
+ 
+     pub fn text(&self) -> &str {
+@@ -33,7 +56,37 @@ impl Str {
+         let chars = self.chars.checked_add(other.chars)?;
+         (chars <= MAX_CHARS).then(|| {
+             let text = [self.text(), other.text()].concat();
+-            Rc::new(Str { text, chars })
++            Str::counted(text, chars)
++        })
++    }
++
++    /// The byte offset of code point `index`, which is at most the length.
++    fn offset(&self, index: usize) -> usize {
++        if self.text.len() == self.chars {
++            return index;
++        }
++        if index == self.chars {
++            return self.text.len();
++        }
++        let offsets = self.offsets.get_or_init(|| {
++            let starts = self.text.char_indices().step_by(STRIDE);
++            starts.map(|(at, _)| at).collect()
++        });
++        let from = offsets[index / STRIDE];
++        let (at, _) = self.text[from..]
++            .char_indices()
++            .nth(index % STRIDE)
++            .expect("index is below the length");
++        from + at
++    }
++
++    /// The code points from `from` up to `to`, where `from <= to <= chars`. `None` if the
++    /// result would be too long.
++    pub fn slice(&self, from: usize, to: usize) -> Option<Rc<Str>> {
++        let chars = to - from;
++        (chars <= MAX_CHARS).then(|| {
++            let text = self.text[self.offset(from)..self.offset(to)].to_owned();
++            Str::counted(text, chars)
+         })
+     }
+ 
+@@ -47,15 +100,16 @@ impl Str {
+         let chars = self.chars.checked_mul(count)?;
+         (chars <= MAX_CHARS).then(|| {
+             let text = self.text.repeat(count);
+-            Rc::new(Str { text, chars })
++            Str::counted(text, chars)
+         })
+     }
+ }
+ 
+-#[derive(Debug, Clone, PartialEq)]
++#[derive(Clone)]
+ pub enum Value {
+     Int(i64),
+     Str(Rc<Str>),
++    List(List),
+ }
+ 
+ impl From<bool> for Value {
+@@ -64,11 +118,105 @@ impl From<bool> for Value {
+     }
+ }
+ 
++/// Lists may nest arbitrarily deep and share their parts, so comparison uses a work list and
++/// compares each pair of shared parts only once.
++impl PartialEq for Value {
++    fn eq(&self, other: &Value) -> bool {
++        let mut pending = vec![(self, other)];
++        // Pairs of lists and of long strings already taken up. Any mismatch ends the whole
++        // comparison, so they need not be looked at again.
++        let mut seen = HashSet::new();
++        while let Some(pair) = pending.pop() {
++            match pair {
++                (Value::Int(a), Value::Int(b)) if a == b => {}
++                (Value::Str(a), Value::Str(b)) => {
++                    let key = |s: &Rc<Str>| (Rc::as_ptr(s) as usize, 0, 0);
++                    if Rc::ptr_eq(a, b) || (a.chars > STRIDE && !seen.insert((key(a), key(b)))) {
++                        continue;
++                    }
++                    if a != b {
++                        return false;
++                    }
++                }
++                (Value::List(a), Value::List(b)) => {
++                    if a.len() != b.len() {
++                        return false;
++                    }
++                    if !a.same(b) && seen.insert((a.key(), b.key())) {
++                        pending.extend(a.iter().zip(b.iter()));
++                    }
++                }
++                _ => return false,
++            }
++        }
++        true
++    }
++}
++
++impl Value {
++    /// Writes the value as `print` does, without recursing on the depth of nesting.
++    fn write(&self, out: &mut (impl fmt::Write + ?Sized)) -> fmt::Result {
++        // The lists being written, each with the index of its next element.
++        let mut open: Vec<(&List, usize)> = Vec::new();
++        let mut value = self;
++        loop {
++            match value {
++                Value::Int(n) => write!(out, "{n}")?,
++                Value::Str(s) => out.write_str(s.text())?,
++                Value::List(list) => {
++                    out.write_char('[')?;
++                    open.push((list, 0));
++                }
++            }
++            value = loop {
++                let Some((list, next)) = open.last_mut() else {
++                    return Ok(());
++                };
++                let list: &List = list;
++                if *next == list.len() {
++                    out.write_char(']')?;
++                    open.pop();
++                    continue;
++                }
++                if *next > 0 {
++                    out.write_str(", ")?;
++                }
++                *next += 1;
++                break list.get(*next - 1);
++            };
++        }
++    }
++
++    /// The text of the value as a new string; `None` if it would be too long.
++    pub fn to_str(&self) -> Option<Rc<Str>> {
++        let mut out = Limited {
++            text: String::new(),
++            chars: 0,
++        };
++        self.write(&mut out).ok()?;
++        Some(Str::counted(out.text, out.chars))
++    }
++}
++
++/// Collects text, failing as soon as it would exceed the string length limit.
++struct Limited {
++    text: String,
++    chars: usize,
++}
++
++impl fmt::Write for Limited {
++    fn write_str(&mut self, s: &str) -> fmt::Result {
++        self.chars += s.chars().count();
++        if self.chars > MAX_CHARS {
++            return Err(fmt::Error);
++        }
++        self.text.push_str(s);
++        Ok(())
++    }
++}
++
+ impl fmt::Display for Value {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        match self {
+-            Value::Int(value) => value.fmt(f),
+-            Value::Str(s) => f.write_str(s.text()),
+-        }
++        self.write(f)
+     }
+ }
+diff --git a/src/vm.rs b/src/vm.rs
+index 1f436b0..7f7e81d 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -6,7 +6,8 @@ use std::rc::Rc;
+ 
+ use crate::code::{BinOp, Builtin, Function, Instr, Program, Statement};
+ use crate::lexer::Pos;
+-use crate::value::{Str, Value};
++use crate::list::{List, MAX_ELEMENTS};
++use crate::value::Value;
+ 
+ const MAX_DEPTH: usize = 10_000;
+ 
+@@ -75,7 +76,7 @@ fn pop(stack: &mut Vec<Value>) -> Value {
+ fn pop_truth(stack: &mut Vec<Value>, pos: Pos) -> Result<bool, RuntimeError> {
+     match pop(stack) {
+         Value::Int(value) => Ok(value != 0),
+-        Value::Str(_) => fail(pos, "type error"),
++        Value::Str(_) | Value::List(_) => fail(pos, "type error"),
+     }
+ }
+ 
+@@ -116,6 +117,15 @@ fn eval(code: &[Instr], globals: &[Binding], stack: &mut Vec<Value>) -> Result<(
+                 Binding::Function(_) => return fail(pos, "not a value"),
+                 Binding::Unbound => return fail(pos, "undefined name"),
+             },
++            Instr::MakeList(count) => {
++                let values = stack.split_off(stack.len() - count);
++                stack.push(Value::List(List::new(values)));
++            }
++            Instr::Index(pos) => {
++                let at = pop(stack);
++                let target = pop(stack);
++                stack.push(index(&target, &at, pos)?);
++            }
+             Instr::NotAValue(pos) => return fail(pos, "not a value"),
+             Instr::Neg(pos) => {
+                 let Value::Int(value) = pop(stack) else {
+@@ -211,6 +221,20 @@ fn binary(op: BinOp, left: Value, right: Value, pos: Pos) -> Result<Value, Runti
+                 None => return fail(pos, "string too long"),
+             }
+         }
++        (BinOp::Add, Value::List(a), Value::List(b)) => match a.concat(&b) {
++            Some(joined) => Value::List(joined),
++            None => return fail(pos, "list too long"),
++        },
++        (BinOp::Mul, Value::List(list), Value::Int(count))
++        | (BinOp::Mul, Value::Int(count), Value::List(list)) => {
++            let Ok(count) = u64::try_from(count) else {
++                return fail(pos, "negative repeat count");
++            };
++            match list.repeat(count) {
++                Some(repeated) => Value::List(repeated),
++                None => return fail(pos, "list too long"),
++            }
++        }
+         // UTF-8 byte order is the same as code point order.
+         (BinOp::Lt, Value::Str(a), Value::Str(b)) => (a.text() < b.text()).into(),
+         (BinOp::Le, Value::Str(a), Value::Str(b)) => (a.text() <= b.text()).into(),
+@@ -221,6 +245,47 @@ fn binary(op: BinOp, left: Value, right: Value, pos: Pos) -> Result<Value, Runti
+     Ok(result)
+ }
+ 
++/// `target[at]`, where `pos` is that of the `[`.
++fn index(target: &Value, at: &Value, pos: Pos) -> Result<Value, RuntimeError> {
++    let (Some(len), &Value::Int(at)) = (length(target), at) else {
++        return fail(pos, "type error");
++    };
++    let from_start = if at < 0 {
++        at.saturating_add_unsigned(len as u64)
++    } else {
++        at
++    };
++    let Some(i) = usize::try_from(from_start).ok().filter(|&i| i < len) else {
++        return fail(pos, "index out of range");
++    };
++    match target {
++        Value::List(list) => Ok(list.get(i).clone()),
++        Value::Str(s) => s
++            .slice(i, i + 1)
++            .map_or_else(|| fail(pos, "string too long"), |c| Ok(Value::Str(c))),
++        Value::Int(_) => fail(pos, "type error"),
++    }
++}
++
++/// The length of a string or list; `None` for other values.
++fn length(value: &Value) -> Option<usize> {
++    match value {
++        Value::Str(s) => Some(s.chars()),
++        Value::List(list) => Some(list.len()),
++        Value::Int(_) => None,
++    }
++}
++
++/// A slice bound as a position between 0 and `len`.
++fn clamp_bound(bound: i64, len: usize) -> usize {
++    let bound = if bound < 0 {
++        bound.saturating_add_unsigned(len as u64)
++    } else {
++        bound
++    };
++    usize::try_from(bound.max(0)).map_or(len, |bound| bound.min(len))
++}
++
+ /// A binary operator applied to two integers.
+ fn arithmetic(op: BinOp, a: i64, b: i64, pos: Pos) -> Result<i64, RuntimeError> {
+     let result = match op {
+@@ -258,7 +323,8 @@ fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Run
+     // The number of arguments is checked before their kinds.
+     let count_fits = match builtin {
+         Builtin::Min | Builtin::Max => !args.is_empty(),
+-        Builtin::Gcd => args.len() == 2,
++        Builtin::Gcd | Builtin::Push | Builtin::Range => args.len() == 2,
++        Builtin::Slice => args.len() == 3,
+         Builtin::Abs | Builtin::Len | Builtin::Str | Builtin::Int => args.len() == 1,
+     };
+     if !count_fits {
+@@ -266,7 +332,7 @@ fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Run
+     }
+     let int = |value: &Value| match *value {
+         Value::Int(value) => Ok(value),
+-        Value::Str(_) => fail(pos, "type error"),
++        Value::Str(_) | Value::List(_) => fail(pos, "type error"),
+     };
+     let result = match builtin {
+         Builtin::Abs => int(&args[0])?.checked_abs(),
+@@ -289,18 +355,54 @@ fn call_builtin(builtin: Builtin, args: &[Value], pos: Pos) -> Result<Value, Run
+             }
+             i64::try_from(a).ok()
+         }
+-        Builtin::Len => match &args[0] {
+-            Value::Str(s) => i64::try_from(s.chars()).ok(),
+-            Value::Int(_) => return fail(pos, "type error"),
++        Builtin::Len => match length(&args[0]) {
++            Some(len) => i64::try_from(len).ok(),
++            None => return fail(pos, "type error"),
+         },
+         Builtin::Str => {
+-            return Ok(match &args[0] {
+-                Value::Str(s) => Value::Str(s.clone()),
+-                Value::Int(value) => Value::Str(Str::new(value.to_string())),
+-            });
++            return match &args[0] {
++                Value::Str(s) => Ok(Value::Str(s.clone())),
++                value => value
++                    .to_str()
++                    .map_or_else(|| fail(pos, "string too long"), |s| Ok(Value::Str(s))),
++            };
++        }
++        Builtin::Push => {
++            let Value::List(list) = &args[0] else {
++                return fail(pos, "type error");
++            };
++            return list
++                .push(args[1].clone())
++                .map_or_else(|| fail(pos, "list too long"), |l| Ok(Value::List(l)));
++        }
++        Builtin::Slice => {
++            let Some(len) = length(&args[0]) else {
++                return fail(pos, "type error");
++            };
++            let from = clamp_bound(int(&args[1])?, len);
++            let to = clamp_bound(int(&args[2])?, len).max(from);
++            return match &args[0] {
++                Value::Str(s) => s
++                    .slice(from, to)
++                    .map_or_else(|| fail(pos, "string too long"), |s| Ok(Value::Str(s))),
++                Value::List(list) => list
++                    .slice(from, to)
++                    .map_or_else(|| fail(pos, "list too long"), |l| Ok(Value::List(l))),
++                Value::Int(_) => fail(pos, "type error"),
++            };
++        }
++        Builtin::Range => {
++            let (a, b) = (int(&args[0])?, int(&args[1])?);
++            // The difference of two i64 values always fits in i128.
++            if i128::from(b) - i128::from(a) > MAX_ELEMENTS as i128 {
++                return fail(pos, "list too long");
++            }
++            let values = (a..b).map(Value::Int).collect();
++            return Ok(Value::List(List::new(values)));
+         }
+         Builtin::Int => match &args[0] {
+             Value::Int(value) => Some(*value),
++            Value::List(_) => return fail(pos, "type error"),
+             // Parsing accepts exactly an optional sign and ASCII digits, within range.
+             Value::Str(s) => match s.text().parse() {
+                 Ok(value) => Some(value),
+diff --git a/tests/cli.rs b/tests/cli.rs
+index 464721f..3229359 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -187,3 +187,99 @@ fn string_length_limit() {
+     prints(&format!("print len(\"{long}\")"), "1000001\n");
+     fails(&format!("print \"\" + \"{long}\""), "", "1:10");
+ }
++
++#[test]
++fn list_syntax() {
++    prints(
++        "print [], [1, \"a b\", [2, []]], [[1, 2], [3]][0][-1]",
++        "[] [1, a b, [2, []]] 2\n",
++    );
++    prints(
++        "let xs = [3]\nprint -xs[0], xs[0] ** 2, \"ab\"[1]",
++        "-3 9 b\n",
++    );
++    prints("fn f() = [4, 5]\nprint f()[1]", "5\n");
++    fails("print [1,]", "", "1:10");
++    fails("print [1 2]", "", "1:10");
++    fails("print [1][]", "", "1:11");
++    fails("print [1", "", "1:9");
++    fails("print 1]", "", "1:8");
++    fails("let push = 1", "", "1:5");
++    fails("fn slice() = 1", "", "1:4");
++    fails("fn f(range) = 1", "", "1:6");
++}
++
++#[test]
++fn list_operations() {
++    prints("print [1] + [2], 2 * [0], [1] * 0", "[1, 2] [0, 0] []\n");
++    prints(
++        "print [1] == [\"1\"], [] == \"\", [1, [2]] == [1, [2]], [1] != [2]",
++        "0 0 1 1\n",
++    );
++    prints(
++        "print slice(\"abc\", -10, 10), slice([1, 2, 3], -2, 3), slice(\"é😀x\", 2, 1) + \".\"",
++        "abc [2, 3] .\n",
++    );
++    prints(
++        "print range(-1, 2), range(3, 3), str([1, [\"a\"]])",
++        "[-1, 0, 1] [] [1, [a]]\n",
++    );
++    for source in ["[1] < [2]", "[1] + 1", "[1] - [1]", "[1] * [1]"] {
++        fails(&format!("print {source}"), "", "1:11");
++    }
++    fails("print -[1]", "", "1:7");
++    fails("print not []", "", "1:7");
++    fails("print [1] * -1", "", "1:11");
++    fails("print [1][1]", "", "1:10");
++    fails("print [1][-2]", "", "1:10");
++    fails("print \"\"[0]", "", "1:9");
++    fails("print 1[0]", "", "1:8");
++    fails("print [1][\"0\"]", "", "1:10");
++    prints("print [] * 9223372036854775807", "[]\n");
++    fails("print [1] * 1000001", "", "1:11");
++    for call in [
++        "push(1, 2)",
++        "push([])",
++        "slice(1, 0, 0)",
++        "slice([], \"\", 0)",
++        "range(\"\", 1)",
++        "len(1)",
++        "int([])",
++        "max([1])",
++        "range(0, 1000001)",
++        "range(-9223372036854775807, 9223372036854775807)",
++        "push(range(0, 1000000), 0)",
++        "str(range(0, 1000000))",
++    ] {
++        fails(&format!("print {call}"), "", "1:7");
++    }
++}
++
++#[test]
++fn deeply_nested_and_shared_lists() {
++    let nest = "fn nest(n, x) = if n == 0 then x else nest(n - 1, [x])\n";
++    let grow = "let a = nest(9999, [])\n".to_owned() + &"let a = nest(9999, a)\n".repeat(30);
++    let depth = 31 * 9999 + 1;
++    let expected = format!(
++        "1 {} {}{}\n",
++        2 * depth,
++        "[".repeat(depth),
++        "]".repeat(depth)
++    );
++    prints(
++        &format!("{nest}{grow}print a == a + [], len(str(a)), a"),
++        &expected,
++    );
++
++    let double = "fn d(n, x) = if n == 0 then x else d(n - 1, [x, x])\n";
++    prints(&format!("{double}print d(60, 1) == d(60, 1)"), "1\n");
++    fails(&format!("{double}print str(d(60, 1))"), "", "2:7");
++}
++
++#[test]
++fn lists_built_and_consumed_by_recursion() {
++    let source = "fn up(i, acc) = if i == 9999 then acc else up(i + 1, push(acc, i))
++fn sum(xs) = if len(xs) == 0 then 0 else xs[0] + sum(slice(xs, 1, len(xs)))
++print sum(up(0, []))";
++    prints(source, "49985001\n");
++}

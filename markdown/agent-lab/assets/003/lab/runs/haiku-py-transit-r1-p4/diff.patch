@@ -1,0 +1,885 @@
+ main.py               | 461 ++++++++++++++++++++++++++++++++------------------
+ tests/test_transit.py | 139 ++++++++++++---
+ 2 files changed, 412 insertions(+), 188 deletions(-)
+
+diff --git a/main.py b/main.py
+index 5a630ae..381c0f2 100644
+--- a/main.py
++++ b/main.py
+@@ -9,13 +9,13 @@ import sys
+ from collections import namedtuple
+ 
+ COMMANDS = {
+-    "route": "usage: transit route FILE FROM TO [--at TIME] [--avoid STOP]...",
+-    "reach": "usage: transit reach FILE FROM MINUTES [--at TIME]",
+-    "batch": "usage: transit batch FILE QUERIES [--at TIME] [--avoid STOP]...",
++    "route": "usage: transit route FILE FROM TO [--at TIME] [--max-transfers N] [--avoid STOP]...",
++    "reach": "usage: transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N]",
++    "batch": "usage: transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]...",
+ }
+ GENERAL_USAGE = (
+     "usage: transit {route FILE FROM TO | reach FILE FROM MINUTES | "
+-    "batch FILE QUERIES} [--at TIME] [--avoid STOP]..."
++    "batch FILE QUERIES} [--at TIME] [--max-transfers N] [--avoid STOP]..."
+ )
+ 
+ ID_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+@@ -26,6 +26,7 @@ FIELD_SEPARATOR = re.compile(r"[ \t]+")
+ MAX_LINK_MINUTES = 10**12
+ MAX_TIME = 10**12
+ MAX_BUDGET = 2**63 - 1
++MAX_TRANSFERS = 10**6
+ NO_ROUTE_EXIT = 3
+ 
+ # Labels are small integers whose order is the order of the rules: walking is
+@@ -33,10 +34,9 @@ NO_ROUTE_EXIT = 3
+ WALK = 0
+ # Marks the start of a route: no link has been taken yet, so no transfer applies.
+ NONE = -1
+-# Stands for "no latest time" in the layered bounds below.
+-NEG = -(1 << 200)
+ 
+-Route = namedtuple("Route", "minutes links stops labels waiting")
++Route = namedtuple("Route", "minutes links stops labels waiting transfers")
++Options = namedtuple("Options", "command positional avoid budget start max_transfers")
+ 
+ 
+ class Fail(Exception):
+@@ -109,16 +109,21 @@ def parse_timetable(text):
+ 
+ 
+ class Network:
+-    def __init__(self, names, label_names, penalty, has_timetable):
++    def __init__(self, names, label_names, penalty, has_timetable, interchange):
+         self.names = names  # stop ID -> name ("" when unnamed)
+         self.label_names = label_names  # label number -> line name ("" for walking)
+-        self.penalty = penalty  # minutes per transfer
++        self.penalty = penalty  # minutes per transfer at stops without an interchange line
++        self.interchange = interchange  # stop ID -> minutes per transfer at that stop
+         self.has_timetable = has_timetable  # any link or both line has a timetable
+         # FROM -> [(TO, label, minutes, period, offset)]; period 0 means no timetable
+         self.out = {}
+         # TO -> labels of the links that remain open into it
+         self.arrive_labels = {}
+ 
++    def penalty_at(self, stop):
++        """Transfer time at stop."""
++        return self.interchange.get(stop, self.penalty)
++
+     def add_link(self, source, target, label, minutes, period, offset):
+         self.out.setdefault(source, []).append((target, label, minutes, period, offset))
+         self.arrive_labels.setdefault(target, set()).add(label)
+@@ -129,9 +134,11 @@ def parse_network(data):
+     links = []  # (source, target, line name or "", minutes, period, offset)
+     closes = set()  # (source, target)
+     pairs = []  # (line, source, target) for every line that names two stops
++    stop_refs = []  # (line, stop) for every line that names one stop
+     errors = []  # (line, message)
+     penalty = 0
+     transfer_seen = False
++    interchange = {}
+     has_timetable = False
+ 
+     for number, text in split_lines(data):
+@@ -204,6 +211,21 @@ def parse_network(data):
+                 else:
+                     penalty = value
+ 
++        elif directive == "interchange":
++            if len(args) != 2:
++                errors.append((number, "interchange takes STOP MINUTES"))
++                continue
++            stop, minutes_text = args
++            stop_refs.append((number, stop))
++            if stop in interchange:
++                errors.append((number, f"interchange for stop {stop} is already declared"))
++                continue
++            value = parse_bounded_number(minutes_text, 0, MAX_LINK_MINUTES)
++            if value is None:
++                errors.append((number, "interchange MINUTES must be from 0 to 1000000000000"))
++            else:
++                interchange[stop] = value
++
+         else:
+             errors.append((number, f"unknown directive '{directive}'"))
+ 
+@@ -213,6 +235,9 @@ def parse_network(data):
+             errors.append((number, f"undeclared stop {missing}"))
+         elif source == target:
+             errors.append((number, "FROM and TO must be different stops"))
++    for number, stop in stop_refs:
++        if stop not in names:
++            errors.append((number, f"undeclared stop {stop}"))
+ 
+     if errors:
+         number, message = min(errors)
+@@ -220,7 +245,8 @@ def parse_network(data):
+ 
+     label_names = [""] + sorted({line for _, _, line, _, _, _ in links if line})
+     label_ids = {name: index for index, name in enumerate(label_names)}
+-    network = Network(names, label_names, penalty, has_timetable)
++    network = Network(names, label_names, penalty, has_timetable,
++                      {stop: value for stop, value in interchange.items()})
+     for source, target, line, minutes, period, offset in links:
+         if (source, target) not in closes:
+             network.add_link(source, target, label_ids[line], minutes, period, offset)
+@@ -249,180 +275,286 @@ def latest_departure(limit, period, offset):
+     return offset + (limit - offset) // period * period
+ 
+ 
+-def earliest_arrivals(network, source, start, blocked, limit):
+-    """Earliest arrival at each reachable stop by any route from source at start.
++# ------------------------------------------------- forward search by transfers
++#
++# A state is (stop, label of the link that arrived there). A layer maps states to
++# the earliest arrival reachable with at most k transfers, for k = 0, 1, 2, ...
++# Within a layer only links that keep the label are taken; a transfer moves from
++# the previous layer. Arrival times only grow along a route, so the earliest
++# arrival at a state is always the best one to keep.
++
+ 
+-    Each route takes its links at earliest departure, so a route that reaches a
+-    state (stop, arriving line) earlier is never worse, and Dijkstra over those
+-    states gives the earliest arrival. Stops in blocked are never entered. Arrivals
+-    after limit (when not None) are dropped.
++def closure(network, best, blocked, target, limit):
++    """Relax the links that keep their label from every state in best (updated in place).
++
++    The target is never left, and arrivals after limit (when not None) are dropped.
+     """
+-    dist = {(source, NONE): start}
+-    best = {source: start}
+-    heap = [(start, source, NONE)]
++    heap = [(time, stop, label) for (stop, label), time in best.items()]
++    heapq.heapify(heap)
+     while heap:
+-        here, stop, label = heapq.heappop(heap)
+-        if here != dist[(stop, label)]:
++        time, stop, label = heapq.heappop(heap)
++        if best[(stop, label)] != time or stop == target:
+             continue
+-        for target, link_label, minutes, period, offset in network.out.get(stop, ()):
+-            if target in blocked:
++        for next_stop, link_label, minutes, period, offset in network.out.get(stop, ()):
++            if next_stop in blocked or (label != NONE and label != link_label):
+                 continue
+-            ready = here
+-            if label != NONE and label != link_label:
+-                ready += network.penalty
+-            arrival = earliest_departure(ready, period, offset) + minutes
++            arrival = earliest_departure(time, period, offset) + minutes
+             if limit is not None and arrival > limit:
+                 continue
+-            key = (target, link_label)
+-            if key not in dist or arrival < dist[key]:
+-                dist[key] = arrival
+-                heapq.heappush(heap, (arrival, target, link_label))
+-                if target not in best or arrival < best[target]:
+-                    best[target] = arrival
++            key = (next_stop, link_label)
++            if key not in best or arrival < best[key]:
++                best[key] = arrival
++                heapq.heappush(heap, (arrival, next_stop, link_label))
+     return best
+ 
+ 
+-def one_more_layer(network, source, target, blocked, deadline, previous):
+-    """Latest times from which a route can still finish, allowing one more link.
++def next_layer(network, previous, blocked, target, limit):
++    """The layer that allows one more transfer than previous does."""
++    best = dict(previous)
++    for (stop, label), time in previous.items():
++        if label == NONE or stop == target:
++            continue
++        ready = time + network.penalty_at(stop)
++        for next_stop, link_label, minutes, period, offset in network.out.get(stop, ()):
++            if next_stop in blocked or link_label == label:
++                continue
++            arrival = earliest_departure(ready, period, offset) + minutes
++            if limit is not None and arrival > limit:
++                continue
++            key = (next_stop, link_label)
++            if key not in best or arrival < best[key]:
++                best[key] = arrival
++    return closure(network, best, blocked, target, limit)
+ 
+-    A state is (stop, label of the link that arrived there). The value of a state
+-    is the latest time at which a route can be ready to take its next link there
+-    and still reach target by deadline, using at most as many links as the layer
+-    asks for. previous holds the values for one fewer link. The states of the
+-    source's start (NONE) are included.
++
++def transfer_layers(network, source, start, blocked, target, limit, max_transfers):
++    """Layers 0, 1, ..., K of earliest arrivals; K is max_transfers or the first unchanged layer.
++
++    Once a layer equals the one before it, every later layer is the same too, so the
++    search stops there. The last layer holds the earliest arrival at every state
++    reachable with at most K transfers.
+     """
++    layers = [closure(network, {(source, NONE): start}, blocked, target, limit)]
++    while max_transfers is None or len(layers) <= max_transfers:
++        following = next_layer(network, layers[-1], blocked, target, limit)
++        if following == layers[-1]:
++            break
++        layers.append(following)
++    return layers
++
++
++def arrival_at(layer, stop):
++    """Earliest arrival at stop in a layer, or None."""
++    return min((time for (state_stop, _), time in layer.items() if state_stop == stop), default=None)
++
++
++# ------------------------------------------------- backward search by links
++#
++# backs[r][(stop, label, k)] is the latest arrival at stop (by a link with that
++# label) from which a route with exactly r more links reaches the target by the
++# deadline, using at most k more transfers. It is None or missing when impossible.
++
++
++def back_layer(network, previous, source, target, blocked, budget):
++    """The layer for one more link, built from the layer for one fewer."""
+     current = {}
+-    for stop, links in network.out.items():
++    for stop in network.out:
+         if stop == target or stop in blocked:
+             continue
+-        best = {}  # label of the next link -> latest departure that still works
+-        for next_stop, label, minutes, period, offset in links:
+-            if next_stop in blocked:
+-                continue
+-            if next_stop == target:
+-                bound = deadline
+-            else:
+-                bound = previous.get((next_stop, label))
+-                if bound is None:
+-                    continue
+-            departure = latest_departure(bound - minutes, period, offset)
+-            if departure is None:
+-                continue
+-            if label not in best or departure > best[label]:
+-                best[label] = departure
+-        if not best:
+-            continue
+-        states = list(network.arrive_labels.get(stop, ()))
++        labels = set(network.arrive_labels.get(stop, ()))
+         if stop == source:
+-            states.append(NONE)
+-        for state in states:
+-            value = None
+-            for label, departure in best.items():
+-                ready_limit = departure
+-                if state != NONE and state != label:
+-                    ready_limit -= network.penalty
+-                if value is None or ready_limit > value:
+-                    value = ready_limit
+-            current[(stop, state)] = value
++            labels.add(NONE)
++        for label in labels:
++            for k in range(budget + 1):
++                best = None
++                for next_stop, link_label, minutes, period, offset in network.out[stop]:
++                    if next_stop in blocked:
++                        continue
++                    shift = 1 if label != NONE and label != link_label else 0
++                    if shift > k:
++                        continue
++                    value = previous.get((next_stop, link_label, k - shift))
++                    if value is None:
++                        continue
++                    departure = latest_departure(value - minutes, period, offset)
++                    if departure is None:
++                        continue
++                    candidate = departure - network.penalty_at(stop) * shift
++                    if best is None or candidate > best:
++                        best = candidate
++                if best is not None:
++                    current[(stop, label, k)] = best
+     return current
+ 
+ 
+-def fastest_route(network, source, target, start, avoid):
+-    """The route that route reports from source to target departing at start, or None.
+-
+-    Rule 1 (fewest minutes, counting waiting and transfers) fixes the arrival time
+-    deadline. The fewest links among routes arriving by then is found with layers of
+-    latest times. Then the stop sequence is fixed one stop at a time (rule 3), and
+-    the label sequence link by link (rule 4), keeping only choices that still meet
+-    the deadline with the fewest links.
+-    """
+-    if source == target:
+-        return Route(0, 0, [source], [], 0)
+-    blocked = frozenset(avoid - {source, target})
+-    arrivals = earliest_arrivals(network, source, start, blocked, None)
+-    if target not in arrivals:
+-        return None
+-    deadline = arrivals[target]
+-
+-    layers = [{}]
+-    while layers[-1].get((source, NONE), NEG) < start:
+-        if len(layers) > len(network.names) + 1:
++def fewest_links(network, source, target, blocked, start, deadline, budget):
++    """The number of links of the fewest-link routes that arrive by deadline, and the layers."""
++    backs = [{(target, label, k): deadline
++              for label in network.arrive_labels.get(target, ())
++              for k in range(budget + 1)}]
++    # A route never repeats a (stop, label) state in an optimal answer, so this bounds it.
++    bound = len(network.names) * len(network.label_names) + 2
++    while True:
++        links = len(backs) - 1
++        latest = backs[links].get((source, NONE, budget))
++        if latest is not None and latest >= start:
++            return links, backs
++        if links >= bound:
+             raise RuntimeError("internal error: no route of the deadline found")
+-        layers.append(one_more_layer(network, source, target, blocked, deadline, layers[-1]))
+-    links = len(layers) - 1
++        backs.append(back_layer(network, backs[-1], source, target, blocked, budget))
+ 
+-    def feasible(stop, label, arrival, taken):
+-        """Can a route that has taken `taken` links and reached stop with label by arrival finish optimally?"""
+-        if stop == target:
+-            return taken == links and arrival <= deadline
+-        remaining = links - taken
+-        return remaining >= 1 and arrival <= layers[remaining].get((stop, label), NEG)
+ 
+-    # Rule 3: the stop sequence, the smallest stop first at each step. Several
+-    # states (stop, label) can share a stop sequence; keep the earliest arrival.
+-    current = {(source, NONE): start}
+-    stops = [source]
++def choose_stops(network, source, target, blocked, start, deadline, budget, links, backs):
++    """The lexicographically smallest stop sequence of an optimal route (rule 4)."""
++    current = {(source, NONE, 0): start}  # (stop, label, transfers so far) -> arrival
++    chain = [source]
+     for taken in range(1, links + 1):
+-        arrivals_next = {}
+-        for (stop, label), here in current.items():
++        remaining = links - taken
++        candidates = {}
++        for (stop, label, used), time in current.items():
+             for next_stop, link_label, minutes, period, offset in network.out.get(stop, ()):
+                 if next_stop in blocked:
+                     continue
+-                ready = here
+-                if label != NONE and label != link_label:
+-                    ready += network.penalty
++                shift = 1 if label != NONE and label != link_label else 0
++                if used + shift > budget:
++                    continue
++                ready = time + network.penalty_at(stop) * shift
+                 arrival = earliest_departure(ready, period, offset) + minutes
+-                key = (next_stop, link_label)
+-                if key not in arrivals_next or arrival < arrivals_next[key]:
+-                    arrivals_next[key] = arrival
+-        valid = {key: arrival for key, arrival in arrivals_next.items()
+-                 if feasible(key[0], key[1], arrival, taken)}
+-        next_stop = min(key[0] for key in valid)
+-        current = {key: arrival for key, arrival in valid.items() if key[0] == next_stop}
+-        stops.append(next_stop)
+-
+-    # Rule 4: with the stops fixed, the smallest feasible label at each link. The
+-    # state after each link is then unique, so a single position is tracked.
+-    labels = []
+-    link_minutes = []
+-    stop, label, here = source, NONE, start
+-    for taken in range(1, links + 1):
+-        next_stop = stops[taken]
+-        options = {}  # label -> (arrival, minutes) of the parallel link arriving first
+-        for link_target, link_label, minutes, period, offset in network.out.get(stop, ()):
++                key = (next_stop, link_label, used + shift)
++                if key not in candidates or arrival < candidates[key]:
++                    candidates[key] = arrival
++        feasible = {}
++        for (stop, label, used), arrival in candidates.items():
++            if remaining == 0:
++                ok = stop == target and arrival <= deadline
++            else:
++                latest = backs[remaining].get((stop, label, budget - used))
++                ok = latest is not None and arrival <= latest
++            if ok:
++                feasible[(stop, label, used)] = arrival
++        next_stop = min(key[0] for key in feasible)
++        current = {key: arrival for key, arrival in feasible.items() if key[0] == next_stop}
++        chain.append(next_stop)
++    return chain
++
++
++def chain_tails(network, chain, deadline, budget):
++    """tails[i][(label, k)]: latest arrival at chain[i] by a link with label, from which the rest of chain meets the deadline with at most k more transfers."""
++    last = len(chain) - 1
++    options = [None] + [
++        sorted({label for next_stop, label, *_ in network.out.get(chain[i - 1], ())
++                if next_stop == chain[i]})
++        for i in range(1, last + 1)
++    ]
++    tails = [None] * (last + 1)
++    tails[last] = {(label, k): deadline for label in options[last] for k in range(budget + 1)}
++    for i in range(last - 1, 0, -1):
++        edges = [(label, minutes, period, offset)
++                 for next_stop, label, minutes, period, offset in network.out.get(chain[i], ())
++                 if next_stop == chain[i + 1]]
++        table = {}
++        for label in options[i]:
++            for k in range(budget + 1):
++                best = None
++                for link_label, minutes, period, offset in edges:
++                    shift = 1 if label != link_label else 0
++                    if shift > k:
++                        continue
++                    value = tails[i + 1].get((link_label, k - shift))
++                    if value is None:
++                        continue
++                    departure = latest_departure(value - minutes, period, offset)
++                    if departure is None:
++                        continue
++                    candidate = departure - network.penalty_at(chain[i]) * shift
++                    if best is None or candidate > best:
++                        best = candidate
++                if best is not None:
++                    table[(label, k)] = best
++        tails[i] = table
++    return tails
++
++
++def choose_labels(network, chain, start, deadline, budget):
++    """The lexicographically smallest label sequence along the chosen stops (rule 5).
++
++    Returns (labels, minutes of each link, arrival at the end).
++    """
++    tails = chain_tails(network, chain, deadline, budget)
++    labels, link_minutes = [], []
++    previous, time, used = NONE, start, 0
++    for i in range(1, len(chain)):
++        stop, next_stop = chain[i - 1], chain[i]
++        options = {}  # label -> (arrival, minutes, transfer?) of the parallel link arriving first
++        for link_target, label, minutes, period, offset in network.out.get(stop, ()):
+             if link_target != next_stop:
+                 continue
+-            ready = here
+-            if label != NONE and label != link_label:
+-                ready += network.penalty
++            shift = 1 if previous != NONE and previous != label else 0
++            ready = time + network.penalty_at(stop) * shift
+             arrival = earliest_departure(ready, period, offset) + minutes
+-            if link_label not in options or (arrival, minutes) < options[link_label]:
+-                options[link_label] = (arrival, minutes)
+-        chosen = min(
+-            (lab for lab, (arrival, _) in options.items() if feasible(next_stop, lab, arrival, taken)),
+-        )
+-        arrival, minutes = options[chosen]
+-        labels.append(chosen)
++            if label not in options or (arrival, minutes) < options[label][:2]:
++                options[label] = (arrival, minutes, shift)
++        for label in sorted(options):
++            arrival, minutes, shift = options[label]
++            used_after = used + shift
++            if used_after > budget:
++                continue
++            latest = tails[i].get((label, budget - used_after))
++            if latest is not None and arrival <= latest:
++                break
++        else:
++            raise RuntimeError("internal error: no label sequence found")
++        labels.append(label)
+         link_minutes.append(minutes)
+-        stop, label, here = next_stop, chosen, arrival
++        previous, time, used = label, arrival, used_after
++    return labels, link_minutes, time
++
+ 
+-    minutes_total = here - start
+-    transfers = sum(1 for before, after in zip(labels, labels[1:]) if before != after)
+-    waiting = minutes_total - sum(link_minutes) - network.penalty * transfers
+-    return Route(minutes_total, links, stops, labels, waiting)
++def fastest_route(network, source, target, start, avoid, max_transfers=None):
++    """The route that route reports from source to target departing at start, or None.
+ 
++    Rule 1 (fewest minutes) fixes the arrival deadline, and the transfer layers give
++    the fewest transfers that meet it (rule 2). With those fixed, the fewest links
++    (rule 3) come from the backward layers, and the stop sequence (rule 4) and the
++    label sequence (rule 5) are fixed one step at a time, keeping only choices that
++    still lead to an optimal route.
++    """
++    if source == target:
++        return Route(0, 0, [source], [], 0, 0)
++    blocked = frozenset(avoid - {source, target})
++    layers = transfer_layers(network, source, start, blocked, target, None, max_transfers)
++    arrivals = [arrival_at(layer, target) for layer in layers]
++    deadline = arrivals[-1]
++    if deadline is None:
++        return None
++    budget = next(k for k, arrival in enumerate(arrivals) if arrival == deadline)
+ 
+-def reachable_within(network, source, start, budget):
++    links, backs = fewest_links(network, source, target, blocked, start, deadline, budget)
++    chain = choose_stops(network, source, target, blocked, start, deadline, budget, links, backs)
++    labels, link_minutes, arrival = choose_labels(network, chain, start, deadline, budget)
++
++    transfer_points = [i for i in range(1, links) if labels[i - 1] != labels[i]]
++    transfers = len(transfer_points)
++    minutes = arrival - start
++    waiting = minutes - sum(link_minutes) - sum(network.penalty_at(chain[i]) for i in transfer_points)
++    return Route(minutes, links, chain, labels, waiting, transfers)
++
++
++def reachable_within(network, source, start, budget, max_transfers=None):
+     """Map each stop reachable from source within budget minutes to its fastest route minutes."""
+-    best = earliest_arrivals(network, source, start, frozenset(), start + budget)
+-    return {stop: arrival - start for stop, arrival in best.items()}
++    layers = transfer_layers(network, source, start, frozenset(), None, start + budget, max_transfers)
++    best = {}
++    for (stop, _), time in layers[-1].items():
++        if stop not in best or time < best[stop]:
++            best[stop] = time
++    return {stop: time - start for stop, time in best.items()}
+ 
+ 
+ # --------------------------------------------------------------- commands
+ 
+ 
+-def route_lines(network, source, target, avoid, start=0):
+-    route = fastest_route(network, source, target, start, avoid)
++def route_lines(network, source, target, avoid, start=0, max_transfers=None):
++    route = fastest_route(network, source, target, start, avoid, max_transfers)
+     if route is None:
+         return "no route\n", NO_ROUTE_EXIT
+     text = f"route: {' -> '.join(route.stops)}\nminutes: {route.minutes}\nlinks: {route.links}\n"
+@@ -430,8 +562,7 @@ def route_lines(network, source, target, avoid, start=0):
+         text += f"waiting: {route.waiting}\n"
+     labels = route.labels
+     if any(labels):
+-        transfers = sum(1 for before, after in zip(labels, labels[1:]) if before != after)
+-        text += f"transfers: {transfers}\n"
++        text += f"transfers: {route.transfers}\n"
+         begin = 0
+         for end in range(1, len(labels) + 1):
+             if end == len(labels) or labels[end] != labels[begin]:
+@@ -444,8 +575,8 @@ def route_lines(network, source, target, avoid, start=0):
+     return text, 0
+ 
+ 
+-def reach_lines(network, source, budget, start=0):
+-    best = reachable_within(network, source, start, budget)
++def reach_lines(network, source, budget, start=0, max_transfers=None):
++    best = reachable_within(network, source, start, budget, max_transfers)
+     lines = []
+     for stop, minutes in sorted(best.items(), key=lambda item: (item[1], item[0])):
+         name = network.names[stop]
+@@ -456,19 +587,19 @@ def reach_lines(network, source, budget, start=0):
+     return "".join(line + "\n" for line in lines), 0
+ 
+ 
+-def batch_lines(network, queries, avoid, default_start=0):
++def batch_lines(network, queries, avoid, default_start=0, max_transfers=None):
+     memo = {}
+     output = []
+     for source, target, time in queries:
+         start = default_start if time is None else time
+         key = (source, target, start)
+         if key not in memo:
+-            memo[key] = fastest_route(network, source, target, start, avoid)
++            memo[key] = fastest_route(network, source, target, start, avoid, max_transfers)
+         route = memo[key]
+         if route is None:
+             output.append(f"{source} {target} -\n")
+         else:
+-            output.append(f"{source} {target} {route.minutes} {route.links}\n")
++            output.append(f"{source} {target} {route.minutes} {route.links} {route.transfers}\n")
+     return "".join(output), 0
+ 
+ 
+@@ -476,7 +607,7 @@ def batch_lines(network, queries, avoid, default_start=0):
+ 
+ 
+ def parse_arguments(argv):
+-    """Return (command, positional arguments, avoid list, budget or None, start time or None)."""
++    """Return the Options of the command line; a bad command line raises Fail."""
+     if not argv or argv[0] not in COMMANDS:
+         raise Fail(2, GENERAL_USAGE)
+     command = argv[0]
+@@ -485,18 +616,21 @@ def parse_arguments(argv):
+     avoid = []
+     avoid_given = False
+     at_values = []
++    transfer_values = []
+     positional = []
+     index = 1
+     while index < len(argv):
+         arg = argv[index]
+-        if arg in ("--avoid", "--at"):
++        if arg in ("--avoid", "--at", "--max-transfers"):
+             if index + 1 >= len(argv):
+                 raise Fail(2, usage)
+             if arg == "--avoid":
+                 avoid.append(argv[index + 1])
+                 avoid_given = True
+-            else:
++            elif arg == "--at":
+                 at_values.append(argv[index + 1])
++            else:
++                transfer_values.append(argv[index + 1])
+             index += 2
+         elif arg.startswith("--"):
+             raise Fail(2, usage)
+@@ -508,13 +642,18 @@ def parse_arguments(argv):
+     if len(positional) != expected:
+         raise Fail(2, usage)
+ 
+-    if len(at_values) > 1:
++    if len(at_values) > 1 or len(transfer_values) > 1:
+         raise Fail(2, usage)
+     start = None
+     if at_values:
+         start = parse_bounded_number(at_values[0], 0, MAX_TIME)
+         if start is None:
+             raise Fail(2, usage)
++    max_transfers = None
++    if transfer_values:
++        max_transfers = parse_bounded_number(transfer_values[0], 0, MAX_TRANSFERS)
++        if max_transfers is None:
++            raise Fail(2, usage)
+ 
+     budget = None
+     if command == "reach":
+@@ -523,7 +662,7 @@ def parse_arguments(argv):
+         budget = parse_bounded_number(positional[2], 0, MAX_BUDGET)
+         if budget is None:
+             raise Fail(2, usage)
+-    return command, positional, avoid, budget, start
++    return Options(command, positional, avoid, budget, start, max_transfers)
+ 
+ 
+ def read_file(path):
+@@ -568,22 +707,24 @@ def parse_queries(data, names):
+ 
+ 
+ def run(argv):
+-    command, positional, avoid_list, budget, start = parse_arguments(argv)
++    options = parse_arguments(argv)
++    command, positional, avoid_list = options.command, options.positional, options.avoid
+     avoid = set(avoid_list)
++    start = options.start or 0
+     network = parse_network(read_file(positional[0]))
+ 
+     if command == "route":
+         source, target = positional[1], positional[2]
+         check_stops(network, [source, target, *avoid_list])
+-        return route_lines(network, source, target, avoid, start or 0)
++        return route_lines(network, source, target, avoid, start, options.max_transfers)
+     if command == "reach":
+         source = positional[1]
+         check_stops(network, [source])
+-        return reach_lines(network, source, budget, start or 0)
++        return reach_lines(network, source, options.budget, start, options.max_transfers)
+ 
+     check_stops(network, avoid_list)
+     queries = parse_queries(read_file(positional[1]), network.names)
+-    return batch_lines(network, queries, avoid, start or 0)
++    return batch_lines(network, queries, avoid, start, options.max_transfers)
+ 
+ 
+ def main(argv):
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+index 16f71d9..3d64e08 100644
+--- a/tests/test_transit.py
++++ b/tests/test_transit.py
+@@ -102,7 +102,7 @@ class CliTests(unittest.TestCase):
+         r = self.cli(["batch", "n.txt", "q.txt"], {"n.txt": DEMO, "q.txt": ""})
+         self.assertEqual((r.returncode, r.stdout), (0, b""))
+         r = self.cli(["batch", "n.txt", "q.txt"], {"n.txt": DEMO, "q.txt": "T S\n# x\n\n  S\tT  \n"})
+-        self.assertEqual(r.stdout, b"T S -\nS T 25 2\n")
++        self.assertEqual(r.stdout, b"T S -\nS T 25 2 0\n")
+ 
+     def test_batch_error_prints_nothing(self):
+         r = self.cli(["batch", "n.txt", "q.txt"], {"n.txt": DEMO, "q.txt": "S T\nS T X\nbad\n"})
+@@ -293,10 +293,11 @@ class TieBreakTests(unittest.TestCase):
+             source = rng.choice(ids)
+             start = rng.randint(0, 12)
+             budget = rng.randint(0, 30)
+-            arrivals = brute_arrivals(net, source, start)
++            max_transfers = rng.choice([None, 0, 1, 2])
++            arrivals = brute_arrivals(net, source, start, max_transfers)
+             expected = sorted((arr - start, stop) for stop, arr in arrivals.items() if arr - start <= budget)
+             expected_text = "".join(f"{minutes} {stop}\n" for minutes, stop in expected)
+-            got = transit.reach_lines(net, source, budget, start)[0]
++            got = transit.reach_lines(net, source, budget, start, max_transfers)[0]
+             self.assertEqual(got, expected_text, (text, source, start, budget))
+ 
+     def test_waiting_line_and_wait_before_first_departure(self):
+@@ -327,6 +328,9 @@ def random_network(rng, timetables, lines):
+     text = [f"stop {i}" for i in ids]
+     if lines:
+         text.append(f"transfer {rng.randint(0, 6)}")
++        for stop in ids:
++            if rng.random() < 0.3:
++                text.append(f"interchange {stop} {rng.randint(0, 6)}")
+     names = ["walk", "red", "blue", "L10", "L9"]
+     for _ in range(rng.randint(0, 14)):
+         a, b = rng.sample(ids, 2)
+@@ -347,11 +351,13 @@ def random_case(rng, timetables, lines):
+     src, dst = rng.sample(ids, 2) if rng.random() < 0.9 else (ids[0], ids[0])
+     avoid = {x for x in ids if rng.random() < 0.25}
+     start = rng.randint(0, 12) if timetables else 0
++    max_transfers = rng.choice([None, None, 0, 1, 2])
+     net = transit.parse_network(text.encode("utf-8"))
+-    expected = brute_force(net, src, dst, avoid, start)
+-    route = transit.fastest_route(net, src, dst, start, avoid)
+-    got = None if route is None else (route.minutes, route.links, tuple(route.stops), tuple(route.labels))
+-    assert got == expected, (text, src, dst, avoid, start, got, expected)
++    expected = brute_force(net, src, dst, avoid, start, max_transfers)
++    route = transit.fastest_route(net, src, dst, start, avoid, max_transfers)
++    got = None if route is None else (route.minutes, route.transfers, route.links,
++                                      tuple(route.stops), tuple(route.labels))
++    assert got == expected, (text, src, dst, avoid, start, max_transfers, got, expected)
+ 
+ 
+ def first_departure(ready, period, offset):
+@@ -364,44 +370,53 @@ def first_departure(ready, period, offset):
+     return time
+ 
+ 
+-def brute_force(net, src, dst, avoid, start):
+-    """Enumerate every simple route; return (minutes, links, stops, labels) of the best one."""
++def brute_force(net, src, dst, avoid, start, max_transfers=None):
++    """Enumerate every route without a repeated (stop, label) state.
++
++    Optimal routes never repeat such a state (cutting the loop never hurts), so this
++    is exhaustive for the rules. Returns (minutes, transfers, links, stops, labels)
++    of the best route, or None.
++    """
++    if src == dst:
++        return (0, 0, 0, (src,), ())
+     best = None
+-    stack = [(src, [src], [], start, transit.NONE)]
++    stack = [(src, [src], [], start, transit.NONE, 0, frozenset({(src, transit.NONE)}))]
+     while stack:
+-        here, seq, labels, time, previous = stack.pop()
+-        if here == dst:
+-            key = (time - start, len(seq) - 1, tuple(seq), tuple(labels))
++        here, seq, labels, time, previous, transfers, visited = stack.pop()
++        if here == dst and labels:
++            key = (time - start, transfers, len(labels), tuple(seq), tuple(labels))
+             if best is None or key < best:
+                 best = key
+-            continue
+         for nxt, label, minutes, period, offset in net.out.get(here, []):
+-            if nxt in seq or (nxt in avoid and nxt != dst):
++            if (nxt, label) in visited or (nxt in avoid and nxt != dst and nxt != src):
++                continue
++            shift = 1 if previous != transit.NONE and previous != label else 0
++            if max_transfers is not None and transfers + shift > max_transfers:
+                 continue
+-            ready = time
+-            if previous != transit.NONE and previous != label:
+-                ready += net.penalty
++            ready = time + (net.penalty_at(here) if shift else 0)
+             arrival = first_departure(ready, period, offset) + minutes
+-            stack.append((nxt, seq + [nxt], labels + [label], arrival, label))
++            stack.append((nxt, seq + [nxt], labels + [label], arrival, label,
++                          transfers + shift, visited | {(nxt, label)}))
+     return best
+ 
+ 
+-def brute_arrivals(net, src, start):
+-    """Earliest arrival at each stop over every simple route from src (never ends early)."""
++def brute_arrivals(net, src, start, max_transfers=None):
++    """Earliest arrival at each stop over every route from src without a repeated state."""
+     best = {src: start}
+-    stack = [(src, [src], start, transit.NONE)]
++    stack = [(src, start, transit.NONE, 0, frozenset({(src, transit.NONE)}))]
+     while stack:
+-        here, seq, time, previous = stack.pop()
++        here, time, previous, transfers, visited = stack.pop()
+         for nxt, label, minutes, period, offset in net.out.get(here, []):
+-            if nxt in seq:
++            if (nxt, label) in visited:
++                continue
++            shift = 1 if previous != transit.NONE and previous != label else 0
++            if max_transfers is not None and transfers + shift > max_transfers:
+                 continue
+-            ready = time
+-            if previous != transit.NONE and previous != label:
+-                ready += net.penalty
++            ready = time + (net.penalty_at(here) if shift else 0)
+             arrival = first_departure(ready, period, offset) + minutes
+             if nxt not in best or arrival < best[nxt]:
+                 best[nxt] = arrival
+-            stack.append((nxt, seq + [nxt], arrival, label))
++            stack.append((nxt, arrival, label, transfers + shift, visited | {(nxt, label)}))
+     return best
+ 
+ 
+@@ -412,5 +427,73 @@ class BatchOutputTests(unittest.TestCase):
+         self.assertEqual(text, "0 B\n3 A\n3 C\n")
+ 
+ 
++class TransfersTests(unittest.TestCase):
++    def test_fewer_transfers_beats_fewer_links(self):
++        # Both routes take 10 minutes. The 2-link route has one transfer, the 3-link one none.
++        net = transit.parse_network(
++            b"stop S\nstop M\nstop T\nstop X\nstop Y\n"
++            b"link S M 4 red\nlink M T 6 blue\nlink S X 3 red\nlink X Y 3 red\nlink Y T 4 red\n"
++        )
++        route = transit.fastest_route(net, "S", "T", 0, set())
++        self.assertEqual((route.minutes, route.links, route.transfers), (10, 3, 0))
++        self.assertEqual(route.stops, ["S", "X", "Y", "T"])
++
++    def test_max_transfers_forces_slower_route(self):
++        net = transit.parse_network(
++            b"stop S\nstop M\nstop T\nlink S M 1 red\nlink M T 1 blue\nlink S T 9 red\n"
++        )
++        self.assertEqual(transit.route_lines(net, "S", "T", set())[0],
++                         "route: S -> M -> T\nminutes: 2\nlinks: 2\ntransfers: 1\n"
++                         "ride red: S -> M\nride blue: M -> T\n")
++        self.assertEqual(transit.route_lines(net, "S", "T", set(), 0, 0),
++                         ("route: S -> T\nminutes: 9\nlinks: 1\ntransfers: 0\nride red: S -> T\n", 0))
++
++    def test_interchange_sets_transfer_time_per_stop(self):
++        net = transit.parse_network(
++            b"transfer 5\ninterchange M 1\nstop S\nstop M\nstop T\n"
++            b"link S M 1 red\nlink M T 1 blue\n"
++        )
++        self.assertEqual(transit.route_lines(net, "S", "T", set())[0],
++                         "route: S -> M -> T\nminutes: 3\nlinks: 2\ntransfers: 1\n"
++                         "ride red: S -> M\nride blue: M -> T\n")
++
++    def test_interchange_errors_are_reported_at_their_line(self):
++        for text, line in [
++            (b"stop S\ninterchange Q 2\n", 2),
++            (b"stop S\ninterchange S 1\ninterchange S 2\n", 3),
++            (b"stop S\ninterchange S\n", 2),
++            (b"stop S\ninterchange S -1\n", 2),
++        ]:
++            with self.assertRaises(transit.Fail) as caught:
++                transit.parse_network(text)
++            self.assertTrue(caught.exception.message.startswith(f"error: line {line}: "), text)
++
++    def test_batch_has_transfers_column(self):
++        net = transit.parse_network(b"stop S\nstop M\nstop T\nlink S M 1 red\nlink M T 1 blue\n")
++        queries = [("S", "T", None), ("T", "S", None), ("S", "S", None)]
++        self.assertEqual(transit.batch_lines(net, queries, set())[0], "S T 2 2 1\nT S -\nS S 0 0 0\n")
++
++
++class TransfersCliTests(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.mkdtemp()
++
++    def tearDown(self):
++        shutil.rmtree(self.dir, ignore_errors=True)
++
++    def test_max_transfers_bounds(self):
++        ok = run_cli(["route", "n.txt", "S", "T", "--max-transfers", "1000000"], {"n.txt": DEMO}, self.dir)
++        self.assertEqual(ok.returncode, 0)
++        for value in ["1000001", "-1", "", "1.0"]:
++            r = run_cli(["route", "n.txt", "S", "T", "--max-transfers", value], {"n.txt": DEMO}, self.dir)
++            self.assertEqual((r.returncode, r.stdout), (2, b""), value)
++            self.assertTrue(r.stderr.startswith(b"usage: "), value)
++        r = run_cli(["route", "n.txt", "S", "T", "--max-transfers"], {"n.txt": DEMO}, self.dir)
++        self.assertEqual(r.returncode, 2)
++        r = run_cli(["route", "n.txt", "S", "T", "--max-transfers", "1", "--max-transfers", "1"],
++                    {"n.txt": DEMO}, self.dir)
++        self.assertEqual(r.returncode, 2)
++
++
+ if __name__ == "__main__":
+     unittest.main()

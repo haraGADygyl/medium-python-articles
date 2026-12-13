@@ -1,0 +1,860 @@
+ src/compiler.rs | 306 ++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ src/lexer.rs    |  16 +++
+ src/value.rs    |  83 ++++++++++++---
+ src/vm.rs       |  46 +++++++++
+ tests/cli.rs    | 172 +++++++++++++++++++++++++++++++
+ 5 files changed, 599 insertions(+), 24 deletions(-)
+
+diff --git a/src/compiler.rs b/src/compiler.rs
+index 0f20434..b364213 100644
+--- a/src/compiler.rs
++++ b/src/compiler.rs
+@@ -4,7 +4,7 @@
+ //! pending constructs rather than by recursion, so nesting depth is limited
+ //! only by memory.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::rc::Rc;
+ 
+ use crate::SourceError;
+@@ -120,12 +120,20 @@ pub enum Op {
+     Index,
+     /// Push the value bound to a global.
+     Global(u32),
++    /// Like `Global`, where the global is bound again before anything can read
++    /// it: moves it out, like `TakeLocal`.
++    TakeGlobal(u32),
++    /// Check that a global is bound, before a `set` of it evaluates anything.
++    CheckGlobal(u32),
+     Bin(BinOp),
+     Neg,
+     Not,
+     /// Turn the top of the stack into 0 or 1.
+     Bool,
+     Jump(u32),
++    /// Jump back to start another round of a loop, for which only the first
++    /// `locals` locals keep their values. All other jumps go forward.
++    Repeat { target: u32, locals: u32 },
+     /// Pop; jump if it was zero.
+     JumpIfZero(u32),
+     /// If the top is zero, jump and keep it; otherwise pop it.
+@@ -142,6 +150,16 @@ pub enum Op {
+     Return,
+     /// Pop into a global.
+     Let(u32),
++    /// Pop a value and an index or key, and change that element of a global.
++    SetGlobalElement(u32),
++    /// The same for a local.
++    SetLocalElement(u32),
++    /// Pop what a `for` goes through into this local, and start the cursor in
++    /// the next one.
++    ForStart(u32),
++    /// Put the next element into local `slot + 2`, the loop variable, or jump
++    /// if there is none.
++    ForNext { slot: u32, end: u32 },
+     /// Bind a global to a named function.
+     DefFn { global: u32, function: u32 },
+     /// Pop and print this many values.
+@@ -182,8 +200,12 @@ pub fn compile(source: &str) -> Result<Program, SourceError> {
+         };
+         compiler.statement(&mut Lexer::new(line, number))?;
+     }
++    if let Some(block) = compiler.blocks.last() {
++        return Err(misplaced(block.pos, "this block has no 'end'"));
++    }
+     compiler.emit(Op::Halt, (0, 0));
+-    let (main, _) = compiler.end_scope();
++    let (mut main, _) = compiler.end_scope();
++    take_rebound_globals(&mut main.code, &compiler.rebinds, &compiler.program.functions);
+     compiler.program.main = main;
+     compiler.program.global_count = compiler.globals.len();
+     Ok(compiler.program)
+@@ -268,6 +290,46 @@ struct Scope<'a> {
+     captured: HashMap<u32, u32>,
+ }
+ 
++/// A block of statements that is still open.
++struct Block<'a> {
++    /// Where its `if`, `while` or `for` is.
++    pos: (u32, u32),
++    kind: BlockKind,
++    /// The first local that its statements can use for names of their own.
++    first_slot: u32,
++    /// The names bound in the block scope.
++    names: Vec<&'a str>,
++}
++
++enum BlockKind {
++    /// The lines after `then`; `jump` is taken when the condition is zero.
++    Then { jump: usize },
++    /// The lines after `else`; `jump` is the one that skips them.
++    Else { jump: usize },
++    Loop {
++        /// Starts the next round.
++        repeat: Op,
++        /// The jumps that leave the loop.
++        exits: Vec<usize>,
++        /// The local with what a `for` goes through.
++        sequence: Option<u32>,
++    },
++}
++
++impl BlockKind {
++    fn is_loop(&self) -> bool {
++        matches!(self, BlockKind::Loop { .. })
++    }
++}
++
++/// A statement that gives a global a new value: the code in `from..to`
++/// evaluates it and the instruction at `to` binds it.
++struct Rebind {
++    global: u32,
++    from: usize,
++    to: usize,
++}
++
+ #[derive(Default)]
+ struct Compiler<'a> {
+     program: Program,
+@@ -277,6 +339,9 @@ struct Compiler<'a> {
+     /// The bindings of each local name that are visible here, innermost last.
+     locals: HashMap<&'a str, Vec<Binding>>,
+     binding_count: u32,
++    /// The open blocks of the top level, innermost last.
++    blocks: Vec<Block<'a>>,
++    rebinds: Vec<Rebind>,
+ }
+ 
+ impl<'a> Compiler<'a> {
+@@ -365,6 +430,7 @@ impl<'a> Compiler<'a> {
+         let here = code.len() as u32;
+         match &mut code[at] {
+             Op::Jump(t) | Op::JumpIfZero(t) | Op::AndJump(t) | Op::OrJump(t) => *t = here,
++            Op::ForNext { end, .. } => *end = here,
+             other => unreachable!("patching {other:?}"),
+         }
+     }
+@@ -383,11 +449,92 @@ impl<'a> Compiler<'a> {
+                 let name = new_name(lex, "a name")?;
+                 lex.advance();
+                 lex.expect(Tok::Assign, "'='")?;
++                let from = self.here();
+                 self.expr(lex)?;
+-                let global = self.global(name);
+-                self.emit(Op::Let(global), pos);
++                if self.blocks.is_empty() {
++                    self.rebind_global(name, from, pos);
++                } else {
++                    let slot = self.bind_in_block(name);
++                    self.emit(Op::SetLocal(slot), pos);
++                }
++            }
++            Tok::Set => {
++                lex.advance();
++                self.set(lex, pos)?;
++            }
++            Tok::If => {
++                lex.advance();
++                self.expr(lex)?;
++                lex.expect(Tok::Then, "'then'")?;
++                let jump = self.emit(Op::JumpIfZero(0), pos);
++                self.open_block(pos, BlockKind::Then { jump });
++            }
++            Tok::Else => {
++                let Some(&Block { pos: opened, kind: BlockKind::Then { jump }, .. }) =
++                    self.blocks.last()
++                else {
++                    return Err(misplaced(pos, "'else' is not directly inside an 'if' block"));
++                };
++                lex.advance();
++                self.close_scope();
++                let skip = self.emit(Op::Jump(0), pos);
++                self.patch(jump);
++                self.open_block(opened, BlockKind::Else { jump: skip });
++            }
++            Tok::EndBlock => {
++                if self.blocks.is_empty() {
++                    return Err(misplaced(pos, "'end' without an open block"));
++                }
++                lex.advance();
++                self.end_block(pos);
++            }
++            Tok::While => {
++                lex.advance();
++                let repeat = Op::Repeat { target: self.here() as u32, locals: self.scope().live };
++                self.expr(lex)?;
++                lex.expect(Tok::Do, "'do'")?;
++                let exits = vec![self.emit(Op::JumpIfZero(0), pos)];
++                self.open_block(pos, BlockKind::Loop { repeat, exits, sequence: None });
++            }
++            Tok::For => {
++                lex.advance();
++                let name = new_name(lex, "a name")?;
++                lex.advance();
++                lex.expect(Tok::In, "'in'")?;
++                self.expr(lex)?;
++                lex.expect(Tok::Do, "'do'")?;
++                let slot = self.scope().live;
++                self.emit(Op::ForStart(slot), pos);
++                let next = self.emit(Op::ForNext { slot, end: 0 }, pos);
++                let repeat = Op::Repeat { target: next as u32, locals: slot };
++                // The sequence and the cursor have no names.
++                self.scope().live += 2;
++                let kind = BlockKind::Loop { repeat, exits: vec![next], sequence: Some(slot) };
++                self.open_block(pos, kind);
++                self.bind_in_block(name);
++            }
++            Tok::Break | Tok::Continue => {
++                let innermost = self.blocks.iter().rposition(|block| block.kind.is_loop());
++                let Some(at) = innermost else {
++                    return Err(misplaced(pos, "not inside a loop"));
++                };
++                let jump = self.here();
++                let BlockKind::Loop { repeat, exits, .. } = &mut self.blocks[at].kind else {
++                    unreachable!("a loop was looked for");
++                };
++                let op = if lex.tok == Tok::Break {
++                    exits.push(jump);
++                    Op::Jump(0)
++                } else {
++                    *repeat
++                };
++                self.emit(op, pos);
++                lex.advance();
+             }
+             Tok::Fn => {
++                if !self.blocks.is_empty() {
++                    return Err(misplaced(pos, "'fn' statement inside a block"));
++                }
+                 lex.advance();
+                 self.function(lex, pos)?;
+             }
+@@ -411,6 +558,101 @@ impl<'a> Compiler<'a> {
+         }
+     }
+ 
++    /// Index of the next instruction.
++    fn here(&mut self) -> usize {
++        self.scope().function.code.len()
++    }
++
++    /// Binds a global to the value on the stack, which the code starting at
++    /// `from` evaluates.
++    fn rebind_global(&mut self, name: &'a str, from: usize, pos: (u32, u32)) {
++        let global = self.global(name);
++        let to = self.emit(Op::Let(global), pos);
++        self.rebinds.push(Rebind { global, from, to });
++    }
++
++    /// The rest of a `set` statement.
++    fn set(&mut self, lex: &mut Lexer<'a>, pos: (u32, u32)) -> Result<(), SourceError> {
++        let name = new_name(lex, "a name")?;
++        let name_pos = lex.pos();
++        lex.advance();
++        let innermost = self.locals.get(name).and_then(|bindings| bindings.last());
++        let local = innermost.map(|binding| binding.slot);
++        if local.is_none() {
++            let global = self.global(name);
++            self.emit(Op::CheckGlobal(global), name_pos);
++        }
++        let bracket = lex.pos();
++        if lex.eat(Tok::LBracket) {
++            self.expr(lex)?;
++            lex.expect(Tok::RBracket, "']'")?;
++            lex.expect(Tok::Assign, "'='")?;
++            self.expr(lex)?;
++            let op = match local {
++                Some(slot) => Op::SetLocalElement(slot),
++                None => Op::SetGlobalElement(self.global(name)),
++            };
++            self.emit(op, bracket);
++            return Ok(());
++        }
++        lex.expect(Tok::Assign, "'=' or '['")?;
++        let from = self.here();
++        self.expr(lex)?;
++        match local {
++            Some(slot) => {
++                self.emit(Op::SetLocal(slot), pos);
++            }
++            None => self.rebind_global(name, from, pos),
++        }
++        Ok(())
++    }
++
++    fn open_block(&mut self, pos: (u32, u32), kind: BlockKind) {
++        let first_slot = self.scope().live;
++        self.blocks.push(Block { pos, kind, first_slot, names: Vec::new() });
++    }
++
++    /// The local for `name` in the innermost block scope, which gets a binding
++    /// of it if it has none yet.
++    fn bind_in_block(&mut self, name: &'a str) -> u32 {
++        let block = self.blocks.last_mut().expect("a block is open");
++        if let Some(binding) = self.locals.get(name).and_then(|bindings| bindings.last())
++            && binding.slot >= block.first_slot
++        {
++            return binding.slot;
++        }
++        block.names.push(name);
++        self.bind(name)
++    }
++
++    /// Takes away the innermost block, and the names bound in it.
++    fn close_scope(&mut self) -> Block<'a> {
++        let block = self.blocks.pop().expect("a block is open");
++        for name in &block.names {
++            self.unbind(name);
++        }
++        block
++    }
++
++    /// Closes the innermost block at its `end`.
++    fn end_block(&mut self, pos: (u32, u32)) {
++        match self.close_scope().kind {
++            BlockKind::Then { jump } | BlockKind::Else { jump } => self.patch(jump),
++            BlockKind::Loop { repeat, exits, sequence } => {
++                self.emit(repeat, pos);
++                for exit in exits {
++                    self.patch(exit);
++                }
++                if let Some(slot) = sequence {
++                    self.scope().live -= 2;
++                    // Let go of the sequence, so that it can be changed in place.
++                    self.emit(Op::Int(0), pos);
++                    self.emit(Op::SetLocal(slot), pos);
++                }
++            }
++        }
++    }
++
+     /// The rest of an `fn` statement.
+     fn function(&mut self, lex: &mut Lexer<'a>, pos: (u32, u32)) -> Result<(), SourceError> {
+         let name = new_name(lex, "a name")?;
+@@ -724,8 +966,9 @@ impl<'a> Compiler<'a> {
+ }
+ 
+ /// Turns each `Local` of a function's code into `TakeLocal` when no path from
+-/// it reads the same local again before it is set. Jumps only go forward, so
+-/// one backward pass finds what is read later.
++/// it reads the same local again before it is set. Jumps go forward, except for
++/// `Repeat`, which says what may be read after it, so one backward pass finds
++/// what is read later.
+ fn take_last_uses(code: &mut [Op]) {
+     // Bit set of the locals read at or after each instruction. Those from 64
+     // on are not tracked and so never moved.
+@@ -734,9 +977,12 @@ fn take_last_uses(code: &mut [Op]) {
+         let after = read[at + 1];
+         read[at] = match code[at] {
+             Op::Jump(target) => read[target as usize],
+-            Op::JumpIfZero(target) | Op::AndJump(target) | Op::OrJump(target) => {
+-                after | read[target as usize]
+-            }
++            Op::Repeat { locals, .. } => 1u64.checked_shl(locals).map_or(u64::MAX, |bit| bit - 1),
++            Op::JumpIfZero(target)
++            | Op::AndJump(target)
++            | Op::OrJump(target)
++            | Op::ForNext { end: target, .. } => after | read[target as usize],
++            Op::SetLocalElement(slot) if slot < 64 => after | 1 << slot,
+             Op::SetLocal(slot) if slot < 64 => after & !(1 << slot),
+             Op::Local(slot) if slot < 64 => {
+                 let bit = 1 << slot;
+@@ -750,6 +996,48 @@ fn take_last_uses(code: &mut [Op]) {
+     }
+ }
+ 
++/// Turns `Global` into `TakeGlobal` where a statement computes a new value for a
++/// global from its old one, as in `set xs = push(xs, 1)`, and does not read it
++/// again in between. Calls only matter if some function reads the global.
++fn take_rebound_globals(code: &mut [Op], rebinds: &[Rebind], functions: &[Function]) {
++    let in_functions: HashSet<u32> = functions
++        .iter()
++        .flat_map(|function| &function.code)
++        .filter_map(|op| match op {
++            Op::Global(global) => Some(*global),
++            _ => None,
++        })
++        .collect();
++    for &Rebind { global, from, to } in rebinds {
++        let read_by_calls = in_functions.contains(&global);
++        // Whether the old value may be read at or after each instruction. The
++        // jumps of an expression go forward and stay inside it.
++        let mut read = vec![false; to - from + 1];
++        for at in (from..to).rev() {
++            let after = read[at - from + 1];
++            let read_at = |target: u32| read[target as usize - from];
++            read[at - from] = match code[at] {
++                Op::Jump(target) => read_at(target),
++                Op::JumpIfZero(target) | Op::AndJump(target) | Op::OrJump(target) => {
++                    after | read_at(target)
++                }
++                Op::Global(other) if other == global => {
++                    if !after {
++                        code[at] = Op::TakeGlobal(global);
++                    }
++                    true
++                }
++                Op::Call(_) => after | read_by_calls,
++                _ => after,
++            };
++        }
++    }
++}
++
++fn misplaced(pos: (u32, u32), message: &str) -> SourceError {
++    SourceError { pos, message: message.to_string() }
++}
++
+ /// The current token as a name being defined, which built-ins may not be.
+ fn new_name<'a>(lex: &Lexer<'a>, what: &str) -> Result<&'a str, SourceError> {
+     match lex.tok {
+diff --git a/src/lexer.rs b/src/lexer.rs
+index 81c88dd..3abe843 100644
+--- a/src/lexer.rs
++++ b/src/lexer.rs
+@@ -19,6 +19,14 @@ pub enum Tok<'a> {
+     Or,
+     Not,
+     In,
++    Set,
++    While,
++    Do,
++    For,
++    /// The keyword `end`.
++    EndBlock,
++    Break,
++    Continue,
+     Plus,
+     Minus,
+     Star,
+@@ -41,6 +49,7 @@ pub enum Tok<'a> {
+     RBrace,
+     Colon,
+     Comma,
++    /// The end of the line.
+     End,
+     /// Something that is never valid, with the reason why.
+     Bad(&'static str),
+@@ -221,6 +230,13 @@ fn word(text: &str) -> Tok<'_> {
+         "or" => Tok::Or,
+         "not" => Tok::Not,
+         "in" => Tok::In,
++        "set" => Tok::Set,
++        "while" => Tok::While,
++        "do" => Tok::Do,
++        "for" => Tok::For,
++        "end" => Tok::EndBlock,
++        "break" => Tok::Break,
++        "continue" => Tok::Continue,
+         _ => Tok::Name(text),
+     }
+ }
+diff --git a/src/value.rs b/src/value.rs
+index e754a6b..d8df1e4 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -39,8 +39,8 @@ impl From<Text> for Value {
+ 
+ impl From<Vec<Value>> for Value {
+     fn from(items: Vec<Value>) -> Self {
+-        let has_fn = items.iter().any(Value::has_fn);
+-        Value::List(Rc::new(List { items, has_fn }))
++        let fn_count = items.iter().filter(|item| item.has_fn()).count();
++        Value::List(Rc::new(List { items, fn_count }))
+     }
+ }
+ 
+@@ -52,7 +52,7 @@ impl Value {
+     /// Whether the value is or contains a function, and so is not comparable.
+     fn has_fn(&self) -> bool {
+         match self {
+-            Value::List(list) => list.has_fn,
++            Value::List(list) => list.fn_count > 0,
+             Value::Dict(dict) => dict.fn_count > 0,
+             value => value.is_fn(),
+         }
+@@ -62,6 +62,11 @@ impl Value {
+         matches!(self, Value::Int(_) | Value::Str(_))
+     }
+ 
++    /// Whether `for` can go through it.
++    pub fn is_sequence(&self) -> bool {
++        matches!(self, Value::List(_) | Value::Str(_) | Value::Dict(_))
++    }
++
+     /// Writes the value the way `print` does. Lists and dictionaries may nest
+     /// deeper than the native stack allows, so the open ones are kept on an
+     /// explicit stack.
+@@ -154,8 +159,8 @@ fn write_quoted(text: &str, out: &mut impl Write) -> io::Result<()> {
+ #[derive(Debug)]
+ pub struct List {
+     items: Vec<Value>,
+-    /// Whether there is a function in it, at any depth.
+-    has_fn: bool,
++    /// How many of the items are or contain a function.
++    fn_count: usize,
+ }
+ 
+ impl Drop for List {
+@@ -466,7 +471,7 @@ fn concat_lists(mut a: Rc<List>, mut b: Rc<List>) -> Result<Value, &'static str>
+         return Err(LIST_TOO_LONG);
+     }
+     let list = own_list(&mut a, b.items.len());
+-    list.has_fn |= b.has_fn;
++    list.fn_count += b.fn_count;
+     match Rc::get_mut(&mut b) {
+         Some(unshared) => list.items.append(&mut unshared.items),
+         None => list.items.extend_from_slice(&b.items),
+@@ -481,7 +486,7 @@ fn own_list(list: &mut Rc<List>, extra: usize) -> &mut List {
+     if Rc::get_mut(list).is_none() {
+         let mut items = Vec::with_capacity(list.items.len() + extra);
+         items.extend_from_slice(&list.items);
+-        *list = Rc::new(List { items, has_fn: list.has_fn });
++        *list = Rc::new(List { items, fn_count: list.fn_count });
+     }
+     Rc::get_mut(list).expect("just made unshared")
+ }
+@@ -533,7 +538,7 @@ fn equal(a: &Value, b: &Value) -> Result<bool, &'static str> {
+             (Value::List(a), Value::List(b)) => {
+                 if Rc::ptr_eq(a, b) {
+                     // All is equal up to the first function, if any.
+-                    if a.has_fn {
++                    if a.fn_count > 0 {
+                         return Err(TYPE_ERROR);
+                     }
+                     true
+@@ -590,12 +595,7 @@ pub fn index(indexed: &Value, index: &Value) -> Result<Value, &'static str> {
+     if let Value::Dict(dict) = indexed {
+         return dict.get(&Key::new(index)?).cloned().ok_or("key not found");
+     }
+-    let len = length(indexed)?;
+-    let mut at = int(index)?;
+-    if at < 0 {
+-        at += len as i64;
+-    }
+-    let at = usize::try_from(at).ok().filter(|&at| at < len).ok_or("index out of range")?;
++    let at = position(length(indexed)?, index)?;
+     Ok(match indexed {
+         Value::List(list) => list.items[at].clone(),
+         Value::Str(text) => Value::from(text.slice(at, at + 1)),
+@@ -603,6 +603,59 @@ pub fn index(indexed: &Value, index: &Value) -> Result<Value, &'static str> {
+     })
+ }
+ 
++/// Where `index` points in a list or string of length `len`.
++fn position(len: usize, index: &Value) -> Result<usize, &'static str> {
++    let mut at = int(index)?;
++    if at < 0 {
++        at += len as i64;
++    }
++    usize::try_from(at).ok().filter(|&at| at < len).ok_or("index out of range")
++}
++
++/// `set target[index] = value`: changes a list or dictionary in place, or
++/// replaces it by a changed copy if it is shared.
++pub fn set_element(target: &mut Value, index: &Value, value: Value) -> Result<(), &'static str> {
++    match target {
++        Value::List(list) => {
++            let at = position(list.items.len(), index)?;
++            let list = own_list(list, 0);
++            list.fn_count += usize::from(value.has_fn());
++            list.fn_count -= usize::from(list.items[at].has_fn());
++            list.items[at] = value;
++        }
++        Value::Dict(_) => {
++            let (key, mut dict) = (Key::new(index)?, own_dict(target)?);
++            dict.put(key, value);
++            *target = Value::Dict(Rc::new(dict));
++        }
++        _ => return Err(TYPE_ERROR),
++    }
++    Ok(())
++}
++
++/// The element at `cursor` of what a `for` loop goes through; moves the cursor
++/// past it. A cursor starts at 0; what it counts depends on the sequence.
++pub fn next_element(sequence: &Value, cursor: &mut i64) -> Option<Value> {
++    let at = *cursor as usize;
++    let (item, step) = match sequence {
++        Value::List(list) => (list.items.get(at)?.clone(), 1),
++        // Bytes, so that each step takes the same time.
++        Value::Str(text) => {
++            let c = text.text[at..].chars().next()?;
++            (Value::from(Text { text: c.to_string(), len: 1 }), c.len_utf8())
++        }
++        Value::Dict(dict) => {
++            let rest = dict.entries[at..].iter().enumerate();
++            let (skipped, key) =
++                rest.flat_map(|(i, entry)| entry.as_ref().map(|(key, _)| (i, key))).next()?;
++            (key.value(), skipped + 1)
++        }
++        _ => unreachable!("checked by `ForStart`"),
++    };
++    *cursor += step as i64;
++    Some(item)
++}
++
+ /// The length of a list or string.
+ fn length(value: &Value) -> Result<usize, &'static str> {
+     match value {
+@@ -732,7 +785,7 @@ pub fn call_builtin(builtin: Builtin, args: &mut [Value]) -> Result<Value, &'sta
+                 return Err(LIST_TOO_LONG);
+             }
+             let own = own_list(&mut list, 1);
+-            own.has_fn |= value.has_fn();
++            own.fn_count += usize::from(value.has_fn());
+             own.items.push(value.clone());
+             return Ok(Value::List(list));
+         }
+diff --git a/src/vm.rs b/src/vm.rs
+index 833c746..a59b75a 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -223,6 +223,15 @@ pub fn run(program: &Program, out: &mut impl Write) -> Result<(), RunError> {
+                 Some(value) => vm.stack.push(value.clone()),
+                 None => return fail("undefined name"),
+             },
++            Op::TakeGlobal(global) => match &mut globals[global as usize] {
++                Some(value) => vm.stack.push(std::mem::replace(value, Value::Int(0))),
++                None => return fail("undefined name"),
++            },
++            Op::CheckGlobal(global) => {
++                if globals[global as usize].is_none() {
++                    return fail("undefined name");
++                }
++            }
+             Op::Bin(op) => {
+                 let b = vm.pop();
+                 let a = vm.pop();
+@@ -247,6 +256,7 @@ pub fn run(program: &Program, out: &mut impl Write) -> Result<(), RunError> {
+                 _ => return fail(TYPE_ERROR),
+             },
+             Op::Jump(target) => vm.pc = target as usize,
++            Op::Repeat { target, .. } => vm.pc = target as usize,
+             Op::JumpIfZero(target) => match vm.pop() {
+                 Value::Int(0) => vm.pc = target as usize,
+                 Value::Int(_) => {}
+@@ -286,6 +296,42 @@ pub fn run(program: &Program, out: &mut impl Write) -> Result<(), RunError> {
+             }
+             Op::Return => vm.finish_call()?,
+             Op::Let(global) => globals[global as usize] = Some(vm.pop()),
++            Op::SetGlobalElement(global) => {
++                let value = vm.pop();
++                let index = vm.pop();
++                let target = globals[global as usize].as_mut().expect("checked by `CheckGlobal`");
++                if let Err(message) = value::set_element(target, &index, value) {
++                    return fail(message);
++                }
++            }
++            Op::SetLocalElement(slot) => {
++                let value = vm.pop();
++                let index = vm.pop();
++                let target = &mut vm.stack[vm.base + slot as usize];
++                if let Err(message) = value::set_element(target, &index, value) {
++                    return fail(message);
++                }
++            }
++            Op::ForStart(slot) => {
++                let sequence = vm.pop();
++                if !sequence.is_sequence() {
++                    return fail(TYPE_ERROR);
++                }
++                let first = vm.base + slot as usize;
++                vm.stack[first] = sequence;
++                vm.stack[first + 1] = Value::Int(0);
++            }
++            Op::ForNext { slot, end } => {
++                let first = vm.base + slot as usize;
++                let [sequence, Value::Int(cursor), variable] = &mut vm.stack[first..first + 3]
++                else {
++                    unreachable!("`ForStart` sets the cursor");
++                };
++                match value::next_element(sequence, cursor) {
++                    Some(item) => *variable = item,
++                    None => vm.pc = end as usize,
++                }
++            }
+             Op::DefFn { global, function } => {
+                 let name = program.functions[function as usize].name.clone();
+                 let closure = Closure { name, function, captures: Vec::new() };
+diff --git a/tests/cli.rs b/tests/cli.rs
+index 2193427..aee87f0 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -794,3 +794,175 @@ fn bad_usage() {
+         assert!(out.stdout.is_empty());
+     }
+ }
++
++#[test]
++fn block_scopes() {
++    ok(
++        "let x = 1\nif 1 then\n  let x = x + 1\n  set x = x * 10\n  let x = x + 1\n  print x\n\
++         else\n  print 0\nend\nprint x",
++        "21\n1\n",
++    );
++    // Each round has a fresh scope; the loop variable can be rebound.
++    ok(
++        "let t = 5\nfor i in [1, 2] do\n  set t = t + i\n  let t = t * 2\n  let i = i * 100\n\
++         set i = i + t\n  print t, i\nend\nprint t",
++        "12 112\n16 216\n8\n",
++    );
++    ok(
++        "let fs = []\nlet n = 0\nwhile n < 3 do\n  let k = n * 2\n\
++         set fs = push(fs, fn(x) => [x, k, n])\n  set k = 99\n  set n = n + 1\nend\n\
++         print map(fn(f) => f(1), fs)",
++        "[[1, 0, 3], [1, 2, 3], [1, 4, 3]]\n",
++    );
++    fails("if 1 then\n  let a = 1\nend\nprint a", "", "4:7", "undefined name");
++    fails("for a in [1] do\nend\nset a = 1", "", "3:5", "undefined name");
++    fails("if 0 then\n  let a = 1\nelse\n  set a = 1 / 0\nend", "", "4:7", "undefined name");
++    // Named functions do not see block scopes.
++    ok(
++        "let v = 1\nfn f() = v\nif 1 then\n  let v = 2\n  print f(), v\n  set v = 3\n\
++         print f(), v\nend\nset v = 4\nprint f()",
++        "1 2\n1 3\n4\n",
++    );
++    fails("fn f() = v\nif 1 then\n  let v = 2\n  print f()\nend", "", "1:10", "undefined name");
++    ok(
++        "if 1 then\n  let a = [1]\n  if 1 then\n    set a[0] = a\n    let a = 7\n  end\n\
++         print a, let a = 3 in a\n  print a\nend",
++        "[[1]] 3\n[[1]]\n",
++    );
++}
++
++#[test]
++fn loops() {
++    ok(
++        "for c in \"aé😀\" do\n  print c, len(c)\nend\nfor x in [] do\n  print x\nend\n\
++         for x in \"\" do\nend",
++        "a 1\né 1\n😀 1\n",
++    );
++    ok(
++        "let d = remove({1: 2, \"b\": 3, 4: 5}, \"b\")\nfor k in d do\n  set d[k + 10] = 0\n\
++         print k\nend\nprint d",
++        "1\n4\n{1: 2, 4: 5, 11: 0, 14: 0}\n",
++    );
++    ok(
++        "let xs = [1, 2, 3]\nfor x in xs do\n  set xs[x - 1] = x * x\n  set xs = push(xs, x)\n\
++         end\nprint xs",
++        "[1, 4, 9, 1, 2, 3]\n",
++    );
++    ok(
++        "for i in range(0, 4) do\n  for j in range(0, 9) do\n    if j == i then\n      break\n\
++         end\n    if j % 2 then\n      continue\n    end\n    print i, j\n  end\n\
++         if i == 2 then\n    break\n  end\nend",
++        "1 0\n2 0\n",
++    );
++    ok(
++        "let n = 0\nwhile n < 5 do\n  set n = n + 1\n  if n == 2 then\n    continue\n  else\n\
++         if n == 4 then\n      break\n    end\n  end\n  print n\nend # done",
++        "1\n3\n",
++    );
++    fails("while [] do\nend", "", "1:1", "type error");
++    fails("if 1 then\n  if \"\" then\n  end\nend", "", "2:3", "type error");
++    fails("  for x in 3 do\n  end", "", "1:3", "type error");
++    fails("for x in abs do\nend", "", "1:1", "type error");
++}
++
++#[test]
++fn set_statement() {
++    ok(
++        "let a = [1, 2]\nlet b = a\nset a[0] = 9\nset a[-1] = a\nprint a, b",
++        "[9, [9, 2]] [1, 2]\n",
++    );
++    ok(
++        "let d = {1: 1}\nlet e = d\nset d[1] = d\nset d[\"x\"] = 2\nprint d, e",
++        "{1: {1: 1}, \"x\": 2} {1: 1}\n",
++    );
++    // The old value is read twice, in one branch, or by a called function.
++    ok(
++        "let a = [1]\nset a = a + a\nset a = if len(a) > 5 then a else push(a, a)\nprint a",
++        "[1, 1, [1, 1]]\n",
++    );
++    ok("let a = [1]\nfn f() = a\nset a = push(a, f())\nprint a", "[1, [1]]\n");
++    ok("let a = [1]\nset a = [a, len(a)] + (let a = 4 in [a])\nprint a", "[[1], 1, 4]\n");
++    // Whether a list has functions in it stays known.
++    ok("let a = [abs, 1]\nset a[0] = 2\nlet b = a\nprint a == b", "1\n");
++    fails("let a = [1]\nset a[0] = [min]\nlet b = a\nprint a == b", "", "4:9", "type error");
++
++    fails("set q[1 / 0] = 1", "", "1:5", "undefined name");
++    fails("set q = 1 / 0", "", "1:5", "undefined name");
++    fails("set len[0] = 1", "", "1:5", "built-in");
++    fails("let a = [1]\nset a[\"x\"] = 1 / 0", "", "2:16", "division");
++    fails("let a = [1]\nset a [\"x\"] = 1", "", "2:7", "type error");
++    fails("let a = [1]\nset a[1] = 1", "", "2:6", "out of range");
++    fails("let a = {}\nset a[[]] = 1", "", "2:6", "type error");
++    fails("let a = \"abc\"\nset a[0] = \"x\"", "", "2:6", "type error");
++    fails("fn f() = 1\nset f[0] = 1", "", "2:6", "type error");
++}
++
++#[test]
++fn block_syntax() {
++    for (line, col) in [
++        ("if 1 then print 2", 11),
++        ("if 1 then x else y", 11),
++        ("if 1 do", 6),
++        ("if 1", 5),
++        ("while 1 then", 9),
++        ("while do", 7),
++        ("for 1 in x do", 5),
++        ("for abs in x do", 5),
++        ("for x = 3 do", 7),
++        ("for x in y then", 12),
++        ("for x in y do 1", 15),
++        ("set 3 = 1", 5),
++        ("set x 3", 7),
++        ("set x[0][1] = 3", 9),
++        ("set x[] = 3", 7),
++        ("set x[0]", 9),
++        ("let do = 3", 5),
++        ("print end", 7),
++        ("end 1", 1),
++        ("else 1", 1),
++        ("break 1", 1),
++        ("continue", 1),
++        ("do", 1),
++        ("then", 1),
++        ("x = 1", 1),
++    ] {
++        syntax(line, col);
++    }
++    for (source, pos) in [
++        ("if 1 then\nelse\n else\nend", "3:2"),
++        ("if 1 then\nwhile 1 do\n else\nend\nend", "3:2"),
++        ("while 1 do\n else\nend", "2:2"),
++        ("if 1 then\n fn f() = )\nend", "2:2"),
++        ("if 1 then\nend\nend", "3:1"),
++        ("while 1 do\nend\nbreak", "3:1"),
++        ("while 1 do\n break 1\nend", "2:8"),
++        ("while 1 do\n end end", "2:6"),
++        ("print 1\nwhile 1 do\n if 1 then\n else\n", "3:2"),
++        ("while 1 do\n if 1 then\n end\n", "1:1"),
++        ("while 1 do\nprint )", "2:7"),
++    ] {
++        fails(source, "", pos, "");
++    }
++    ok("if if 1 then 0 else 1 then # a\nelse # b\nprint 2 # c\nend # d", "2\n");
++}
++
++/// Changing a list, dictionary or string step by step takes linear time.
++#[test]
++fn long_loops() {
++    ok(
++        "let xs = []\nlet d = {}\nlet s = \"\"\nfn sq(x) = x * x\nfor i in range(0, 300000) do\n\
++         set xs = push(xs, sq(i))\n  set xs[i] = xs[i] + 1\n  set d[i] = i\n  set s = s + \"é\"\n\
++         end\nprint len(xs), len(d), len(s), xs[-1]",
++        "300000 300000 300000 89999400002\n",
++    );
++    ok(
++        "if 1 then\n  let xs = range(0, 300000)\n  for x in xs do\n    break\n  end\n  let i = 0\n\
++         while i < 300000 do\n    set xs[i] = xs[i] * 2\n    set xs = xs + []\n    set i = i + 1\n\
++         end\n  print fold(fn(a, b) => a + b, 0, xs)\nend",
++        "89999700000\n",
++    );
++    // More locals than are tracked one by one.
++    let n = 5000;
++    let (open, close) = ("for i in [1] do\nlet a = i\n".repeat(n), "\nend".repeat(n));
++    ok(&format!("{open}print a{close}"), "1\n");
++}

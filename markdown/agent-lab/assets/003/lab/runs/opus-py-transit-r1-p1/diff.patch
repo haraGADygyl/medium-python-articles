@@ -1,0 +1,669 @@
+ main.py               | 415 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/test_transit.py | 232 ++++++++++++++++++++++++++++
+ 2 files changed, 646 insertions(+), 1 deletion(-)
+
+diff --git a/main.py b/main.py
+index fb3d081..4ed2bbf 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,421 @@
++"""transit: fastest routes through a network of timed, one-way links.
++
++File contents, stop IDs and names are handled as bytes throughout: the format only treats
++ASCII characters specially, and bytes compare in exactly the order README.md asks for.
++"""
++
++import gc
++import os
++import re
+ import sys
++from collections.abc import Callable, Iterable
++from dataclasses import dataclass, field
++from heapq import heappop, heappush
++from typing import NoReturn
++
++USAGE = (
++    "usage: transit route FILE FROM TO [--avoid STOP]..."
++    " | transit reach FILE FROM MINUTES"
++    " | transit batch FILE QUERIES [--avoid STOP]..."
++)
++POSITIONALS = {"route": 3, "reach": 3, "batch": 2}
++MAX_LINK_MINUTES = 10**12
++MAX_BUDGET = 2**63 - 1
++
++EXIT_OK = 0
++EXIT_BAD_FILE = 1
++EXIT_BAD_ARGUMENT = 2
++EXIT_NO_ROUTE = 3
++
++is_stop_id = re.compile(rb"[A-Za-z0-9_-]+").fullmatch
++find_fields = re.compile(rb"[^ \t]+").findall
++
++
++class TransitError(Exception):
++    def __init__(self, message: str, code: int) -> None:
++        super().__init__(message)
++        self.code = code
++
++
++# --- Arguments -----------------------------------------------------------------------------
++
++
++@dataclass
++class Arguments:
++    command: str
++    positionals: list[str]
++    avoid: list[str]
++    budget: int = 0
++
++
++def parse_number(digits: bytes, maximum: int) -> int | None:
++    """The value of a string of digits 0-9, or None if it is malformed or above `maximum`."""
++    if not digits.isdigit():  # for bytes this means ASCII digits only, and at least one
++        return None
++    if len(digits) > 12:
++        # int() refuses extremely long strings, so settle those by length.
++        digits = digits.lstrip(b"0") or b"0"
++        if len(digits) > len(str(maximum)):
++            return None
++    value = int(digits)
++    return value if value <= maximum else None
++
++
++def parse_arguments(argv: list[str]) -> Arguments:
++    def fail(problem: str) -> NoReturn:
++        raise TransitError(f"{USAGE} ({problem})", EXIT_BAD_ARGUMENT)
++
++    if not argv:
++        fail("missing command")
++    command = argv[0]
++    if command not in POSITIONALS:
++        fail(f"unknown command {command!a}")
++
++    args = Arguments(command, [], [])
++    rest = iter(argv[1:])
++    for arg in rest:
++        if arg == "--avoid" and command != "reach":
++            # The value is taken as is: an ID may itself start with "--".
++            value = next(rest, None)
++            if value is None:
++                fail("--avoid needs a value")
++            args.avoid.append(value)
++        elif arg.startswith("--"):
++            fail(f"unexpected option {arg!a}")
++        else:
++            args.positionals.append(arg)
++
++    if len(args.positionals) != POSITIONALS[command]:
++        fail(f"{command} takes {POSITIONALS[command]} arguments")
++    if command == "reach":
++        budget = parse_number(os.fsencode(args.positionals[2]), MAX_BUDGET)
++        if budget is None:
++            fail(f"MINUTES must be a whole number from 0 to {MAX_BUDGET}")
++        args.budget = budget
++    return args
++
++
++# --- Files ---------------------------------------------------------------------------------
++
++
++@dataclass
++class TextFile:
++    lines: list[bytes]
++    split_fields: Callable[[bytes], list[bytes]]
++    bad_utf8_line: int | None  # earliest line that is not valid UTF-8
++
++
++def read_text(path: str) -> TextFile:
++    try:
++        with open(path, "rb") as file:
++            data = file.read()
++    except OSError as error:
++        reason = error.strerror or "read error"
++        raise TransitError(f"error: cannot read {path!a}: {reason}", EXIT_BAD_FILE) from error
++
++    bad_utf8_line = None
++    try:
++        data.decode("utf-8")
++    except UnicodeDecodeError as error:
++        bad_utf8_line = data.count(b"\n", 0, error.start) + 1
++
++    data = data.replace(b"\r\n", b"\n").removesuffix(b"\r")
++    # bytes.split() is the fastest splitter, but it also splits at these three characters,
++    # which are ordinary text here.
++    has_other_space = any(char in data for char in (b"\r", b"\v", b"\f"))
++    return TextFile(
++        data.split(b"\n"),
++        find_fields if has_other_space else bytes.split,
++        bad_utf8_line,
++    )
++
++
++@dataclass
++class Network:
++    index: dict[bytes, int] = field(default_factory=dict)  # stop ID -> stop number
++    ids: list[bytes] = field(default_factory=list)
++    names: list[bytes] = field(default_factory=list)
++    # Links as parallel lists, closed ones included.
++    sources: list[int] = field(default_factory=list)
++    targets: list[int] = field(default_factory=list)
++    minutes: list[int] = field(default_factory=list)
++    closed: set[tuple[int, int]] = field(default_factory=set)
++
++
++def add_stop(network: Network, fields: list[bytes]) -> str | None:
++    """Declares a stop, or returns what is wrong with the line."""
++    if len(fields) < 2:
++        return "stop needs an ID"
++    stop_id = fields[1]
++    if not is_stop_id(stop_id):
++        return "invalid stop ID"
++    if stop_id in network.index:
++        return f"stop {stop_id.decode()} is already declared"
++    network.index[stop_id] = len(network.ids)
++    network.ids.append(stop_id)
++    network.names.append(b" ".join(fields[2:]))
++    return None
++
++
++def add_connection(network: Network, fields: list[bytes]) -> str | None:
++    """Applies a link, both or close line, or returns what is wrong with it."""
++    directive = fields[0]
++    if directive == b"link" or directive == b"both":
++        if len(fields) != 4:
++            return f"{directive.decode()} needs FROM, TO and MINUTES"
++    elif directive == b"close":
++        if len(fields) != 3:
++            return "close needs FROM and TO"
++    else:
++        return "unknown directive"
++
++    source = network.index.get(fields[1])
++    target = network.index.get(fields[2])
++    if source is None or target is None:
++        return "undeclared stop"
++    if source == target:
++        return "FROM and TO must be different stops"
++    if directive == b"close":
++        network.closed.add((source, target))
++        return None
++
++    minutes = parse_number(fields[3], MAX_LINK_MINUTES)
++    if not minutes:
++        return f"MINUTES must be a whole number from 1 to {MAX_LINK_MINUTES}"
++    network.sources.append(source)
++    network.targets.append(target)
++    network.minutes.append(minutes)
++    if directive == b"both":
++        network.sources.append(target)
++        network.targets.append(source)
++        network.minutes.append(minutes)
++    return None
++
++
++def load_network(path: str) -> Network:
++    text = read_text(path)
++    split_fields = text.split_fields
++    network = Network()
++    problems: list[tuple[int, str]] = []
++    if text.bad_utf8_line is not None:
++        problems.append((text.bad_utf8_line, "not valid UTF-8"))
++
++    # Stops may be declared after the lines that use them, so declare all of them first, even
++    # those after a faulty line: whether an earlier line is at fault can depend on them.
++    others: list[tuple[int, list[bytes]]] = []
++    for number, line in enumerate(text.lines, 1):
++        fields = split_fields(line)
++        if not fields or fields[0].startswith(b"#"):
++            continue
++        if fields[0] == b"stop":
++            problem = add_stop(network, fields)
++            if problem:
++                problems.append((number, problem))
++        else:
++            others.append((number, fields))
++
++    for number, fields in others:
++        problem = add_connection(network, fields)
++        if problem:
++            problems.append((number, problem))
++            break
++
++    if problems:
++        number, problem = min(problems)
++        raise TransitError(f"error: line {number}: {problem}", EXIT_BAD_FILE)
++    return network
++
++
++def load_queries(path: str, network: Network) -> list[tuple[int, int]]:
++    text = read_text(path)
++    queries = []
++    for number, line in enumerate(text.lines, 1):
++        fields = text.split_fields(line)
++        if number == text.bad_utf8_line:
++            problem = "not valid UTF-8"
++        elif not fields or fields[0].startswith(b"#"):
++            continue
++        elif len(fields) != 2:
++            problem = "a query needs FROM and TO"
++        else:
++            source = network.index.get(fields[0])
++            target = network.index.get(fields[1])
++            if source is not None and target is not None:
++                queries.append((source, target))
++                continue
++            problem = "undeclared stop"
++        raise TransitError(f"error: queries line {number}: {problem}", EXIT_BAD_FILE)
++    return queries
++
++
++# --- Search --------------------------------------------------------------------------------
++
++
++class Graph:
++    """The open links, followed forwards or (with `backwards`) from target to source.
++
++    A distance is one integer holding minutes, then links, then zeros, with `bits` bits for
++    each of the last two. Comparing distances therefore compares minutes first and links
++    second, adding them adds both, and the zeros leave room for a stop number in the heap.
++    """
++
++    def __init__(self, network: Network, backwards: bool = False) -> None:
++        count = len(network.ids)
++        self.ids = network.ids
++        self.bits = bits = count.bit_length()
++        self.links: list[list[tuple[int, int]]] = [[] for _ in range(count)]
++        one_link = 1 << bits
++        shift = 2 * bits
++        links = self.links
++        closed = network.closed
++        for source, target, minutes in zip(network.sources, network.targets, network.minutes):
++            if closed and (source, target) in closed:
++                continue
++            length = minutes << shift | one_link
++            if backwards:
++                links[target].append((source, length))
++            else:
++                links[source].append((target, length))
++
++    def unpack(self, distance: int) -> tuple[int, int]:
++        """The minutes and links of a distance."""
++        links = distance >> self.bits
++        return links >> self.bits, links & ((1 << self.bits) - 1)
++
++    def search(
++        self,
++        start: int,
++        avoid: set[int],
++        goals: Iterable[int] | None = None,
++        budget: int | None = None,
++    ) -> tuple[dict[int, int], dict[int, int]]:
++        """Dijkstra's algorithm from `start`, never passing through a stop in `avoid`.
++
++        Returns the distance of each stop reached, and for each the neighbour before it on
++        its best route; if several are equally good, the one with the smallest ID. Stops
++        early once every goal is settled; distances of farther stops are then provisional.
++        Only stops within `budget` minutes are returned, if given.
++        """
++        ids = self.ids
++        links = self.links
++        mask = (1 << self.bits) - 1
++        limit = None if budget is None else (budget + 1) << (2 * self.bits)
++        remaining = None if goals is None else set(goals)
++        distances = {start: 0}
++        previous: dict[int, int] = {}
++        heap = [start]
++        while heap:
++            entry = heappop(heap)
++            stop = entry & mask
++            distance = entry ^ stop
++            if distances[stop] != distance:
++                continue  # a shorter way was found after this entry was queued
++            if remaining is not None and stop in remaining:
++                remaining.remove(stop)
++                if not remaining:
++                    break
++            if stop in avoid and stop != start:
++                continue
++            for neighbour, length in links[stop]:
++                length += distance
++                if limit is not None and length >= limit:
++                    continue
++                known = distances.get(neighbour)
++                if known is None or length < known:
++                    distances[neighbour] = length
++                    previous[neighbour] = stop
++                    heappush(heap, length | neighbour)
++                elif length == known and ids[stop] < ids[previous[neighbour]]:
++                    previous[neighbour] = stop
++        return distances, previous
++
++
++# --- Commands ------------------------------------------------------------------------------
++
++
++def route(network: Network, start: int, goal: int, avoid: set[int]) -> tuple[bytes, int]:
++    # Searching backwards from the goal gives every stop its best next stop, so following
++    # those from the start yields the smallest sequence as compared from the start.
++    graph = Graph(network, backwards=True)
++    distances, following = graph.search(goal, avoid, goals=[start])
++    if start not in distances:
++        return b"no route\n", EXIT_NO_ROUTE
++    stops = [start]
++    while stops[-1] != goal:
++        stops.append(following[stops[-1]])
++    minutes, links = graph.unpack(distances[start])
++    sequence = b" -> ".join(network.ids[stop] for stop in stops)
++    return b"route: %b\nminutes: %d\nlinks: %d\n" % (sequence, minutes, links), EXIT_OK
++
++
++def reach(network: Network, start: int, budget: int) -> bytes:
++    graph = Graph(network)
++    distances, _ = graph.search(start, set(), budget=budget)
++    rows = sorted(
++        (graph.unpack(distance)[0], network.ids[stop], network.names[stop])
++        for stop, distance in distances.items()
++    )
++    return b"".join(b"%d %b %b\n" % row if row[2] else b"%d %b\n" % row[:2] for row in rows)
++
++
++def batch(network: Network, queries: list[tuple[int, int]], avoid: set[int]) -> bytes:
++    # One search answers every query that shares an end, so search from whichever end has
++    # fewer different stops. Minutes and links are the same in both directions.
++    backwards = len({target for _, target in queries}) < len({source for source, _ in queries})
++    goals: dict[int, set[int]] = {}
++    for source, target in queries:
++        start, goal = (target, source) if backwards else (source, target)
++        goals.setdefault(start, set()).add(goal)
++
++    graph = Graph(network, backwards)
++    answers: dict[tuple[int, int], bytes] = {}
++    for start, wanted in goals.items():
++        distances, _ = graph.search(start, avoid, goals=wanted)
++        for goal in wanted:
++            distance = distances.get(goal)
++            answer = b"-" if distance is None else b"%d %d" % graph.unpack(distance)
++            answers[(goal, start) if backwards else (start, goal)] = answer
++
++    ids = network.ids
++    return b"".join(
++        b"%b %b %b\n" % (ids[query[0]], ids[query[1]], answers[query]) for query in queries
++    )
++
++
++def run(argv: list[str]) -> tuple[bytes, int]:
++    """Runs one command and returns its standard output and exit code."""
++    args = parse_arguments(argv)
++    network = load_network(args.positionals[0])
++
++    def find_stop(argument: str) -> int:
++        stop = network.index.get(os.fsencode(argument))
++        if stop is None:
++            raise TransitError(f"error: unknown stop {argument!a}", EXIT_BAD_ARGUMENT)
++        return stop
++
++    if args.command == "reach":
++        return reach(network, find_stop(args.positionals[1]), args.budget), EXIT_OK
++    if args.command == "route":
++        start = find_stop(args.positionals[1])
++        goal = find_stop(args.positionals[2])
++        return route(network, start, goal, set(map(find_stop, args.avoid)))
++    avoid = set(map(find_stop, args.avoid))
++    queries = load_queries(args.positionals[1], network)
++    return batch(network, queries, avoid), EXIT_OK
+ 
+ 
+ def main() -> None:
+-    sys.exit("not implemented yet")
++    # A run only builds up data that has no reference cycles; on large networks the garbage
++    # collector would spend seconds re-scanning it for nothing.
++    gc.disable()
++    try:
++        output, code = run(sys.argv[1:])
++    except TransitError as error:
++        print(error, file=sys.stderr)
++        sys.exit(error.code)
++    sys.stdout.buffer.write(output)
++    sys.stdout.buffer.flush()
++    sys.exit(code)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+new file mode 100644
+index 0000000..e3e6c46
+--- /dev/null
++++ b/tests/test_transit.py
+@@ -0,0 +1,232 @@
++"""Run with: python3 -m unittest discover tests"""
++
++import json
++import random
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++
++import main as transit  # noqa: E402
++
++DEMO = (
++    "# demo network\nstop S Central Square\nstop A\nstop B\nstop T Town Hall\n"
++    "both S A 5\nlink A T 20\nlink S B 10\nlink B T 15\n"
++)
++NO_BREAK_SPACE = chr(0xA0)
++ARABIC_THREE = chr(0x663)
++BYTE_ORDER_MARK = chr(0xFEFF)
++
++
++class TransitTest(unittest.TestCase):
++    def setUp(self):
++        folder = tempfile.TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.folder = Path(folder.name)
++
++    def write(self, name, content):
++        data = content if isinstance(content, bytes) else content.encode()
++        (self.folder / name).write_bytes(data)
++
++    def run_args(self, *args):
++        """In-process run; files n and q are found in the temporary folder."""
++        args = [str(self.folder / a) if a in ("n", "q", "missing") else a for a in args]
++        try:
++            output, code = transit.run(args)
++        except transit.TransitError as error:
++            self.assertNotIn("\n", str(error))
++            return str(error), error.code
++        return output.decode(), code
++
++    def check_error(self, prefix, code, *args):
++        message, actual = self.run_args(*args)
++        self.assertTrue(message.startswith(prefix), message)
++        self.assertEqual(actual, code)
++
++    def test_examples(self):
++        for path in sorted((ROOT / "examples").glob("*.json")):
++            case = json.loads(path.read_text())
++            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as folder:
++                for name, content in case["files"].items():
++                    (Path(folder) / name).write_bytes(content.encode())
++                result = subprocess.run(
++                    [sys.executable, str(ROOT / "main.py"), *case["args"]],
++                    cwd=folder,
++                    capture_output=True,
++                    input=(case["stdin"] or "").encode(),
++                )
++                self.assertEqual(result.stdout.decode(), case["stdout"])
++                self.assertEqual(result.returncode, case["exit"])
++                stderr = result.stderr.decode()
++                self.assertTrue(stderr.startswith(case["stderr_prefix"] or ""), stderr)
++                self.assertEqual(stderr.count("\n"), 1 if case["stderr_prefix"] else 0)
++
++    def test_network_errors(self):
++        cases = [
++            ("stop", 1),
++            ("stop " + chr(0xE9), 1),
++            ("stop a.b", 1),
++            ("stop A\nstop A x", 2),
++            ("Stop A", 1),
++            (BYTE_ORDER_MARK + "stop A", 1),
++            ("stop A\n\n#\nhop", 4),
++            (f"stop A{NO_BREAK_SPACE}x", 1),
++            ("stop A\fx", 1),
++            ("stop A\r\r\n", 1),
++            ("stop A\r\v", 1),
++            ("stop A\nlink A A 1", 2),
++            ("stop A\nclose A A", 2),
++            ("stop A\nboth A A 1", 2),
++            ("stop A\nclose A X", 2),
++            ("stop A\nstop B\nclose A B 1", 3),
++            ("link A B 1\nstop A", 1),
++            # B is declared after the first real problem, so line 1 is fine.
++            ("link A B 1\nhop\nstop A\nstop B", 2),
++            ("link A B 1\nstop A\nstop A\nstop B", 3),
++            (b"stop A\n# \xff\nhop", 2),
++            (b"hop\nstop A \xff", 1),
++        ]
++        bad_minutes = ["", "1 2", "0", "000", "+1", "-1", "1.0", "1_0", ARABIC_THREE, "x"]
++        for minutes in [*bad_minutes, "1000000000001", "9" * 5000]:
++            cases.append((f"stop A\nstop B\nlink A B {minutes}", 3))
++        for content, line in cases:
++            with self.subTest(content[:60]):
++                self.write("n", content)
++                self.check_error(f"error: line {line}: ", 1, "route", "n", "zz", "zz")
++
++    def test_file_syntax(self):
++        name = f"x #\v y{NO_BREAK_SPACE}"
++        self.write(
++            "n",
++            f"\t stop  A  {name.replace(' ', ' \t ')}\r\n  # c\r\nstop B z\r\r\n"
++            "link A B 0001000000000000\r",
++        )
++        self.assertEqual(
++            self.run_args("reach", "n", "A", "1000000000000"),
++            (f"0 A {name}\n1000000000000 B z\r\n", 0),
++        )
++        self.write("n", "stop A\nstop B\nlink A B " + "0" * 5000 + "7")
++        self.assertEqual(
++            self.run_args("reach", "n", "A", "0" * 5000 + "7"), ("0 A\n7 B\n", 0)
++        )
++
++    def test_close(self):
++        self.write("n", "close A B\nstop A\nstop B\nboth A B 1\nlink A B 2")
++        self.assertEqual(self.run_args("route", "n", "A", "B"), ("no route\n", 3))
++        self.assertEqual(self.run_args("route", "n", "B", "A")[1], 0)
++
++    def test_usage(self):
++        for args in [
++            (),
++            ("x",),
++            ("--avoid", "A", "route", "n", "S", "T"),
++            ("route", "n", "S"),
++            ("route", "n", "S", "T", "A"),
++            ("route", "n", "S", "T", "--avoid"),
++            ("route", "n", "S", "T", "--avoid=A"),
++            ("route", "n", "S", "T", "--"),
++            ("reach", "n", "S", "5", "--avoid", "A"),
++            ("reach", "n", "S"),
++            ("reach", "n", "S", ""),
++            ("reach", "n", "S", "-1"),
++            ("reach", "n", "S", ARABIC_THREE),
++            ("reach", "n", "S", "9223372036854775808"),
++            ("reach", "n", "S", "9" * 5000),
++            ("batch", "n"),
++            ("batch", "n", "q", "q"),
++        ]:
++            with self.subTest(args):
++                self.check_error("usage: ", 2, *args)
++
++    def test_order_of_checks(self):
++        self.write("n", DEMO)
++        unknown = "error: unknown stop "
++        self.check_error("error: ", 1, "route", "missing", "Q", "Q")
++        self.check_error("error: ", 1, "route", str(self.folder), "Q", "Q")
++        self.check_error(unknown, 2, "batch", "n", "missing", "--avoid", "Q")
++        self.check_error(unknown, 2, "route", "n", "S", "T", "--avoid", "a\nb")
++        self.check_error(unknown, 2, "route", "n", "S", "T", "--avoid", "--avoid")
++        self.check_error("error: ", 1, "batch", "n", "missing")
++        for content, line in [("S", 1), ("\n#\nS T A", 3), ("S T\nS s", 2), (b"S T\n#\xff", 2)]:
++            self.write("q", content)
++            self.check_error(f"error: queries line {line}: ", 1, "batch", "n", "q")
++
++    def test_options_and_limits(self):
++        self.write("n", "stop --x\nstop -y\nstop z\nlink --x -y 1\nlink -y z 1\n")
++        self.assertEqual(
++            self.run_args("route", "--avoid", "--x", "n", "-y", "z"),
++            ("route: -y -> z\nminutes: 1\nlinks: 1\n", 0),
++        )
++        self.assertEqual(self.run_args("reach", "n", "z", "9223372036854775807"), ("0 z\n", 0))
++        self.write("q", "# none\n")
++        self.assertEqual(self.run_args("batch", "n", "q"), ("", 0))
++
++    def test_against_enumeration(self):
++        rng = random.Random(1)
++        pool = ["A", "AB", "a", "B", "S9", "S10", "_", "-", "0"]
++        for _ in range(400):
++            ids = rng.sample(pool, rng.randint(2, 7))
++            links, closed, lines = [], set(), [f"stop {i}" for i in ids]
++            for _ in range(rng.randint(0, 18)):
++                a, b = rng.sample(ids, 2)
++                minutes = rng.randint(1, 4)
++                kind = rng.choice(["link", "link", "both", "close"])
++                if kind == "close":
++                    closed.add((a, b))
++                    lines.append(f"close {a} {b}")
++                    continue
++                lines.append(f"{kind} {a} {b} {minutes}")
++                links.append((a, b, minutes))
++                if kind == "both":
++                    links.append((b, a, minutes))
++            links = [link for link in links if link[:2] not in closed]
++            rng.shuffle(lines)
++            self.write("n", "\n".join(lines))
++            avoid = rng.choices(ids, k=rng.randint(0, 2))
++            flags = [x for stop in avoid for x in ("--avoid", stop)]
++
++            def best(start, goal, avoid):
++                found = []
++
++                def walk(path, total):
++                    if path[-1] == goal:
++                        found.append((total, len(path) - 1, path))
++                    elif len(path) == 1 or path[-1] not in avoid:
++                        for a, b, minutes in links:
++                            if a == path[-1] and b not in path:
++                                walk([*path, b], total + minutes)
++
++                walk([start], 0)
++                return min(found, default=None)
++
++            queries = rng.choices([(a, b) for a in ids for b in ids], k=8)
++            expected = ""
++            for a, b in queries:
++                answer = best(a, b, avoid)
++                if answer:
++                    minutes, count, path = answer
++                    expected += f"{a} {b} {minutes} {count}\n"
++                    text = f"route: {' -> '.join(path)}\nminutes: {minutes}\nlinks: {count}\n"
++                    result = (text, 0)
++                else:
++                    expected += f"{a} {b} -\n"
++                    result = ("no route\n", 3)
++                self.assertEqual(self.run_args("route", "n", a, b, *flags), result)
++            self.write("q", "\n".join(f"{a}\t{b}" for a, b in queries))
++            self.assertEqual(self.run_args("batch", *flags, "n", "q"), (expected, 0))
++
++            budget = rng.randint(0, 9)
++            routes = [(best(ids[0], stop, []), stop) for stop in ids]
++            rows = sorted((r[0], stop) for r, stop in routes if r and r[0] <= budget)
++            self.assertEqual(
++                self.run_args("reach", "n", ids[0], str(budget)),
++                ("".join(f"{minutes} {stop}\n" for minutes, stop in rows), 0),
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()

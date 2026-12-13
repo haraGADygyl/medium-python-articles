@@ -1,0 +1,1026 @@
+ alternatives.py       | 295 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ deadlines.py          | 101 +++++++++++++++++
+ main.py               | 201 ++++++++++++++++++++++++----------
+ search.py             |  31 ++++--
+ tests/test_transit.py | 168 ++++++++++++++++++++++++++++
+ via.py                |  58 ++++++++++
+ 6 files changed, 788 insertions(+), 66 deletions(-)
+
+diff --git a/alternatives.py b/alternatives.py
+new file mode 100644
+index 0000000..f8dbd82
+--- /dev/null
++++ b/alternatives.py
+@@ -0,0 +1,295 @@
++"""The best routes that never visit a stop twice.
++
++A route here is its stop sequence and label sequence. The routes are found best
++first by splitting them into sets: those that begin with a given prefix and do
++not continue with certain steps. The best walk of a set that stays off the
++prefix's stops bounds the set from below. If that walk repeats no stop it is
++the best route of the set; either way the rest of the set splits, by where a
++route first leaves the walk, into smaller sets of the same kind.
++
++The walk is found by A*, guided by the costs to the target without waiting and,
++where routes wait, by the latest times that still meet a few deadlines.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterator, Set
++from heapq import heappop, heappush
++
++from deadlines import Deadlines
++from network import Network
++from search import MINUTE_SHIFT, TRANSFER, Route, build_graph, cost_to_go, shortest
++
++_NO_LABEL = -1  # the start of a route: no link yet, so no transfer
++_WEIGHT_MASK = (1 << MINUTE_SHIFT) - 1  # transfers and links of a cost
++
++# (next stop, label of the link taken there)
++Step = tuple[int, int]
++# Per stop: the (minutes, period, offset) of the links behind each step.
++Graph = list[dict[Step, list[tuple[int, int, int]]]]
++
++
++class Walk:
++    """A route from the source, as its last step and the walk before it.
++
++    Walks are ordered by stop sequence, then by label sequence.
++    """
++
++    __slots__ = (
++        "before",
++        "jump",
++        "stop",
++        "rank",
++        "label",
++        "length",
++        "time",
++        "weight",
++        "idle",
++    )
++
++    def __init__(
++        self,
++        before: Walk | None,
++        stop: int,
++        rank: int,
++        label: int,
++        time: int,
++        weight: int,
++        idle: int,
++    ) -> None:
++        self.before = before
++        self.stop = stop
++        self.rank = rank  # of the stop's ID in ASCII order
++        self.label = label
++        self.length: int = 0 if before is None else before.length + 1
++        # A shortcut far back, for finding where two walks part.
++        self.jump: Walk = self
++        if before is not None:
++            near, far = before.jump, before.jump.jump
++            even = before.length - near.length == near.length - far.length
++            self.jump = far if even else before
++        self.time = time  # of arrival
++        self.weight = weight  # transfers and links, as in a cost
++        self.idle = idle  # minutes spent waiting so far
++
++    def cost(self) -> int:
++        return (self.time << MINUTE_SHIFT) + self.weight
++
++    def __lt__(self, other: Walk) -> bool:
++        a, b = self._back(other.length), other._back(self.length)
++        # Skip back to just after the last part the two share. Walks of one
++        # length have jumps of one length.
++        p, q = a.before, b.before
++        while p is not q and p is not None and q is not None:
++            if a.jump is not b.jump:
++                a, b = a.jump, b.jump
++            else:
++                a, b = p, q
++            p, q = a.before, b.before
++        stops = a.rank - b.rank
++        labels = a.label - b.label
++        if not stops and a is not b:
++            # The same stops by other labels: a later stop may still differ.
++            a, b = self._back(other.length), other._back(self.length)
++            while a is not b and a.before and b.before:
++                stops = a.rank - b.rank or stops
++                labels = a.label - b.label or labels
++                a, b = a.before, b.before
++        order = stops or self.length - other.length or labels
++        return order < 0
++
++    def _back(self, length: int) -> Walk:
++        """The walk itself, or its beginning of at most that many links."""
++        walk = self
++        while walk.length > length and walk.before:
++            before = walk.before
++            walk = walk.jump if walk.jump.length >= length else before
++        return walk
++
++    def chain(self) -> list[Walk]:
++        """The walks leading to this one, the source first."""
++        result: list[Walk] = []
++        walk: Walk | None = self
++        while walk is not None:
++            result.append(walk)
++            walk = walk.before
++        result.reverse()
++        return result
++
++
++class _Routes:
++    def __init__(
++        self,
++        network: Network,
++        source: int,
++        target: int,
++        time: int,
++        avoided: Set[int],
++        max_transfers: int | None,
++    ) -> None:
++        self.network = network
++        self.target = target
++        self.avoided = avoided - {source, target}
++        self.max_weight = _WEIGHT_MASK
++        if max_transfers is not None:
++            self.max_weight = (max_transfers + 1) * TRANSFER - 1
++        self.graph: Graph = [{} for _ in network.ids]
++        for start, end, minutes, label, period, offset in network.links:
++            links = self.graph[start].setdefault((end, label), [])
++            links.append((minutes, period, offset))
++        self.rank = [0] * len(network.ids)
++        order = sorted(range(len(network.ids)), key=network.ids.__getitem__)
++        for rank, stop in enumerate(order):
++            self.rank[stop] = rank
++        reverse = build_graph(network, reverse=True)
++        self.back = shortest(network, reverse, target, self.avoided)
++        self.source = Walk(None, source, self.rank[source], _NO_LABEL, time, 0, 0)
++        self.deadlines: Deadlines | None = None  # set once an arrival is known
++
++    def extensions(self, walk: Walk, blocked: Set[int]) -> Iterator[tuple[int, Walk]]:
++        """Each one-step extension that may still reach the target.
++
++        With it comes a lower bound on the cost of arriving there.
++        """
++        for (stop, label), links in self.graph[walk.stop].items():
++            if stop in blocked or (stop != self.target and stop in self.avoided):
++                continue
++            change = walk.label != _NO_LABEL and walk.label != label
++            weight = walk.weight + 1 + TRANSFER * change
++            if weight > self.max_weight:
++                continue
++            rest = cost_to_go(self.network, self.back, self.target, stop, label)
++            if rest is None:
++                continue
++            ready = walk.time + self.network.penalties[walk.stop] * change
++            best: tuple[int, int, int] | None = None  # (arrival, minutes, wait)
++            for minutes, period, offset in links:
++                departure = offset
++                if ready > offset:
++                    departure = ready + (offset - ready) % period
++                option = departure + minutes, minutes, departure - ready
++                if best is None or option < best:
++                    best = option
++            assert best is not None
++            arrival, _, wait = best
++            rank = self.rank[stop]
++            idle = walk.idle + wait
++            extended = Walk(walk, stop, rank, label, arrival, weight, idle)
++            bound = extended.cost() + rest
++            if self.deadlines is not None and stop != self.target:
++                late = self.deadlines.bound(stop, label, arrival)
++                if late > bound >> MINUTE_SHIFT:
++                    bound = (late << MINUTE_SHIFT) + weight
++            yield bound, extended
++
++    def best_walk(
++        self, prefix: Walk, blocked: Set[int], banned: Set[Step]
++    ) -> Walk | None:
++        """The best walk that extends prefix off the blocked stops.
++
++        Its first new step is not a banned one.
++        """
++        if prefix.stop == self.target:
++            return None if banned else prefix
++        queue: list[tuple[int, Walk]] = [(0, prefix)]
++        # The walks expanded so far, by the state they end in.
++        expanded: dict[Step, list[Walk]] = {}
++        while queue:
++            _, walk = heappop(queue)
++            if walk.stop == self.target:
++                return walk
++            if walk is not prefix:
++                others = expanded.setdefault((walk.stop, walk.label), [])
++                if any(self._replaces(other, walk) for other in others):
++                    continue
++                others.append(walk)
++            for bound, extended in self.extensions(walk, blocked):
++                if walk is prefix and (extended.stop, extended.label) in banned:
++                    continue
++                heappush(queue, (bound, extended))
++        return None
++
++    def _replaces(self, first: Walk, later: Walk) -> bool:
++        """Whether nothing is lost by dropping a walk expanded after first.
++
++        Both end in the same state, so first must be no later and no heavier.
++        An equally heavy one that is earlier but larger in sequence loses the
++        tie-break if waiting evens the two out.
++        """
++        if first.time > later.time or first.weight > later.weight:
++            return False
++        return (
++            first.weight < later.weight
++            or first.time == later.time
++            or not self.network.waits
++            or not later < first
++        )
++
++
++def best_routes(
++    network: Network,
++    source: int,
++    target: int,
++    time: int,
++    count: int,
++    avoided: Set[int],
++    max_transfers: int | None = None,
++) -> list[Route]:
++    """Up to count routes that repeat no stop, best first."""
++    routes = _Routes(network, source, target, time, avoided, max_transfers)
++    found: list[Route] = []
++    # (lower bound, walk, serial number, prefix, banned steps, solved). A solved
++    # entry holds the best walk of its set, an unsolved one the set's prefix.
++    queue: list[tuple[int, Walk, int, Walk, frozenset[Step], bool]] = [
++        (0, routes.source, 0, routes.source, frozenset(), False)
++    ]
++    serial = 0
++    while queue and len(found) < count:
++        _, walk, _, prefix, banned, solved = heappop(queue)
++        chain = walk.chain()
++        if not solved:
++            blocked = {step.stop for step in chain}
++            best = routes.best_walk(prefix, blocked, banned)
++            if best is not None and network.waits and routes.deadlines is None:
++                routes.deadlines = Deadlines(network, target, best.time, routes.avoided)
++            if best is not None:
++                serial += 1
++                entry = (best.cost(), best, serial, prefix, banned, True)
++                heappush(queue, entry)
++            continue
++
++        seen: set[int] = set()
++        repeat: int | None = None  # where the walk first returns to a stop
++        for i, step in enumerate(chain):
++            if step.stop in seen:
++                repeat = i
++                break
++            seen.add(step.stop)
++        if repeat is None:
++            stops = [step.stop for step in chain]
++            labels = [step.label for step in chain[1:]]
++            cost = ((walk.time - time) << MINUTE_SHIFT) + walk.weight
++            found.append(Route(stops, labels, cost, walk.idle))
++
++        # Split at every place where another route can leave the walk.
++        blocked = {step.stop for step in chain[: prefix.length]}
++        end = len(chain) - 1 if repeat is None else repeat
++        for i in range(prefix.length, end):
++            start = chain[i]
++            blocked.add(start.stop)
++            after = chain[i + 1]
++            excluded = frozenset({(after.stop, after.label)})
++            if i == prefix.length:
++                excluded |= banned
++            bound = min(
++                (
++                    bound
++                    for bound, extended in routes.extensions(start, blocked)
++                    if (extended.stop, extended.label) not in excluded
++                ),
++                default=None,
++            )
++            if bound is not None:
++                serial += 1
++                heappush(queue, (bound, start, serial, start, excluded, False))
++    return found
+diff --git a/deadlines.py b/deadlines.py
+new file mode 100644
+index 0000000..cf72f01
+--- /dev/null
++++ b/deadlines.py
+@@ -0,0 +1,101 @@
++"""Lower bounds on arrival times in a network where routes wait.
++
++For a deadline, a backward search finds the latest time to arrive in each state
++and still reach the target by then. Arriving later than that means arriving
++after the deadline, so a few growing deadlines bound any state's arrival.
++"""
++
++from collections.abc import Set
++from heapq import heappop, heappush
++
++from network import Network
++
++_GROWTH = 4  # each gap after the first is a quarter longer than the last
++_MOST = 48  # deadlines worth searching for
++
++
++class _Table:
++    def __init__(self) -> None:
++        self.staying: dict[tuple[int, int], int] = {}  # by (stop, label)
++        self.changing: dict[int, int] = {}  # by stop, on any other label
++
++
++class Deadlines:
++    def __init__(
++        self, network: Network, target: int, first: int, avoided: Set[int]
++    ) -> None:
++        """first is the earliest arrival at the target of any route."""
++        self._network = network
++        self._target = target
++        self._avoided = avoided
++        # Per stop, the links into it: (from, label, minutes, period, offset).
++        self._into: list[list[tuple[int, int, int, int, int]]] = [
++            [] for _ in network.ids
++        ]
++        for start, end, minutes, label, period, offset in network.links:
++            if start != target:
++                self._into[end].append((start, label, minutes, period, offset))
++        self._times = [first]
++        self._tables = [self._search(first)]
++
++    def bound(self, stop: int, label: int, time: int) -> int:
++        """A time before which the target cannot be reached from this state.
++
++        0 when there is nothing to say.
++        """
++        i = 0
++        while True:
++            if i == len(self._tables):
++                if i == _MOST:
++                    break
++                gap = self._times[-1] - self._times[0]
++                self._times.append(self._times[-1] + 1 + gap // _GROWTH)
++                self._tables.append(self._search(self._times[-1]))
++            table = self._tables[i]
++            if (
++                time <= table.changing.get(stop, -1)
++                or time <= table.staying.get((stop, label), -1)
++            ):
++                break
++            i += 1
++        return self._times[i - 1] + 1 if i else 0
++
++    def _search(self, deadline: int) -> _Table:
++        table = _Table()
++        # (-latest departure, stop, label of the departing link)
++        queue: list[tuple[int, int, int]] = []
++
++        def follow(stop: int, same: int | None, other: int | None, label: int) -> None:
++            """Offer the links into stop, to arrive by same or other.
++
++            same applies to links on the label and other to the rest; None
++            leaves those links out.
++            """
++            for start, used, minutes, period, offset in self._into[stop]:
++                latest = same if used == label else other
++                if latest is None or start in self._avoided:
++                    continue
++                if latest - minutes < offset:
++                    continue
++                departure = latest - minutes
++                departure -= (departure - offset) % period
++                if departure > table.staying.get((start, used), -1):
++                    table.staying[start, used] = departure
++                    heappush(queue, (-departure, start, used))
++
++        follow(self._target, deadline, deadline, 0)
++        first: dict[int, int] = {}  # the latest departure from each stop
++        while queue:
++            negated, stop, label = heappop(queue)
++            departure = -negated
++            if departure < table.staying[stop, label]:
++                continue
++            penalty = self._network.penalties[stop]
++            best = first.get(stop)
++            if best is None:
++                first[stop] = departure
++                table.changing[stop] = departure - penalty
++                follow(stop, departure, departure - penalty, label)
++            elif departure > best - penalty:
++                follow(stop, departure, None, label)
++        return table
+diff --git a/main.py b/main.py
+index 4c00272..7660dac 100644
+--- a/main.py
++++ b/main.py
+@@ -2,12 +2,14 @@
+ 
+ import gc
+ import sys
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ 
+ import timetable
++from alternatives import best_routes
+ from network import MAX_MINUTES, WALKING, Network, parse_network, parse_number
+ from search import (
+     MINUTE_SHIFT,
++    Route,
+     batch_costs,
+     build_graph,
+     find_route,
+@@ -16,16 +18,19 @@ from search import (
+     unpack,
+ )
+ from textfile import LineError, records
++from via import Layers
+ 
+ USAGE = (
+     "usage: transit route FILE FROM TO [--at TIME] [--max-transfers N] "
+-    "[--avoid STOP]... | "
++    "[--avoid STOP]... [--via STOP]... [--alternatives K] | "
+     "transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N] | "
+-    "transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]..."
++    "transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]... "
++    "[--via STOP]..."
+ )
+ ARITY = {"route": 3, "reach": 3, "batch": 2}  # positional arguments
+ MAX_BUDGET = 2**63 - 1
+ MAX_TRANSFERS = 10**6
++MAX_ALTERNATIVES = 100
+ EXIT_ERROR = 1
+ EXIT_USAGE = 2
+ EXIT_NO_ROUTE = 3
+@@ -47,6 +52,8 @@ class Arguments:
+     budget: int = 0  # `reach` only
+     at: int = 0  # the start time
+     max_transfers: int | None = None
++    via: list[str] = field(default_factory=list)  # in the order to pass them
++    alternatives: int | None = None  # `route` only
+ 
+ 
+ def parse_arguments(argv: list[str]) -> Arguments:
+@@ -57,11 +64,23 @@ def parse_arguments(argv: list[str]) -> Arguments:
+     rest = iter(argv[1:])
+     at: int | None = None
+     for argument in rest:
+-        if argument == "--avoid":
++        if argument in ("--avoid", "--via"):
+             value = next(rest, None)
+             if value is None or arguments.command == "reach":
+                 raise usage
+-            arguments.avoid.append(value)
++            stops = arguments.avoid if argument == "--avoid" else arguments.via
++            stops.append(value)
++        elif argument == "--alternatives":
++            value = next(rest, None)
++            if (
++                value is None
++                or arguments.command != "route"
++                or arguments.alternatives is not None
++            ):
++                raise usage
++            arguments.alternatives = parse_number(value, MAX_ALTERNATIVES)
++            if arguments.alternatives is None or arguments.alternatives < 1:
++                raise usage
+         elif argument == "--at":
+             value = next(rest, None)
+             if value is None or at is not None:
+@@ -80,6 +99,8 @@ def parse_arguments(argv: list[str]) -> Arguments:
+             raise usage
+         else:
+             arguments.positional.append(argument)
++    if arguments.via and arguments.alternatives is not None:
++        raise usage
+     if len(arguments.positional) != ARITY[arguments.command]:
+         raise usage
+     if arguments.command == "reach":
+@@ -115,6 +136,19 @@ def stop_number(network: Network, stop_id: str) -> int:
+     return number
+ 
+ 
++def constraints(
++    network: Network, avoid: list[str], via: list[str]
++) -> tuple[set[int], list[int]]:
++    """The numbers of the --avoid and --via stops."""
++    avoided = {stop_number(network, stop_id) for stop_id in avoid}
++    passed = [stop_number(network, stop_id) for stop_id in via]
++    for stop in passed:
++        if stop in avoided:
++            message = f"error: via stop {network.ids[stop]!a} is also avoided"
++            raise Failure(message, EXIT_USAGE)
++    return avoided, passed
++
++
+ def load_queries(path: str, network: Network, at: int) -> list[tuple[int, int, int]]:
+     """The queries as (source, target, start time)."""
+     queries: list[tuple[int, int, int]] = []
+@@ -143,29 +177,8 @@ def write(lines: list[str]) -> None:
+     sys.stdout.buffer.write("".join(f"{line}\n" for line in lines).encode("utf-8"))
+ 
+ 
+-def run_route(
+-    network: Network,
+-    source: str,
+-    target: str,
+-    at: int,
+-    avoid: list[str],
+-    max_transfers: int | None,
+-) -> int:
+-    start = stop_number(network, source)
+-    end = stop_number(network, target)
+-    avoided = {stop_number(network, stop_id) for stop_id in avoid}
+-    # Without waiting, try the faster search that ignores the limit first: a
+-    # best route that is within the limit is also the best of those that are.
+-    route = None if network.waits else find_route(network, start, end, avoided)
+-    if network.waits or (
+-        route is not None
+-        and max_transfers is not None
+-        and unpack(route.cost)[1] > max_transfers
+-    ):
+-        route = timetable.find_route(network, start, end, at, avoided, max_transfers)
+-    if route is None:
+-        write(["no route"])
+-        return EXIT_NO_ROUTE
++def describe(network: Network, route: Route) -> list[str]:
++    """The output lines of one route."""
+     minutes, _, links = unpack(route.cost)
+ 
+     def joined(stops: list[int]) -> str:
+@@ -180,6 +193,55 @@ def run_route(
+         for label, stops in runs:
+             kind = "walk" if label == WALKING else f"ride {network.lines[label]}"
+             output.append(f"{kind}: {joined(stops)}")
++    return output
++
++
++def chosen_route(
++    network: Network,
++    start: int,
++    end: int,
++    at: int,
++    avoided: set[int],
++    max_transfers: int | None,
++) -> Route | None:
++    # Without waiting, try the faster search that ignores the limit first: a
++    # best route that is within the limit is also the best of those that are.
++    route = None if network.waits else find_route(network, start, end, avoided)
++    if network.waits or (
++        route is not None
++        and max_transfers is not None
++        and unpack(route.cost)[1] > max_transfers
++    ):
++        route = timetable.find_route(network, start, end, at, avoided, max_transfers)
++    return route
++
++
++def run_route(network: Network, arguments: Arguments) -> int:
++    source, target = arguments.positional[1], arguments.positional[2]
++    start = stop_number(network, source)
++    end = stop_number(network, target)
++    avoided, via = constraints(network, arguments.avoid, arguments.via)
++    at, limit = arguments.at, arguments.max_transfers
++    routes: list[Route]
++    if arguments.alternatives is not None:
++        count = arguments.alternatives
++        routes = best_routes(network, start, end, at, count, avoided, limit)
++    else:
++        layers = Layers(network, via)
++        # FROM and TO may appear anywhere, even if avoided.
++        avoided = layers.avoided(avoided - {start, end})
++        network = layers.network
++        start, end = layers.start(start), layers.end(end)
++        route = chosen_route(network, start, end, at, avoided, limit)
++        routes = [] if route is None else [route]
++    if not routes:
++        write(["no route"])
++        return EXIT_NO_ROUTE
++    output: list[str] = []
++    for route in routes:
++        if output:
++            output.append("")
++        output += describe(network, route)
+     write(output)
+     return 0
+ 
+@@ -209,31 +271,58 @@ def run_reach(
+     return 0
+ 
+ 
+-def run_batch(
++def query_costs(
+     network: Network,
+-    path: str,
+-    at: int,
+-    avoid: list[str],
++    queries: list[tuple[int, int, int]],
++    avoided: set[int],
+     max_transfers: int | None,
+-) -> int:
+-    avoided = {stop_number(network, stop_id) for stop_id in avoid}
+-    queries = load_queries(path, network, at)
++) -> list[int | None]:
++    """The cost of the chosen route for each (source, target, start time)."""
+     if network.waits:
+-        costs = timetable.batch_costs(network, queries, avoided, max_transfers)
+-    else:
+-        pairs = [(source, target) for source, target, _ in queries]
+-        costs = batch_costs(network, pairs, avoided)
+-        if max_transfers is not None:
+-            # Search again for the routes that break the limit.
+-            over = [
+-                i
+-                for i, cost in enumerate(costs)
+-                if cost is not None and unpack(cost)[1] > max_transfers
+-            ]
+-            again = [queries[i] for i in over]
+-            found = timetable.batch_costs(network, again, avoided, max_transfers)
+-            for i, cost in zip(over, found):
+-                costs[i] = cost
++        return timetable.batch_costs(network, queries, avoided, max_transfers)
++    pairs = [(source, target) for source, target, _ in queries]
++    costs = batch_costs(network, pairs, avoided)
++    if max_transfers is not None:
++        # Search again for the routes that break the limit.
++        over = [
++            i
++            for i, cost in enumerate(costs)
++            if cost is not None and unpack(cost)[1] > max_transfers
++        ]
++        again = [queries[i] for i in over]
++        found = timetable.batch_costs(network, again, avoided, max_transfers)
++        for i, cost in zip(over, found):
++            costs[i] = cost
++    return costs
++
++
++def run_batch(network: Network, arguments: Arguments) -> int:
++    avoided, via = constraints(network, arguments.avoid, arguments.via)
++    queries = load_queries(arguments.positional[1], network, arguments.at)
++    layers = Layers(network, via)
++    # FROM and TO may appear anywhere, even if avoided, so with via stops the
++    # queries are searched together only if they leave the same stops avoided.
++    # Without them no best route comes back to FROM or passes through TO.
++    groups: dict[frozenset[int], list[int]] = {}
++    for i, (source, target, _) in enumerate(queries):
++        stops = avoided - {source, target} if via else avoided
++        groups.setdefault(frozenset(stops), []).append(i)
++
++    costs: list[int | None] = [None] * len(queries)
++    for group, members in groups.items():
++        layered = [
++            (layers.start(source), layers.end(target), time)
++            for source, target, time in (queries[i] for i in members)
++        ]
++        found = query_costs(
++            layers.network,
++            layered,
++            layers.avoided(group),
++            arguments.max_transfers,
++        )
++        for i, cost in zip(members, found):
++            costs[i] = cost
++
+     lines: list[str] = []
+     for (source, target, _), cost in zip(queries, costs):
+         pair = f"{network.ids[source]} {network.ids[target]}"
+@@ -248,17 +337,17 @@ def run_batch(
+ 
+ def run(argv: list[str]) -> int:
+     arguments = parse_arguments(argv)
+-    positional, at = arguments.positional, arguments.at
+-    limit = arguments.max_transfers
++    positional = arguments.positional
+     network = load_network(positional[0])
+     match arguments.command:
+         case "route":
+-            source, target = positional[1], positional[2]
+-            return run_route(network, source, target, at, arguments.avoid, limit)
++            return run_route(network, arguments)
+         case "reach":
+-            return run_reach(network, positional[1], arguments.budget, at, limit)
++            budget, at = arguments.budget, arguments.at
++            limit = arguments.max_transfers
++            return run_reach(network, positional[1], budget, at, limit)
+         case _:
+-            return run_batch(network, positional[1], at, arguments.avoid, limit)
++            return run_batch(network, arguments)
+ 
+ 
+ def main() -> None:
+diff --git a/search.py b/search.py
+index f03adee..0f44ec5 100644
+--- a/search.py
++++ b/search.py
+@@ -124,6 +124,25 @@ class Route:
+     waiting: int = 0  # only timetables make a route wait
+ 
+ 
++def cost_to_go(
++    network: Network, back: Costs, target: int, stop: int, label: int
++) -> int | None:
++    """The cost from stop to the target after arriving on label.
++
++    back holds the costs of a finished search from the target in the reversed
++    graph. None when the target cannot be reached.
++    """
++    if stop == target:
++        return 0
++    staying = back.states.get(stop * len(network.lines) + label)
++    changing = back.stops.get(stop)
++    if changing is not None:
++        changing += change_cost(network, stop)
++        if staying is None or changing < staying:
++            return changing
++    return staying
++
++
+ def find_route(
+     network: Network, source: int, target: int, avoided: Set[int]
+ ) -> Route | None:
+@@ -143,15 +162,6 @@ def find_route(
+     width = len(network.lines)
+     unknown = best + 1  # stands for any cost too large to be part of the route
+ 
+-    def rest(stop: int, label: int) -> int:
+-        """The cost from stop to the target after arriving on label."""
+-        if stop == target:
+-            return 0
+-        return min(
+-            back.states.get(stop * width + label, unknown),
+-            back.stops.get(stop, unknown) + change_cost(network, stop),
+-        )
+-
+     # First the stops. For each position keep every label on which a best route
+     # can arrive there, with the cost so far, and the cost of its last link.
+     path = [source]
+@@ -171,7 +181,8 @@ def find_route(
+                 total = step
+             else:
+                 total = step + min(so_far.get(label, unknown), cheapest + penalty)
+-            if total + rest(neighbour, label) != best:
++            rest = cost_to_go(network, back, target, neighbour, label)
++            if rest is None or total + rest != best:
+                 continue
+             if chosen is None or network.ids[neighbour] < network.ids[chosen]:
+                 chosen, reached, last = neighbour, {}, {}
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+index 55bdd51..29a0755 100644
+--- a/tests/test_transit.py
++++ b/tests/test_transit.py
+@@ -6,11 +6,13 @@ import subprocess
+ import sys
+ import tempfile
+ import unittest
++from unittest import mock
+ from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+ sys.path.insert(0, str(ROOT))
+ 
++import main  # noqa: E402
+ import timetable  # noqa: E402
+ from network import parse_network  # noqa: E402
+ from search import (  # noqa: E402
+@@ -355,6 +357,172 @@ class LinesBruteForceTests(unittest.TestCase):
+                     context,
+                 )
+ 
++def enumerate_walks(
++    links: list[Spec],
++    penalties: dict[str, int],
++    ends: tuple[str, str],
++    via: list[str],
++    avoid: set[str],
++    start: int,
++    limit: int | None,
++) -> list[Found]:
++    """Every valid route that repeats no (stop, label, via stops passed) state."""
++    source, target = ends
++    found: list[Found] = []
++
++    def walk(
++        path: list[str],
++        labels: list[str],
++        passed: int,
++        now: int,
++        changes: int,
++        idle: int,
++        seen: frozenset[tuple[str, str, int]],
++    ) -> None:
++        last = path[-1]
++        if last == target and passed == len(via):
++            found.append((now - start, changes, len(labels), path, labels, idle))
++        if last in avoid and last not in ends:
++            return
++        best: dict[tuple[str, str], tuple[int, int, int]] = {}
++        for u, v, w, name, period, offset in links:
++            if u != last:
++                continue
++            change = bool(labels) and labels[-1] != name
++            ready = now + penalties[last] * change
++            leave = offset
++            while leave < ready:
++                leave += period
++            option = (leave + w, w, leave - ready)
++            best[v, name] = min(option, best.get((v, name), option))
++        for (v, name), (arrival, _, wait) in best.items():
++            after = passed + (passed < len(via) and via[passed] == v)
++            total = changes + (bool(labels) and labels[-1] != name)
++            if (v, name, after) in seen or (limit is not None and total > limit):
++                continue
++            walk(
++                [*path, v],
++                [*labels, name],
++                after,
++                arrival,
++                total,
++                idle + wait,
++                seen | {(v, name, after)},
++            )
++
++    passed = int(bool(via) and via[0] == source)
++    walk([source], [], passed, start, 0, 0, frozenset())
++    return found
++
++
++def block(route: Found, timetabled: bool) -> str:
++    minutes, changes, count, path, labels, idle = route
++    text = f"route: {' -> '.join(path)}\nminutes: {minutes}\nlinks: {count}\n"
++    if timetabled:
++        text += f"waiting: {idle}\n"
++    if any(labels):
++        text += f"transfers: {changes}\n"
++        first = 0
++        for i in range(1, count + 1):
++            if i == count or labels[i] != labels[first]:
++                name = labels[first]
++                kind = f"ride {name}" if name else "walk"
++                text += f"{kind}: {' -> '.join(path[first : i + 1])}\n"
++                first = i
++    return text
++
++
++class ViaAndAlternativesBruteForceTests(unittest.TestCase):
++    def run_main(self, args: list[str]) -> str:
++        output: list[str] = []
++        with mock.patch.object(main, "write", output.extend):
++            main.run(args)
++        return "".join(f"{line}\n" for line in output)
++
++    def test_random_networks(self) -> None:
++        rng = random.Random(4)
++        ids = ["A", "AB", "B", "S10", "S9"]
++        with tempfile.TemporaryDirectory() as directory:
++            file = Path(directory, "n")
++            queries = Path(directory, "q")
++            for trial in range(6000):
++                stops = ids[: rng.randint(2, 5)]
++                names = ["", "L10", "L9", "walk"][: rng.randint(1, 4)]
++                default = rng.choice([0, 1, 3, 10])
++                penalties = {s: default for s in stops}
++                text = [f"transfer {default}"] + [f"stop {s}" for s in stops]
++                for s in rng.sample(stops, rng.randint(0, len(stops))):
++                    penalties[s] = rng.choice([0, 1, 8])
++                    text.append(f"interchange {s} {penalties[s]}")
++                timed = trial % 2 == 0
++                links: list[Spec] = []
++                for _ in range(rng.randint(0, 11)):
++                    u, v = rng.sample(stops, 2)
++                    timing = (1, 0)
++                    if timed and rng.random() < 0.4:
++                        timing = (rng.randint(1, 9), rng.randint(0, 15))
++                    spec = (u, v, rng.randint(1, 4), rng.choice(names), *timing)
++                    links.append(spec)
++                    suffix = f" @{timing[0]}+{timing[1]}" if timing != (1, 0) else ""
++                    text.append(f"link {u} {v} {spec[2]} {spec[3]}{suffix}")
++                file.write_text("\n".join(text))
++                timetabled = any("@" in line for line in text)
++
++                source, target = rng.choice(stops), rng.choice(stops)
++                via = [rng.choice(stops) for _ in range(rng.randint(0, 3))]
++                others = [s for s in stops if s not in via]
++                avoid = set(rng.sample(others, min(len(others), rng.randint(0, 2))))
++                start = rng.choice([0, 1, 5, 12])
++                limit = rng.choice([None, None, 0, 1, 2])
++                options = ["--at", str(start)]
++                if limit is not None:
++                    options += ["--max-transfers", str(limit)]
++                for s in avoid:
++                    options += ["--avoid", s]
++                vias = [x for s in via for x in ("--via", s)]
++                context = (source, target, via, options, text)
++
++                with self.subTest(trial):
++                    args = ["route", str(file), source, target, *options]
++                    ends = (source, target)
++                    walks = enumerate_walks(
++                        links, penalties, ends, via, avoid, start, limit
++                    )
++                    expected = "no route\n"
++                    if walks:
++                        expected = block(min(walks), timetabled)
++                    self.assertEqual(self.run_main(args + vias), expected, context)
++
++                    pairs = [ends, (target, source), (source, source)]
++                    queries.write_text("".join(f"{a} {b}\n" for a, b in pairs))
++                    answers = ""
++                    for pair in pairs:
++                        found = enumerate_walks(
++                            links, penalties, pair, via, avoid, start, limit
++                        )
++                        tail = "-"
++                        if found:
++                            minutes, changes, count, *_ = min(found)
++                            tail = f"{minutes} {count} {changes}"
++                        answers += f"{pair[0]} {pair[1]} {tail}\n"
++                    batch = ["batch", str(file), str(queries), *options, *vias]
++                    self.assertEqual(self.run_main(batch), answers, context)
++
++                    simple = sorted(
++                        route
++                        for route in enumerate_walks(
++                            links, penalties, ends, [], avoid, start, limit
++                        )
++                        if len(set(route[3])) == len(route[3])
++                    )
++                    count = rng.choice([1, 2, 3, 5, 100])
++                    expected = "no route\n"
++                    if simple:
++                        chosen = simple[:count]
++                        expected = "\n".join(block(r, timetabled) for r in chosen)
++                    args += ["--alternatives", str(count)]
++                    self.assertEqual(self.run_main(args), expected, context)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/via.py b/via.py
+new file mode 100644
+index 0000000..9f0cb63
+--- /dev/null
++++ b/via.py
+@@ -0,0 +1,58 @@
++"""Via stops, as ordinary routing on a layered copy of the network.
++
++Layer k holds the stops as seen after passing the first k via stops. A link
++into the next wanted via stop leads one layer up, any other stays in its layer,
++so a valid route is exactly a route that ends in the last layer. Each copy
++keeps its stop's ID and transfer time, and every link its label and timetable,
++so the searches and the tie-break apply to the layered network unchanged.
++"""
++
++from collections.abc import Set
++from dataclasses import replace
++
++from network import Network
++
++
++class Layers:
++    """Without via stops this is the network itself."""
++
++    def __init__(self, network: Network, via: list[int]) -> None:
++        self._via = via
++        self._size = size = len(network.ids)
++        self.network = network
++        if not via:
++            return
++        count = len(via) + 1
++        links: list[tuple[int, int, int, int, int, int]] = []
++        for layer in range(count):
++            wanted = via[layer] if layer < len(via) else None
++            base = layer * size
++            for source, target, minutes, label, period, offset in network.links:
++                above = base + size * (target == wanted)
++                links.append(
++                    (base + source, above + target, minutes, label, period, offset)
++                )
++        self.network = replace(
++            network,
++            ids=network.ids * count,
++            names=network.names * count,
++            penalties=network.penalties * count,
++            links=links,
++        )
++
++    def start(self, stop: int) -> int:
++        """Where a route from the stop begins; it may itself be a via stop."""
++        passed = bool(self._via) and self._via[0] == stop
++        return stop + self._size * passed
++
++    def end(self, stop: int) -> int:
++        """Where a valid route to the stop ends."""
++        return stop + self._size * len(self._via)
++
++    def avoided(self, stops: Set[int]) -> set[int]:
++        """Every copy of the stops."""
++        return {
++            layer * self._size + stop
++            for layer in range(len(self._via) + 1)
++            for stop in stops
++        }

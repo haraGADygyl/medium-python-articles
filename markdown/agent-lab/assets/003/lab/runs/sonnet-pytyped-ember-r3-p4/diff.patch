@@ -1,0 +1,1067 @@
+ ember/code.py       |  31 ++++--
+ ember/lexer.py      |   6 +-
+ ember/parser.py     | 112 ++++++++++++++++------
+ ember/scope.py      |  53 +++++++++++
+ ember/values.py     | 159 ++++++++++++++++++++++++-------
+ ember/vm.py         | 266 +++++++++++++++++++++++++++++++---------------------
+ tests/fuzz.py       |   2 +-
+ tests/test_ember.py | 114 +++++++++++++++++++++-
+ 8 files changed, 560 insertions(+), 183 deletions(-)
+
+diff --git a/ember/code.py b/ember/code.py
+index d7dafdb..7213810 100644
+--- a/ember/code.py
++++ b/ember/code.py
+@@ -4,13 +4,16 @@ from dataclasses import dataclass
+ from enum import Enum, auto
+ 
+ from ember.errors import Pos
+-from ember.values import Value
++from ember.values import FunctionValue, Value
+ 
+ 
+ class Op(Enum):
+     CONST = auto()  # push value
+     LOAD_GLOBAL = auto()  # push the value of the global `name`
+-    LOAD_PARAM = auto()  # push parameter number arg
++    LOAD_LOCAL = auto()  # push local number arg
++    LOAD_CAPTURE = auto()  # push captured value number arg
++    STORE_LOCAL = auto()  # pop into local number arg
++    MAKE_FUNCTION = auto()  # push a closure of `proto`
+     BINARY = auto()  # apply the operator `name` to the top two values
+     NEGATE = auto()
+     NOT = auto()
+@@ -20,9 +23,8 @@ class Op(Enum):
+     JUMP = auto()  # continue at instruction arg
+     JUMP_IF_FALSE = auto()  # pop; continue at arg if zero
+     JUMP_IF_TRUE = auto()  # pop; continue at arg if non-zero
+-    CALLEE = auto()  # look up the function `name`, before its arguments
+-    PARAM_CALLEE = auto()  # calling a parameter: always "not a function"
+-    CALL = auto()  # call the latest callee with arg arguments
++    CALLEE = auto()  # check that the top value is a function, before its arguments
++    CALL = auto()  # call the function below the top arg values with them
+ 
+ 
+ @dataclass(slots=True)
+@@ -32,32 +34,47 @@ class Instruction:
+     arg: int = 0
+     name: str = ""
+     value: Value = 0
++    proto: "Proto | None" = None
+ 
+ 
+ Code = list[Instruction]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+-class Function:
++class Proto:
++    """The compiled form of a user-defined function."""
++
+     arity: int
++    size: int  # number of locals: the parameters, then the ``let ... in`` names
+     body: Code
++    # Where the enclosing code finds each captured value: (LOAD_LOCAL or
++    # LOAD_CAPTURE, number).
++    captures: list[tuple[Op, int]]
++
++
++@dataclass(eq=False, slots=True)
++class Closure(FunctionValue):
++    proto: Proto
++    captured: tuple[Value, ...]
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Let:
+     name: str
+     code: Code
++    size: int  # number of locals that ``code`` uses
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Define:
+     name: str
+-    function: Function
++    proto: Proto
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+ class Print:
+     code: Code  # leaves one value on the stack per printed expression
++    size: int
+ 
+ 
+ Statement = Let | Define | Print
+diff --git a/ember/lexer.py b/ember/lexer.py
+index dda4014..7760546 100644
+--- a/ember/lexer.py
++++ b/ember/lexer.py
+@@ -6,7 +6,9 @@ from typing import NamedTuple
+ 
+ from ember.errors import Pos
+ 
+-KEYWORDS = frozenset({"let", "fn", "print", "if", "then", "else", "and", "or", "not"})
++KEYWORDS = frozenset(
++    {"let", "fn", "print", "if", "then", "else", "and", "or", "not", "in"}
++)
+ 
+ 
+ class Kind(Enum):
+@@ -38,7 +40,7 @@ _TOKEN = re.compile(
+     rf"|(?P<BAD_STRING>{_STRING_BODY})"
+     r"|(?P<INTEGER>[0-9]+)"
+     r"|(?P<NAME>[A-Za-z_][A-Za-z0-9_]*)"
+-    r"|(?P<SYMBOL>\*\*|==|!=|<=|>=|[-+*/%<>=(),\[\]])"
++    r"|(?P<SYMBOL>\*\*|==|!=|<=|>=|=>|[-+*/%<>=(),\[\]])"
+     r"|(?P<INVALID>(?s:.))"
+ )
+ 
+diff --git a/ember/parser.py b/ember/parser.py
+index 394e2f3..0eabb7d 100644
+--- a/ember/parser.py
++++ b/ember/parser.py
+@@ -9,10 +9,20 @@ the Python call stack.
+ import re
+ from collections.abc import Generator
+ 
+-from ember.code import Code, Define, Function, Instruction, Let, Op, Print, Statement
++from ember.code import (
++    Code,
++    Define,
++    Instruction,
++    Let,
++    Op,
++    Print,
++    Proto,
++    Statement,
++)
+ from ember.errors import EmberError, Pos
+ from ember.integers import MAX_INT
+ from ember.lexer import Kind, Token, tokenize
++from ember.scope import Scope
+ from ember.values import BUILTINS, Value
+ 
+ Rule = Generator["Rule", None, None]
+@@ -49,7 +59,7 @@ class _LineParser:
+         self._tokens = tokens
+         self._index = 0
+         self._code: Code = []
+-        self._params: dict[str, int] = {}
++        self._scope = Scope()
+ 
+     # Token handling
+ 
+@@ -96,9 +106,15 @@ class _LineParser:
+     # Code generation
+ 
+     def _emit(
+-        self, op: Op, pos: Pos, arg: int = 0, name: str = "", value: Value = 0
++        self,
++        op: Op,
++        pos: Pos,
++        arg: int = 0,
++        name: str = "",
++        value: Value = 0,
++        proto: Proto | None = None,
+     ) -> Instruction:
+-        instruction = Instruction(op, pos, arg, name, value)
++        instruction = Instruction(op, pos, arg, name, value, proto)
+         self._code.append(instruction)
+         return instruction
+ 
+@@ -116,14 +132,14 @@ class _LineParser:
+             name = self._binding_name().text
+             self._expect("=")
+             _drive(self._expr())
+-            statement = Let(name, self._code)
++            statement = Let(name, self._code, self._scope.size)
+         elif self._accept("fn"):
+             statement = self._definition()
+         elif self._accept("print"):
+             _drive(self._expr())
+             while self._accept(","):
+                 _drive(self._expr())
+-            statement = Print(self._code)
++            statement = Print(self._code, self._scope.size)
+         else:
+             raise self._error("'let', 'fn' or 'print'")
+         if not self._at_end():
+@@ -132,26 +148,40 @@ class _LineParser:
+ 
+     def _definition(self) -> Define:
+         name = self._binding_name().text
++        arity = self._parameters()
++        self._expect("=")
++        _drive(self._expr())
++        return Define(name, Proto(arity, self._scope.size, self._code, []))
++
++    def _parameters(self) -> int:
++        """Parse ``(PARAMS)``, binding them in the current scope; count them."""
+         self._expect("(")
++        names: set[str] = set()
+         if not self._accept(")"):
+             while True:
+                 param = self._binding_name()
+-                if param.text in self._params:
++                if param.text in names:
+                     raise EmberError(param.pos, f"duplicate parameter '{param.text}'")
+-                self._params[param.text] = len(self._params)
++                names.add(param.text)
++                self._scope.bind(param.text)
+                 if not self._accept(","):
+                     break
+             self._expect(")")
+-        self._expect("=")
+-        _drive(self._expr())
+-        return Define(name, Function(len(self._params), self._code))
++        return len(names)
+ 
+     # Expressions
+ 
+     def _expr(self) -> Rule:
+-        if not self._at("if"):
++        if self._at("if"):
++            yield from self._if()
++        elif self._at("let"):
++            yield from self._let_in()
++        elif self._at("fn"):
++            yield from self._lambda()
++        else:
+             yield self._or()
+-            return
++
++    def _if(self) -> Rule:
+         pos = self._advance().pos
+         yield self._expr()
+         self._expect("then")
+@@ -163,6 +193,27 @@ class _LineParser:
+         yield self._expr()
+         self._land(to_end)
+ 
++    def _let_in(self) -> Rule:
++        pos = self._advance().pos
++        name = self._binding_name().text
++        self._expect("=")
++        yield self._expr()
++        self._expect("in")
++        self._emit(Op.STORE_LOCAL, pos, self._scope.bind(name))
++        yield self._expr()
++        self._scope.unbind(name)
++
++    def _lambda(self) -> Rule:
++        pos = self._advance().pos
++        outer_code, outer_scope = self._code, self._scope
++        self._code, self._scope = [], Scope(outer_scope)
++        arity = self._parameters()
++        self._expect("=>")
++        yield self._expr()
++        proto = Proto(arity, self._scope.size, self._code, self._scope.captures)
++        self._code, self._scope = outer_code, outer_scope
++        self._emit(Op.MAKE_FUNCTION, pos, proto=proto)
++
+     def _or(self) -> Rule:
+         yield self._and()
+         while self._at("or"):
+@@ -230,12 +281,21 @@ class _LineParser:
+             self._emit(Op.BINARY, pos, name="**")
+ 
+     def _postfix(self) -> Rule:
++        # A call of a name written on its own is reported at that name.
++        name = self._token if self._token.kind is Kind.NAME else None
+         yield self._atom()
+-        while self._at("["):
+-            pos = self._advance().pos
+-            yield self._expr()
+-            self._expect("]")
+-            self._emit(Op.INDEX, pos)
++        while self._at("[", "("):
++            opener = self._advance()
++            if opener.text == "[":
++                yield self._expr()
++                self._expect("]")
++                self._emit(Op.INDEX, opener.pos)
++            else:
++                pos = name.pos if name else opener.pos
++                self._emit(Op.CALLEE, pos, name=name.text if name else "")
++                count = yield from self._items(")")
++                self._emit(Op.CALL, pos, count)
++            name = None
+ 
+     def _atom(self) -> Rule:
+         token = self._token
+@@ -250,12 +310,11 @@ class _LineParser:
+             raise EmberError(*token.fault)
+         elif token.kind is Kind.NAME:
+             self._advance()
+-            if self._accept("("):
+-                yield from self._call(token)
+-            elif token.text in self._params:
+-                self._emit(Op.LOAD_PARAM, token.pos, self._params[token.text])
+-            else:
++            local = self._scope.resolve(token.text)
++            if local is None:
+                 self._emit(Op.LOAD_GLOBAL, token.pos, name=token.text)
++            else:
++                self._emit(local[0], token.pos, local[1])
+         elif self._accept("("):
+             yield self._expr()
+             self._expect(")")
+@@ -265,13 +324,6 @@ class _LineParser:
+         else:
+             raise self._error("an expression")
+ 
+-    def _call(self, name: Token) -> Rule:
+-        """Parse the arguments of a call; the '(' has been consumed."""
+-        op = Op.PARAM_CALLEE if name.text in self._params else Op.CALLEE
+-        self._emit(op, name.pos, name=name.text)
+-        count = yield from self._items(")")
+-        self._emit(Op.CALL, name.pos, count, name.text)
+-
+     def _items(self, closer: str) -> Generator[Rule, None, int]:
+         """Parse comma-separated expressions up to ``closer`` and count them."""
+         count = 0
+diff --git a/ember/scope.py b/ember/scope.py
+new file mode 100644
+index 0000000..251a363
+--- /dev/null
++++ b/ember/scope.py
+@@ -0,0 +1,53 @@
++"""Resolves local names while parsing."""
++
++from ember.code import Op
++
++
++class Scope:
++    """The local names of one function body, or of one top-level statement."""
++
++    def __init__(self, parent: "Scope | None" = None) -> None:
++        self._parent = parent
++        self._slots: dict[str, list[int]] = {}  # the innermost binding is last
++        self._active = 0
++        self.size = 0
++        self.captures: list[tuple[Op, int]] = []
++        self._captured: dict[str, int] = {}
++
++    def bind(self, name: str) -> int:
++        """Make ``name`` visible and return the number of its local."""
++        slot = self._active
++        self._slots.setdefault(name, []).append(slot)
++        self._active += 1
++        self.size = max(self.size, self._active)
++        return slot
++
++    def unbind(self, name: str) -> None:
++        """End the latest binding of ``name``; its local may then be reused."""
++        self._slots[name].pop()
++        self._active -= 1
++
++    def resolve(self, name: str) -> tuple[Op, int] | None:
++        """Return how to load local ``name``, or None if it is a global.
++
++        A name from an enclosing function is captured by every function between.
++        """
++        inner: list[Scope] = []
++        scope: Scope | None = self
++        while scope is not None:
++            if scope._slots.get(name):
++                found = (Op.LOAD_LOCAL, scope._slots[name][-1])
++                break
++            if name in scope._captured:
++                found = (Op.LOAD_CAPTURE, scope._captured[name])
++                break
++            inner.append(scope)
++            scope = scope._parent
++        else:
++            return None
++        for scope in reversed(inner):
++            number = len(scope.captures)
++            scope.captures.append(found)
++            scope._captured[name] = number
++            found = (Op.LOAD_CAPTURE, number)
++        return found
+diff --git a/ember/values.py b/ember/values.py
+index 1c7351b..73649b4 100644
+--- a/ember/values.py
++++ b/ember/values.py
+@@ -1,4 +1,4 @@
+-"""Operations on Ember values (integers, strings and lists) and the built-in functions.
++"""Operations on Ember values and the built-in functions.
+ 
+ Failures raise ``Fault``; the VM attaches the source position.
+ """
+@@ -6,7 +6,7 @@ Failures raise ``Fault``; the VM attaches the source position.
+ import math
+ import operator
+ import re
+-from collections.abc import Callable, Iterator
++from collections.abc import Callable, Generator, Iterator
+ from dataclasses import dataclass
+ from typing import TypeAlias
+ 
+@@ -14,11 +14,16 @@ from ember import integers
+ from ember.errors import Fault
+ 
+ # Lists are tuples: no operation changes one.
+-Value: TypeAlias = "int | str | tuple[Value, ...]"
++Value: TypeAlias = "int | str | tuple[Value, ...] | FunctionValue"
+ 
+ MAX_LENGTH = 1_000_000  # code points or elements built by an operation
+ 
+ 
++@dataclass(eq=False, slots=True)
++class FunctionValue:
++    name: str | None  # None for an anonymous function
++
++
+ def _integer(value: Value) -> int:
+     if isinstance(value, int):
+         return value
+@@ -57,13 +62,19 @@ def _check_length(length: int, kind: str) -> None:
+         raise Fault(f"{kind} too long")
+ 
+ 
++def _scalar_text(value: Value) -> str:
++    if isinstance(value, FunctionValue):
++        return "<fn>" if value.name is None else f"<fn {value.name}>"
++    return str(value)
++
++
+ def pieces(value: Value) -> Iterator[str]:
+     """Yield the text ``print`` writes for ``value``, a little at a time.
+ 
+     Lists may nest to any depth, so the open ones are kept on an explicit stack.
+     """
+     if not isinstance(value, tuple):
+-        yield str(value)
++        yield _scalar_text(value)
+         return
+     yield "["
+     stack = [enumerate(value)]
+@@ -75,7 +86,7 @@ def pieces(value: Value) -> Iterator[str]:
+                 yield "["
+                 stack.append(enumerate(item))
+                 break
+-            yield str(item)
++            yield _scalar_text(item)
+         else:
+             stack.pop()
+             yield "]"
+@@ -95,22 +106,27 @@ def _to_text(value: Value) -> str:
+ 
+ 
+ def _equal(a: Value, b: Value) -> bool:
+-    pending = [(a, b)]
+-    # Pairs of lists already queued, so that shared sublists are compared once.
++    """Compare pair by pair from the first, stopping at the first unequal pair."""
++    pending: list[Iterator[tuple[Value, Value]]] = [iter(((a, b),))]
++    # Pairs of lists already entered, so that shared sublists are compared once.
++    # One met again was found equal: anything else would have ended the search.
+     seen: set[tuple[int, int]] = set()
+     while pending:
+-        x, y = pending.pop()
+-        if x is y:
+-            continue
+-        if isinstance(x, tuple) and isinstance(y, tuple):
+-            if len(x) != len(y):
++        for x, y in pending[-1]:
++            if isinstance(x, FunctionValue) or isinstance(y, FunctionValue):
++                raise Fault("type error")
++            if isinstance(x, tuple) and isinstance(y, tuple):
++                if len(x) != len(y):
++                    return False
++                pair = (id(x), id(y))
++                if pair not in seen:
++                    seen.add(pair)
++                    pending.append(zip(x, y))
++                    break
++            elif x != y:  # at most one is a list, so this does not recurse
+                 return False
+-            pair = (id(x), id(y))
+-            if pair not in seen:
+-                seen.add(pair)
+-                pending.extend(zip(x, y))
+-        elif x != y:  # at most one is a list, so this does not recurse
+-            return False
++        else:
++            pending.pop()
+     return True
+ 
+ 
+@@ -135,8 +151,8 @@ def _multiply(a: Value, b: Value) -> Value:
+     if isinstance(a, (str, tuple)):
+         return _repeat(a, _integer(b))
+     if isinstance(b, (str, tuple)):
+-        return _repeat(b, a)
+-    return integers.multiply(a, b)
++        return _repeat(b, _integer(a))
++    return integers.multiply(_integer(a), _integer(b))
+ 
+ 
+ def _arithmetic(
+@@ -219,22 +235,99 @@ def _range(start: Value, stop: Value) -> Value:
+     return tuple(range(first, end))
+ 
+ 
+-@dataclass(frozen=True, slots=True)
+-class Builtin:
++def _function(value: Value) -> FunctionValue:
++    if isinstance(value, FunctionValue):
++        return value
++    raise Fault("type error")
++
++
++# A built-in that calls functions is a generator: it yields each call it wants
++# made, is sent the result, and returns its own result. The VM makes the calls,
++# so they do not use the Python stack.
++Steps: TypeAlias = Generator[tuple[FunctionValue, list[Value]], Value, Value]
++
++
++def _map(function: Value, items: Value) -> Steps:
++    apply, elements = _function(function), _list(items)
++    results: list[Value] = []
++    for element in elements:
++        results.append((yield apply, [element]))
++    return tuple(results)
++
++
++def _filter(function: Value, items: Value) -> Steps:
++    apply, elements = _function(function), _list(items)
++    kept: list[Value] = []
++    for element in elements:
++        if truth((yield apply, [element])):
++            kept.append(element)
++    return tuple(kept)
++
++
++def _fold(function: Value, initial: Value, items: Value) -> Steps:
++    apply, elements = _function(function), _list(items)
++    result = initial
++    for element in elements:
++        result = yield apply, [result, element]
++    return result
++
++
++def _sort(items: Value, key: "Value | None" = None) -> Steps:
++    apply = None if key is None else _function(key)
++    elements = _list(items)
++    keys: list[Value] = []
++    if apply is None:
++        keys.extend(elements)
++    else:
++        for element in elements:
++            keys.append((yield apply, [element]))
++    order: list[int]
++    if all(isinstance(k, int) for k in keys):
++        numbers = [_integer(k) for k in keys]
++        order = sorted(range(len(keys)), key=numbers.__getitem__)
++    else:
++        strings = [_string(k) for k in keys]
++        order = sorted(range(len(keys)), key=strings.__getitem__)
++    return tuple(elements[i] for i in order)
++
++
++@dataclass(eq=False, slots=True)
++class _BuiltinFunction(FunctionValue):
+     min_args: int
+     max_args: int | None
++
++    def accepts(self, count: int) -> bool:
++        return self.min_args <= count and (
++            self.max_args is None or count <= self.max_args
++        )
++
++
++@dataclass(eq=False, slots=True)
++class Builtin(_BuiltinFunction):
+     apply: Callable[[list[Value]], Value]
+ 
+ 
+-BUILTINS: dict[str, Builtin] = {
+-    "abs": Builtin(1, 1, lambda args: integers.checked(abs(_integer(args[0])))),
+-    "min": Builtin(1, None, lambda args: min(map(_integer, args))),
+-    "max": Builtin(1, None, lambda args: max(map(_integer, args))),
+-    "gcd": Builtin(2, 2, lambda args: integers.checked(math.gcd(*map(_integer, args)))),
+-    "len": Builtin(1, 1, lambda args: len(_sequence(args[0]))),
+-    "str": Builtin(1, 1, lambda args: _to_text(args[0])),
+-    "int": Builtin(1, 1, lambda args: _to_integer(args[0])),
+-    "push": Builtin(2, 2, lambda args: _push(*args)),
+-    "slice": Builtin(3, 3, lambda args: _slice(*args)),
+-    "range": Builtin(2, 2, lambda args: _range(*args)),
++@dataclass(eq=False, slots=True)
++class HigherOrder(_BuiltinFunction):
++    start: Callable[[list[Value]], Steps]
++
++
++BUILTINS: dict[str, Builtin | HigherOrder] = {
++    str(builtin.name): builtin
++    for builtin in (
++        Builtin("abs", 1, 1, lambda a: integers.checked(abs(_integer(a[0])))),
++        Builtin("min", 1, None, lambda a: min(map(_integer, a))),
++        Builtin("max", 1, None, lambda a: max(map(_integer, a))),
++        Builtin("gcd", 2, 2, lambda a: integers.checked(math.gcd(*map(_integer, a)))),
++        Builtin("len", 1, 1, lambda a: len(_sequence(a[0]))),
++        Builtin("str", 1, 1, lambda a: _to_text(a[0])),
++        Builtin("int", 1, 1, lambda a: _to_integer(a[0])),
++        Builtin("push", 2, 2, lambda a: _push(*a)),
++        Builtin("slice", 3, 3, lambda a: _slice(*a)),
++        Builtin("range", 2, 2, lambda a: _range(*a)),
++        HigherOrder("map", 2, 2, lambda a: _map(*a)),
++        HigherOrder("filter", 2, 2, lambda a: _filter(*a)),
++        HigherOrder("fold", 3, 3, lambda a: _fold(*a)),
++        HigherOrder("sort", 1, 2, lambda a: _sort(*a)),
++    )
+ }
+diff --git a/ember/vm.py b/ember/vm.py
+index e287c72..26d9f62 100644
+--- a/ember/vm.py
++++ b/ember/vm.py
+@@ -1,14 +1,18 @@
+ """Runs parsed statements. Calls use an explicit frame stack, not recursion."""
+ 
+ from collections.abc import Iterable
+-from typing import TextIO
++from dataclasses import dataclass
++from typing import NamedTuple, TextIO
+ 
+-from ember.code import Code, Define, Function, Let, Op, Print, Statement
+-from ember.errors import EmberError, Fault
++from ember.code import Closure, Code, Define, Let, Op, Print, Statement
++from ember.errors import EmberError, Fault, Pos
+ from ember.values import (
+     BINARY_OPERATORS,
+     BUILTINS,
+     Builtin,
++    FunctionValue,
++    HigherOrder,
++    Steps,
+     Value,
+     index,
+     negate,
+@@ -19,20 +23,40 @@ from ember.values import (
+ MAX_DEPTH = 10000
+ 
+ 
++class _Caller(NamedTuple):
++    """A suspended piece of code."""
++
++    code: Code
++    pc: int
++    local: list[Value]
++    captured: tuple[Value, ...]
++    depth: int
++
++
++@dataclass(slots=True)
++class _Pending:
++    """A built-in that is waiting for a function it called."""
++
++    steps: Steps
++    pos: Pos  # of the built-in's call, where its errors are reported
++    depth: int
++    started: bool = False
++
++
+ class Machine:
+     def __init__(self, output: TextIO) -> None:
+         self._output = output
+-        self._globals: dict[str, Value | Function | Builtin] = dict(BUILTINS)
++        self._globals: dict[str, Value] = dict(BUILTINS)
+ 
+     def run(self, statements: Iterable[Statement]) -> None:
+         for statement in statements:
+             match statement:
+-                case Let(name, code):
+-                    self._globals[name] = self._evaluate(code)[0]
+-                case Define(name, function):
+-                    self._globals[name] = function
+-                case Print(code):
+-                    values = self._evaluate(code)
++                case Let(name, code, size):
++                    self._globals[name] = self._evaluate(code, size)[0]
++                case Define(name, proto):
++                    self._globals[name] = Closure(name, proto, ())
++                case Print(code, size):
++                    values = self._evaluate(code, size)
+                     # Piece by piece: joined, long strings could exhaust memory.
+                     for number, value in enumerate(values):
+                         if number:
+@@ -40,110 +64,134 @@ class Machine:
+                         self._output.writelines(pieces(value))
+                     self._output.write("\n")
+ 
+-    def _evaluate(self, code: Code) -> list[Value]:
++    def _evaluate(self, code: Code, size: int) -> list[Value]:
+         """Run top-level ``code`` and return the values it leaves behind."""
+         stack: list[Value] = []
+-        callees: list[Function | Builtin] = []
+-        frames: list[tuple[Code, int, list[Value]]] = []  # the suspended callers
+-        params: list[Value] = []
++        frames: list[_Caller | _Pending] = []
++        local: list[Value] = [0] * size
++        captured: tuple[Value, ...] = ()
++        depth = 0
+         pc = 0
+-        while True:
+-            if pc == len(code):
+-                if not frames:
+-                    return stack
+-                code, pc, params = frames.pop()
+-                continue
+-            instruction = code[pc]
+-            pc += 1
+-            op = instruction.op
+-            try:
+-                if op is Op.CONST:
+-                    stack.append(instruction.value)
+-                elif op is Op.LOAD_PARAM:
+-                    stack.append(params[instruction.arg])
+-                elif op is Op.BINARY:
+-                    right = stack.pop()
+-                    apply = BINARY_OPERATORS[instruction.name]
+-                    stack[-1] = apply(stack[-1], right)
+-                elif op is Op.JUMP_IF_FALSE:
+-                    if not truth(stack.pop()):
+-                        pc = instruction.arg
+-                elif op is Op.JUMP_IF_TRUE:
+-                    if truth(stack.pop()):
++        pos = Pos(1, 1)  # where a Fault is reported
++        try:
++            while True:
++                # A call to make: the function and its arguments.
++                call: tuple[FunctionValue, list[Value]]
++                if pc < len(code):
++                    instruction = code[pc]
++                    pc += 1
++                    op = instruction.op
++                    pos = instruction.pos
++                    if op is Op.CONST:
++                        stack.append(instruction.value)
++                    elif op is Op.LOAD_LOCAL:
++                        stack.append(local[instruction.arg])
++                    elif op is Op.BINARY:
++                        right = stack.pop()
++                        apply = BINARY_OPERATORS[instruction.name]
++                        stack[-1] = apply(stack[-1], right)
++                    elif op is Op.JUMP_IF_FALSE:
++                        if not truth(stack.pop()):
++                            pc = instruction.arg
++                    elif op is Op.JUMP_IF_TRUE:
++                        if truth(stack.pop()):
++                            pc = instruction.arg
++                    elif op is Op.JUMP:
+                         pc = instruction.arg
+-                elif op is Op.JUMP:
+-                    pc = instruction.arg
+-                elif op is Op.LOAD_GLOBAL:
+-                    value = self._globals.get(instruction.name)
+-                    if value is None:
+-                        raise EmberError(
+-                            instruction.pos, f"undefined name '{instruction.name}'"
+-                        )
+-                    if isinstance(value, (Function, Builtin)):
+-                        raise EmberError(
+-                            instruction.pos, f"'{instruction.name}' is not a value"
+-                        )
+-                    stack.append(value)
+-                elif op is Op.CALLEE:
+-                    target = self._globals.get(instruction.name)
+-                    if target is None:
+-                        raise EmberError(
+-                            instruction.pos, f"undefined name '{instruction.name}'"
+-                        )
+-                    if not isinstance(target, (Function, Builtin)):
+-                        raise EmberError(
+-                            instruction.pos, f"'{instruction.name}' is not a function"
+-                        )
+-                    callees.append(target)
+-                elif op is Op.PARAM_CALLEE:
+-                    raise EmberError(
+-                        instruction.pos, f"'{instruction.name}' is not a function"
+-                    )
+-                elif op is Op.CALL:
+-                    callee = callees.pop()
+-                    count = instruction.arg
+-                    start = len(stack) - count
+-                    args = stack[start:]
+-                    del stack[start:]
+-                    if isinstance(callee, Builtin):
+-                        too_many = (
+-                            callee.max_args is not None and count > callee.max_args
+-                        )
+-                        if count < callee.min_args or too_many:
++                    elif op is Op.LOAD_GLOBAL:
++                        value = self._globals.get(instruction.name)
++                        if value is None:
+                             raise EmberError(
+-                                instruction.pos, "wrong number of arguments"
++                                pos, f"undefined name '{instruction.name}'"
+                             )
+-                        stack.append(callee.apply(args))
++                        stack.append(value)
++                    elif op is Op.LOAD_CAPTURE:
++                        stack.append(captured[instruction.arg])
++                    elif op is Op.STORE_LOCAL:
++                        local[instruction.arg] = stack.pop()
++                    elif op is Op.CALLEE:
++                        if not isinstance(stack[-1], FunctionValue):
++                            what = f"'{instruction.name}'" if instruction.name else "it"
++                            raise EmberError(pos, f"{what} is not a function")
++                    elif op is Op.MAKE_FUNCTION:
++                        proto = instruction.proto
++                        assert proto is not None
++                        values = tuple(
++                            local[number] if how is Op.LOAD_LOCAL else captured[number]
++                            for how, number in proto.captures
++                        )
++                        stack.append(Closure(None, proto, values))
++                    elif op is Op.INDEX:
++                        position = stack.pop()
++                        stack[-1] = index(stack[-1], position)
++                    elif op is Op.BUILD_LIST:
++                        start = len(stack) - instruction.arg
++                        elements = tuple(stack[start:])
++                        del stack[start:]
++                        stack.append(elements)
++                    elif op is Op.NEGATE:
++                        stack[-1] = negate(stack[-1])
++                    elif op is Op.NOT:
++                        stack[-1] = int(not truth(stack[-1]))
++                    elif op is Op.TO_BOOL:
++                        stack[-1] = int(truth(stack[-1]))
++                    if op is not Op.CALL:
++                        continue
++                    start = len(stack) - instruction.arg
++                    function = stack[start - 1]
++                    assert isinstance(function, FunctionValue)  # see CALLEE
++                    call = function, stack[start:]
++                    del stack[start - 1 :]
++                    # If the caller has nothing left to do, let go of its
++                    # locals: accumulator lists would pile up otherwise.
++                    resume = pc
++                    while resume < len(code) and code[resume].op is Op.JUMP:
++                        resume = code[resume].arg
++                    if resume == len(code):
++                        frames.append(_Caller(code, resume, [], (), depth))
+                     else:
+-                        if count != callee.arity:
+-                            raise EmberError(
+-                                instruction.pos, "wrong number of arguments"
+-                            )
+-                        if len(frames) >= MAX_DEPTH:
+-                            raise EmberError(instruction.pos, "recursion limit")
+-                        # If the caller has nothing left to do, let go of its
+-                        # parameters: accumulator lists would pile up otherwise.
+-                        resume = pc
+-                        while resume < len(code) and code[resume].op is Op.JUMP:
+-                            resume = code[resume].arg
+-                        if resume == len(code):
+-                            frames.append((code, resume, []))
++                        frames.append(_Caller(code, pc, local, captured, depth))
++                elif not frames:
++                    return stack
++                else:
++                    frame = frames.pop()
++                    if isinstance(frame, _Caller):
++                        code, pc, local, captured, depth = frame
++                        continue
++                    pos, depth = frame.pos, frame.depth
++                    try:
++                        if frame.started:
++                            call = frame.steps.send(stack.pop())
+                         else:
+-                            frames.append((code, pc, params))
+-                        code, pc, params = callee.body, 0, args
+-                elif op is Op.INDEX:
+-                    position = stack.pop()
+-                    stack[-1] = index(stack[-1], position)
+-                elif op is Op.BUILD_LIST:
+-                    start = len(stack) - instruction.arg
+-                    elements = tuple(stack[start:])
+-                    del stack[start:]
+-                    stack.append(elements)
+-                elif op is Op.NEGATE:
+-                    stack[-1] = negate(stack[-1])
+-                elif op is Op.NOT:
+-                    stack[-1] = int(not truth(stack[-1]))
+-                elif op is Op.TO_BOOL:
+-                    stack[-1] = int(truth(stack[-1]))
+-            except Fault as fault:
+-                raise EmberError(instruction.pos, str(fault)) from fault
++                            frame.started = True
++                            call = next(frame.steps)
++                    except StopIteration as done:
++                        stack.append(done.value)
++                        continue
++                    frames.append(frame)
++
++                # Make the call. Unless it enters a function, no code is left to
++                # run, so that the frame on top is resumed next.
++                function, args = call
++                code, pc = [], 0
++                local, captured = [], ()
++                if isinstance(function, Closure):
++                    proto = function.proto
++                    if len(args) != proto.arity:
++                        raise EmberError(pos, "wrong number of arguments")
++                    if depth >= MAX_DEPTH:
++                        raise EmberError(pos, "recursion limit")
++                    depth += 1
++                    args.extend([0] * (proto.size - proto.arity))
++                    code = proto.body
++                    local, captured = args, function.captured
++                else:
++                    assert isinstance(function, (Builtin, HigherOrder))
++                    if not function.accepts(len(args)):
++                        raise EmberError(pos, "wrong number of arguments")
++                    if isinstance(function, Builtin):
++                        stack.append(function.apply(args))
++                    else:
++                        frames.append(_Pending(function.start(args), pos, depth))
++        except Fault as fault:
++            raise EmberError(pos, str(fault)) from fault
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 85bc9f5..deecae2 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -10,7 +10,7 @@ from ember.vm import Machine
+ WORDS = (
+     "print let fn if then else and or not a f abs min gcd 0 1 2 63 "
+     "9223372036854775807 + - * / % ** == < = ( ) , # @ len str int "
+-    '"" "a" "-12" "\\n" "\\q" " \\ [ ] [ ] push slice range'
++    '"" "a" "-12" "\\n" "\\q" " \\ [ ] [ ] push slice range in => fn( ) map filter fold sort x'
+ ).split()
+ 
+ 
+diff --git a/tests/test_ember.py b/tests/test_ember.py
+index 3492bf8..3f5682c 100644
+--- a/tests/test_ember.py
++++ b/tests/test_ember.py
+@@ -73,7 +73,7 @@ class EmberTest(unittest.TestCase):
+         self.assert_output("print if 0 then x else if 1 then 2 else y", "2")
+ 
+     def test_names_and_calls(self) -> None:
+-        self.assert_error("print abs", "1:7", "'abs' is not a value")
++        self.assert_output("print abs", "<fn abs>")
+         self.assert_error("let a = 1\nprint a(1 / 0)", "2:7", "'a' is not a fun")
+         self.assert_error("print f(1 / 0)", "1:7", "undefined name")
+         self.assert_error("fn f(a) = a\nprint f(1, 1 / 0)", "2:14", "division")
+@@ -183,6 +183,118 @@ class EmberTest(unittest.TestCase):
+         self.assert_output('print [] == "", [1] == ["1"], [] != []', "0 0 0")
+         self.assert_output("print len(range(0, 1000000))", "1000000")
+ 
++    def test_functions_as_values(self) -> None:
++        self.assert_output(
++            "fn f() = 1\nprint f, map, fn() => 1, [abs], str(f)",
++            "<fn f> <fn map> <fn> [<fn abs>] <fn f>",
++        )
++        self.assert_output("let g = abs\nprint g(-3), (fn(x) => x)(4)", "3 4")
++        self.assert_output(
++            "let add = fn(a) => fn(b) => fn(c) => a + b + c + d\nlet d = 1000\n"
++            "print add(1)(20)(300)",
++            "1321",
++        )
++        self.assert_output(
++            "print let x = 1 in let f = fn() => x in let x = 2 in [f(), x]", "[1, 2]"
++        )
++        self.assert_output("let x = 5\nprint let x = x + 1 in x, x", "6 5")
++        self.assert_output(
++            "print (let a = 1 in a) + (let b = 2 in fn(c) => let d = c in b + d)(3)",
++            "6",
++        )
++        self.assert_output("fn f(x) = g()\nfn g() = x\nlet x = 7\nprint f(1)", "7")
++        self.assert_output(
++            "print [1, abs] == [2, abs], [abs] == 1, [abs] != []", "0 0 1"
++        )
++
++    def test_higher_order(self) -> None:
++        self.assert_output("print map(abs, [-1]), map(len, []), sort([])", "[1] [] []")
++        self.assert_output("print fold(push, [], [1, 2])", "[1, 2]")
++        self.assert_output(
++            'print sort(["b", "a", "B"]), sort(["ccc", "a", "bb", "d"], len)',
++            "[B, a, b] [a, d, bb, ccc]",
++        )
++        self.assert_output(
++            "print map(sort, [[2, 1]]), fold(map, abs, [])", "[[1, 2]] <fn abs>"
++        )
++        self.assert_output(
++            "print map(fn(x) => map(fn(y) => x * y, [1, 2]), [1, 2])",
++            "[[1, 2], [2, 4]]",
++        )
++
++    def test_function_errors(self) -> None:
++        for source, where, what in [
++            ("print 1(2)", "1:8", "it is not a function"),
++            ("let a = 1\nprint (a)(1 / 0)", "2:10", ""),
++            ("print [1][0](2)", "1:13", ""),
++            ("fn f() = 1\nprint f()()", "2:10", ""),
++            ("print (abs)(1, 2)", "1:12", "wrong number"),
++            ("print (g)(1)", "1:8", "undefined name"),
++            ("print g(1)(2)", "1:7", "undefined name"),
++            ("print [abs] == [abs]", "1:13", "type error"),
++            ("let a = [abs]\nprint a != a", "2:9", "type error"),
++            ("print abs == 1", "1:11", "type error"),
++            ("print [1, abs] == [1, 2]", "1:16", "type error"),
++            ("print abs + 1", "1:11", "type error"),
++            ("print abs * 2", "1:11", "type error"),
++            ('print "a" * abs', "1:11", "type error"),
++            ("print abs * []", "1:11", "type error"),
++            ("print [] * abs", "1:10", "type error"),
++            ("print 2 * abs", "1:9", "type error"),
++            ("print abs < abs", "1:11", "type error"),
++            ("print len(abs)", "1:7", "type error"),
++            ("print abs[0]", "1:10", "type error"),
++            ("print not abs", "1:7", "type error"),
++            ("print map(1, [])", "1:7", "type error"),
++            ("print map(abs, 1)", "1:7", "type error"),
++            ("print sort([], 1)", "1:7", "type error"),
++            ('print sort([1, "a"])', "1:7", "type error"),
++            ("print sort([[]])", "1:7", "type error"),
++            ("print filter(fn(x) => [], [1])", "1:7", "type error"),
++            ('print map(abs, ["a"])', "1:7", "type error"),
++            ("print map(gcd, [1])", "1:7", "wrong number"),
++            ("print  map(fn() => 1, [1])", "1:8", "wrong number"),
++            ("print (map)(fn() => 1, [1])", "1:12", "wrong number"),
++            ("print map(fn(x) => 1 / x, [0])", "1:22", "division"),
++            ("print map(fn(x) => x, [1], 2)", "1:7", "wrong number"),
++            ("print let x = x in x", "1:15", "undefined name"),
++            ("let x = 1 in x", "1:11", ""),
++            ("print 1 + fn() => 1", "1:11", ""),
++            ("print not let a = 1 in a", "1:11", ""),
++            ("print fn(a, a) => 1", "1:13", ""),
++            ("print fn(map) => 1", "1:10", ""),
++            ("print let sort = 1 in 1", "1:11", ""),
++            ("print fn f() => 1", "1:10", ""),
++            ("let in = 1", "1:5", ""),
++            ("print 1 => 2", "1:9", ""),
++        ]:
++            with self.subTest(source):
++                self.assert_error(source, where, what)
++
++    def test_recursion_through_builtins(self) -> None:
++        down = "fn d(n) = if n <= 1 then 0 else map(d, [n - 1])[0]\n"
++        self.assert_output(down + "print d(10000)", "0")
++        self.assert_error(down + "print d(10001)", "1:33", "recursion limit")
++        leaf = "fn d(n) = if n == 1 then map(abs, [0])[0] else d(n - 1)\n"
++        self.assert_output(leaf + "print d(10000)", "0")
++        # Depth is restored after each call that a built-in makes.
++        self.assert_output("print len(map(fn(x) => x, range(0, 100000)))", "100000")
++        self.assert_output(
++            "fn d(n) = if n == 0 then 0 else fold(fn(a, x) => d(x), 0, [n - 1])\n"
++            "print d(4999), sort([2, 1], fn(x) => d(x))",
++            "0 [2, 1]",
++        )
++
++    def test_long_chains_of_functions(self) -> None:
++        self.assert_output(
++            "fn w(n, f) = if n == 0 then f else w(n - 1, fn() => f)\n"
++            "fn c(n, f) = if n == 0 then f else c(n - 1, w(9000, f))\n"
++            "let f = c(30, 1)\nprint 1\nlet f = 1\nprint f",
++            "1\n1",
++        )
++        self.assert_output("print " + "fn(a) => " * 3000 + "a", "<fn>")
++        self.assert_output("print " + "let a = 1 in " * 20000 + "a", "1")
++
+     def test_deep_and_shared_lists(self) -> None:
+         nest = "[" * 20000 + "]" * 20000
+         self.assert_output("print " + nest, nest)

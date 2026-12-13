@@ -1,0 +1,562 @@
+ ember/cli.py          |  11 ++-
+ ember/interpreter.py  | 194 ++++++++++++++++++++++++++++++++++++++------------
+ ember/nodes.py        |  13 +++-
+ ember/parser.py       |  47 ++++++++++--
+ tests/test_strings.py |  74 +++++++++++++++++++
+ 5 files changed, 284 insertions(+), 55 deletions(-)
+
+diff --git a/ember/cli.py b/ember/cli.py
+index 2e34bb9..caf2396 100644
+--- a/ember/cli.py
++++ b/ember/cli.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import io
+ import sys
+ import threading
+ from pathlib import Path
+@@ -53,6 +54,12 @@ def run_with_large_stack(argv: list[str], out: TextIO, err: TextIO) -> int:
+ 
+ 
+ def main() -> int:
+-    code = run_with_large_stack(sys.argv[1:], sys.stdout, sys.stderr)
+-    sys.stdout.flush()
++    # Program output may contain any Unicode text, so it is always written as UTF-8 with
++    # line feeds, whatever the locale of the host.
++    stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", newline="\n")
++    try:
++        code = run_with_large_stack(sys.argv[1:], stdout, sys.stderr)
++        stdout.flush()
++    finally:
++        stdout.detach()
+     return code
+diff --git a/ember/interpreter.py b/ember/interpreter.py
+index cc67632..10fdac6 100644
+--- a/ember/interpreter.py
++++ b/ember/interpreter.py
+@@ -10,8 +10,8 @@ from ember.nodes import (
+     And,
+     Binary,
+     Call,
+-    Expr,
+     EmberError,
++    Expr,
+     FnDef,
+     If,
+     Let,
+@@ -21,16 +21,20 @@ from ember.nodes import (
+     Or,
+     Print,
+     Stmt,
++    Str,
++    Value,
+     Var,
+ )
+ from ember.parser import BUILTINS
+ 
+ MIN_INT = -9223372036854775808
+ MAX_INT = 9223372036854775807
++MAX_STR = 1000000
+ MAX_DEPTH = 10000
++DIGITS = "0123456789"
+ 
+ # Parameters of the function currently running (empty at top level).
+-Frame = dict[str, int]
++Frame = dict[str, Value]
+ 
+ 
+ @dataclass(frozen=True)
+@@ -45,6 +49,24 @@ def _checked(value: int, line: int, col: int) -> int:
+     return value
+ 
+ 
++def _type_error(line: int, col: int) -> EmberError:
++    return EmberError(line, col, "type error")
++
++
++def _as_int(value: Value, line: int, col: int) -> int:
++    """Return an integer operand, or raise a type error at the given position."""
++    if isinstance(value, int):
++        return value
++    raise _type_error(line, col)
++
++
++def _equal(a: Value, b: Value) -> bool:
++    # Values of different kinds are never equal.
++    if isinstance(a, str) != isinstance(b, str):
++        return False
++    return a == b
++
++
+ def _divide(op: str, a: int, b: int, line: int, col: int) -> int:
+     if b == 0:
+         raise EmberError(line, col, "division by zero")
+@@ -72,10 +94,47 @@ def _power(base: int, exponent: int, line: int, col: int) -> int:
+     return _checked(base**exponent, line, col)
+ 
+ 
++def _concat(a: str, b: str, line: int, col: int) -> str:
++    if len(a) + len(b) > MAX_STR:
++        raise EmberError(line, col, "string too long")
++    return a + b
++
++
++def _repeat(text: str, count: int, line: int, col: int) -> str:
++    if count < 0:
++        raise EmberError(line, col, "negative repeat count")
++    if count == 0 or text == "":
++        return ""
++    # Equivalent to len(text) * count > MAX_STR, without building the product first.
++    if count > MAX_STR // len(text):
++        raise EmberError(line, col, "string too long")
++    return text * count
++
++
++def _parse_int(text: str) -> int | None:
++    """Parse an optional sign and ASCII digits; None if it is not a 64-bit integer."""
++    sign = ""
++    digits = text
++    if text[:1] in ("+", "-"):
++        sign, digits = text[0], text[1:]
++    if digits == "" or any(ch not in DIGITS for ch in digits):
++        return None
++    significant = digits.lstrip("0")
++    # Checked before converting, so very long digit strings are never handed to int().
++    if len(significant) > 19:
++        return None
++    value = int(significant or "0")
++    if sign == "-":
++        value = -value
++    if value < MIN_INT or value > MAX_INT:
++        return None
++    return value
++
++
+ class Interpreter:
+     def __init__(self, out: TextIO) -> None:
+         self._out = out
+-        self._globals: dict[str, int | UserFunction] = {}
++        self._globals: dict[str, Value | UserFunction] = {}
+         self._depth = 0
+ 
+     def run(self, program: list[Stmt]) -> None:
+@@ -93,9 +152,11 @@ class Interpreter:
+ 
+     # ----- expressions --------------------------------------------------------------
+ 
+-    def _eval(self, env: Frame, expr: Expr) -> int:
++    def _eval(self, env: Frame, expr: Expr) -> Value:
+         if isinstance(expr, Num):
+             return expr.value
++        if isinstance(expr, Str):
++            return expr.value
+         if isinstance(expr, Var):
+             return self._variable(env, expr)
+         if isinstance(expr, Call):
+@@ -103,23 +164,29 @@ class Interpreter:
+         if isinstance(expr, Binary):
+             return self._binary(env, expr)
+         if isinstance(expr, Neg):
+-            return _checked(-self._eval(env, expr.operand), expr.line, expr.col)
++            operand = _as_int(self._eval(env, expr.operand), expr.line, expr.col)
++            return _checked(-operand, expr.line, expr.col)
+         if isinstance(expr, Not):
+-            return 0 if self._eval(env, expr.operand) != 0 else 1
++            return 0 if self._condition(env, expr.operand, expr) != 0 else 1
+         if isinstance(expr, And):
+-            if self._eval(env, expr.left) == 0:
++            if self._condition(env, expr.left, expr) == 0:
+                 return 0
+-            return 1 if self._eval(env, expr.right) != 0 else 0
++            return 1 if self._condition(env, expr.right, expr) != 0 else 0
+         if isinstance(expr, Or):
+-            if self._eval(env, expr.left) != 0:
++            if self._condition(env, expr.left, expr) != 0:
+                 return 1
+-            return 1 if self._eval(env, expr.right) != 0 else 0
++            return 1 if self._condition(env, expr.right, expr) != 0 else 0
+         # If
+-        if self._eval(env, expr.cond) != 0:
++        if self._condition(env, expr.cond, expr) != 0:
+             return self._eval(env, expr.then)
+         return self._eval(env, expr.other)
+ 
+-    def _variable(self, env: Frame, expr: Var) -> int:
++    def _condition(self, env: Frame, operand: Expr, owner: Not | And | Or | If) -> int:
++        """Evaluate an operand that must be an integer; errors are at the owner's keyword."""
++        value = self._eval(env, operand)
++        return _as_int(value, owner.line, owner.col)
++
++    def _variable(self, env: Frame, expr: Var) -> Value:
+         if expr.name in env:
+             return env[expr.name]
+         bound = self._globals.get(expr.name)
+@@ -127,51 +194,57 @@ class Interpreter:
+             if expr.name in BUILTINS:
+                 raise EmberError(expr.line, expr.col, f"{expr.name!r} is not a value")
+             raise EmberError(expr.line, expr.col, f"undefined name {expr.name!r}")
+-        if isinstance(bound, int):
+-            return bound
+-        raise EmberError(expr.line, expr.col, f"{expr.name!r} is not a value")
++        if isinstance(bound, UserFunction):
++            raise EmberError(expr.line, expr.col, f"{expr.name!r} is not a value")
++        return bound
+ 
+-    def _binary(self, env: Frame, expr: Binary) -> int:
++    def _binary(self, env: Frame, expr: Binary) -> Value:
+         left = self._eval(env, expr.left)
+         right = self._eval(env, expr.right)
+         op = expr.op
+         line, col = expr.line, expr.col
++        if op == "==":
++            return int(_equal(left, right))
++        if op == "!=":
++            return int(not _equal(left, right))
++        if op in ("<", "<=", ">", ">="):
++            if isinstance(left, int) and isinstance(right, int):
++                return int(_relation(op, left, right))
++            if isinstance(left, str) and isinstance(right, str):
++                return int(_relation(op, left, right))
++            raise _type_error(line, col)
+         if op == "+":
+-            return _checked(left + right, line, col)
+-        if op == "-":
+-            return _checked(left - right, line, col)
++            if isinstance(left, str) and isinstance(right, str):
++                return _concat(left, right, line, col)
++            return _checked(_as_int(left, line, col) + _as_int(right, line, col), line, col)
++        if op == "*" and isinstance(left, str):
++            return _repeat(left, _as_int(right, line, col), line, col)
++        if op == "*" and isinstance(right, str):
++            return _repeat(right, _as_int(left, line, col), line, col)
++        a = _as_int(left, line, col)
++        b = _as_int(right, line, col)
+         if op == "*":
+-            return _checked(left * right, line, col)
++            return _checked(a * b, line, col)
++        if op == "-":
++            return _checked(a - b, line, col)
+         if op in ("/", "%"):
+-            return _divide(op, left, right, line, col)
+-        if op == "**":
+-            return _power(left, right, line, col)
+-        if op == "==":
+-            return int(left == right)
+-        if op == "!=":
+-            return int(left != right)
+-        if op == "<":
+-            return int(left < right)
+-        if op == "<=":
+-            return int(left <= right)
+-        if op == ">":
+-            return int(left > right)
+-        return int(left >= right)
+-
+-    def _call(self, env: Frame, expr: Call) -> int:
++            return _divide(op, a, b, line, col)
++        return _power(a, b, line, col)
++
++    def _call(self, env: Frame, expr: Call) -> Value:
+         name = expr.name
+         if name in env:
+             raise EmberError(expr.line, expr.col, f"{name!r} is not a function")
+         bound = self._globals.get(name)
+-        if isinstance(bound, int):
+-            raise EmberError(expr.line, expr.col, f"{name!r} is not a function")
+         if isinstance(bound, UserFunction):
+             return self._call_user(env, expr, bound)
++        if bound is not None:
++            raise EmberError(expr.line, expr.col, f"{name!r} is not a function")
+         if name in BUILTINS:
+             return self._call_builtin(env, expr)
+         raise EmberError(expr.line, expr.col, f"undefined name {name!r}")
+ 
+-    def _call_user(self, env: Frame, expr: Call, fn: UserFunction) -> int:
++    def _call_user(self, env: Frame, expr: Call, fn: UserFunction) -> Value:
+         args = [self._eval(env, arg) for arg in expr.args]
+         if len(args) != len(fn.params):
+             raise EmberError(expr.line, expr.col, "wrong number of arguments")
+@@ -183,20 +256,51 @@ class Interpreter:
+         self._depth -= 1
+         return result
+ 
+-    def _call_builtin(self, env: Frame, expr: Call) -> int:
++    def _call_builtin(self, env: Frame, expr: Call) -> Value:
+         name = expr.name
+         line, col = expr.line, expr.col
+         args = [self._eval(env, arg) for arg in expr.args]
+-        if name == "abs":
++        if name in ("abs", "len", "str", "int"):
+             if len(args) != 1:
+                 raise EmberError(line, col, "wrong number of arguments")
+-            return _checked(abs(args[0]), line, col)
++            return _unary_builtin(name, args[0], line, col)
+         if name == "gcd":
+             if len(args) != 2:
+                 raise EmberError(line, col, "wrong number of arguments")
+-            return _checked(math.gcd(args[0], args[1]), line, col)
++            a = _as_int(args[0], line, col)
++            b = _as_int(args[1], line, col)
++            return _checked(math.gcd(a, b), line, col)
+         if not args:
+             raise EmberError(line, col, "wrong number of arguments")
++        ints = [_as_int(arg, line, col) for arg in args]
+         if name == "min":
+-            return min(args)
+-        return max(args)
++            return min(ints)
++        return max(ints)
++
++
++def _relation[T: (int, str)](op: str, left: T, right: T) -> bool:
++    # Integers compare numerically; strings by code point, a prefix being smaller.
++    if op == "<":
++        return left < right
++    if op == "<=":
++        return left <= right
++    if op == ">":
++        return left > right
++    return left >= right
++
++
++def _unary_builtin(name: str, arg: Value, line: int, col: int) -> Value:
++    if name == "len":
++        if not isinstance(arg, str):
++            raise _type_error(line, col)
++        return len(arg)
++    if name == "str":
++        return arg if isinstance(arg, str) else str(arg)
++    if name == "int":
++        if isinstance(arg, int):
++            return arg
++        parsed = _parse_int(arg)
++        if parsed is None:
++            raise EmberError(line, col, "invalid integer")
++        return parsed
++    return _checked(abs(_as_int(arg, line, col)), line, col)
+diff --git a/ember/nodes.py b/ember/nodes.py
+index e3c13c6..14707eb 100644
+--- a/ember/nodes.py
++++ b/ember/nodes.py
+@@ -15,6 +15,10 @@ class EmberError(Exception):
+         self.message = message
+ 
+ 
++# A runtime value: a signed 64-bit integer or a string.
++Value = int | str
++
++
+ @dataclass(frozen=True)
+ class Num:
+     value: int
+@@ -22,6 +26,13 @@ class Num:
+     col: int
+ 
+ 
++@dataclass(frozen=True)
++class Str:
++    value: str
++    line: int
++    col: int
++
++
+ @dataclass(frozen=True)
+ class Var:
+     name: str
+@@ -85,7 +96,7 @@ class If:
+     col: int
+ 
+ 
+-Expr = Num | Var | Call | Neg | Not | Binary | And | Or | If
++Expr = Num | Str | Var | Call | Neg | Not | Binary | And | Or | If
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/ember/parser.py b/ember/parser.py
+index 4481664..e2958df 100644
+--- a/ember/parser.py
++++ b/ember/parser.py
+@@ -13,8 +13,8 @@ from ember.nodes import (
+     And,
+     Binary,
+     Call,
+-    Expr,
+     EmberError,
++    Expr,
+     FnDef,
+     If,
+     Let,
+@@ -24,27 +24,31 @@ from ember.nodes import (
+     Or,
+     Print,
+     Stmt,
++    Str,
+     Var,
+ )
+ 
+ MAX_INT = 9223372036854775807
+-BUILTINS = frozenset({"abs", "min", "max", "gcd"})
++BUILTINS = frozenset({"abs", "min", "max", "gcd", "len", "str", "int"})
+ KEYWORDS = frozenset({"let", "fn", "print", "if", "then", "else", "and", "or", "not"})
+ COMPARE_OPS = frozenset({"==", "!=", "<", "<=", ">", ">="})
+ TWO_CHAR_SYMBOLS = frozenset({"**", "==", "!=", "<=", ">="})
+ ONE_CHAR_SYMBOLS = "+-*/%<>=(),"
+ NAME_START = string.ascii_letters + "_"
+ NAME_CHARS = string.ascii_letters + string.digits + "_"
++DIGITS = "0123456789"
++STRING_ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+ 
+ 
+ @dataclass(frozen=True)
+ class Token:
+-    # kind is one of: "int", "name", "kw", "sym", "end"
++    # kind is one of: "int", "str", "name", "kw", "sym", "end"
+     kind: str
+     text: str
+     line: int
+     col: int
+-    value: int = 0
++    value: int = 0  # the integer of an "int" token
++    string: str = ""  # the decoded contents of a "str" token
+ 
+ 
+ class LineParser:
+@@ -75,9 +79,12 @@ class LineParser:
+             return self._finished
+ 
+         ch = text[i]
+-        if ch in "0123456789":
++        if ch == '"':
++            return self._lex_string(i, col)
++
++        if ch in DIGITS:
+             j = i
+-            while j < n and text[j] in "0123456789":
++            while j < n and text[j] in DIGITS:
+                 j += 1
+             digits = text[i:j]
+             self._pos = j
+@@ -105,7 +112,30 @@ class LineParser:
+         if ch in ONE_CHAR_SYMBOLS:
+             self._pos = i + 1
+             return Token("sym", ch, self._line, col)
+-        raise EmberError(self._line, col, f"unexpected character {ch!r}")
++        raise EmberError(self._line, col, "unexpected character")
++
++    def _lex_string(self, start: int, col: int) -> Token:
++        """Read a string literal whose opening quote is at index `start` of the line."""
++        text = self._text
++        n = len(text)
++        chars: list[str] = []
++        j = start + 1
++        while True:
++            if j >= n:
++                # No closing quote on this line: reported at the opening quote.
++                raise EmberError(self._line, col, "unterminated string")
++            ch = text[j]
++            if ch == '"':
++                self._pos = j + 1
++                return Token("str", text[start : j + 1], self._line, col, string="".join(chars))
++            if ch == "\\":
++                if j + 1 >= n or text[j + 1] not in STRING_ESCAPES:
++                    raise EmberError(self._line, j + 1, "invalid escape sequence")
++                chars.append(STRING_ESCAPES[text[j + 1]])
++                j += 2
++            else:
++                chars.append(ch)
++                j += 1
+ 
+     def _peek(self) -> Token:
+         if self._ahead is None:
+@@ -290,6 +320,9 @@ class LineParser:
+         if token.kind == "int":
+             self._next()
+             return Num(token.value, token.line, token.col)
++        if token.kind == "str":
++            self._next()
++            return Str(token.string, token.line, token.col)
+         if token.kind == "name":
+             self._next()
+             if not self._is_sym(self._peek(), "("):
+diff --git a/tests/test_strings.py b/tests/test_strings.py
+new file mode 100644
+index 0000000..fb14da7
+--- /dev/null
++++ b/tests/test_strings.py
+@@ -0,0 +1,74 @@
++"""Behaviour checks for the string values and built-ins of the Ember language."""
++
++from __future__ import annotations
++
++import unittest
++
++from tests.test_language import fails, ok
++
++
++class StringTests(unittest.TestCase):
++    def test_literal_escapes_and_code_points(self) -> None:
++        self.assertEqual(ok('print "a\\tb\\n\\"\\\\"\n'), 'a\tb\n"\\\n')
++        self.assertEqual(ok('print len("é"), len("😀"), len("")\n'), "1 1 0\n")
++        self.assertEqual(ok('print "a#b" # comment\n'), "a#b\n")
++
++    def test_lexical_errors_positions(self) -> None:
++        self.assertTrue(fails('print "a\\qb"\n').startswith("error: 1:9: "))
++        self.assertTrue(fails('print "ab\\\n').startswith("error: 1:10: "))
++        self.assertTrue(fails('print "abc\\"\n').startswith("error: 1:7: "))
++        self.assertTrue(fails('print "abc\n').startswith("error: 1:7: "))
++
++    def test_concatenation_and_repetition(self) -> None:
++        self.assertEqual(ok('print "ab" + "c", "ab" * 3, 3 * "ab", "ab" * 0\n'), "abc ababab ababab \n")
++        self.assertEqual(ok('print "" * 9223372036854775807\n'), "\n")
++        self.assertTrue(fails('print "ab" * -1\n').startswith("error: 1:12: negative repeat count"))
++
++    def test_length_limit(self) -> None:
++        self.assertEqual(ok('print len("a" * 1000000)\n'), "1000000\n")
++        self.assertTrue(fails('print "a" * 1000001\n').startswith("error: 1:11: string too long"))
++        self.assertTrue(fails('print "a" * 999999 + "bb"\n').startswith("error: 1:20: string too long"))
++
++    def test_equality_and_ordering(self) -> None:
++        self.assertEqual(ok('print "abc" < "abd", "ab" < "abc", "Z" < "a"\n'), "1 1 1\n")
++        self.assertEqual(ok('print 1 == "1", 1 != "1", "a" == "a"\n'), "0 1 1\n")
++        self.assertTrue(fails('print 1 < "2"\n').startswith("error: 1:9: type error"))
++
++    def test_type_errors_at_operator(self) -> None:
++        self.assertTrue(fails('print "n=" + 42\n').startswith("error: 1:12: type error"))
++        self.assertTrue(fails('print "x" - 1\n').startswith("error: 1:11: type error"))
++        self.assertTrue(fails('print 2 ** "x"\n').startswith("error: 1:9: type error"))
++        self.assertTrue(fails('print "a" * "b"\n').startswith("error: 1:11: type error"))
++        self.assertTrue(fails('print -"x"\n').startswith("error: 1:7: type error"))
++
++    def test_conditions_must_be_integers(self) -> None:
++        self.assertTrue(fails('print not "x"\n').startswith("error: 1:7: "))
++        self.assertTrue(fails('print 1 and "x"\n').startswith("error: 1:9: "))
++        self.assertEqual(ok('print 0 and "x", 1 or "x"\n'), "0 1\n")
++        self.assertTrue(fails('print if "yes" then 1 else 0\n').startswith("error: 1:7: "))
++
++    def test_builtins_argument_types(self) -> None:
++        self.assertTrue(fails('print abs("x")\n').startswith("error: 1:7: type error"))
++        self.assertTrue(fails('print min(1, "x")\n').startswith("error: 1:7: type error"))
++        self.assertTrue(fails("print len(1)\n").startswith("error: 1:7: type error"))
++        self.assertTrue(fails("print len(1, 2)\n").startswith("error: 1:7: wrong number of arguments"))
++
++    def test_str_and_int_conversions(self) -> None:
++        self.assertEqual(ok('print str(-12) + "x", str("s"), str(0)\n'), "-12x s 0\n")
++        self.assertEqual(ok('print int("+5"), int("-0"), int("007"), int(-3)\n'), "5 0 7 -3\n")
++        self.assertEqual(ok('print int("-9223372036854775808")\n'), "-9223372036854775808\n")
++
++    def test_int_rejects_non_integers(self) -> None:
++        for text in ["12x", " 1", "1 ", "", "+", "-", "9223372036854775808", "1_0", "٣"]:
++            with self.subTest(text=text):
++                self.assertTrue(fails(f'print int("{text}")\n').startswith("error: 1:7: invalid integer"))
++        self.assertTrue(fails('print int("1" * 5000)\n').startswith("error: 1:7: invalid integer"))
++
++    def test_strings_are_names_values(self) -> None:
++        self.assertEqual(ok('fn f(s) = s + s\nprint f("ab")\n'), "abab\n")
++        self.assertTrue(fails("print len\n").startswith("error: 1:7: "))
++        self.assertTrue(fails('let s = "x"\nprint s(1)\n').startswith("error: 2:7: "))
++
++
++if __name__ == "__main__":
++    unittest.main()

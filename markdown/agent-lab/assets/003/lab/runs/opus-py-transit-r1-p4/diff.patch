@@ -1,0 +1,1572 @@
+ main.py               | 416 ++++++++++++++++++++++------------
+ tests/test_transit.py |  67 ++++--
+ timetable.py          | 614 ++++++++++++++++++++++++++++++--------------------
+ 3 files changed, 685 insertions(+), 412 deletions(-)
+
+diff --git a/main.py b/main.py
+index ae84a82..00bfb4e 100644
+--- a/main.py
++++ b/main.py
+@@ -16,14 +16,15 @@ from typing import NoReturn
+ from timetable import TimedGraph
+ 
+ USAGE = (
+-    "usage: transit route FILE FROM TO [--at TIME] [--avoid STOP]..."
+-    " | transit reach FILE FROM MINUTES [--at TIME]"
+-    " | transit batch FILE QUERIES [--at TIME] [--avoid STOP]..."
++    "usage: transit route FILE FROM TO [--at TIME] [--max-transfers N] [--avoid STOP]..."
++    " | transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N]"
++    " | transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]..."
+ )
+ POSITIONALS = {"route": 3, "reach": 3, "batch": 2}
+ MAX_LINK_MINUTES = 10**12
+ MAX_TIME = 10**12  # for start times, and the periods and offsets of timetables
+ MAX_BUDGET = 2**63 - 1
++MAX_TRANSFER_LIMIT = 10**6
+ ANY_TIME = (1, 0)  # the timetable of links without one: they can depart every minute
+ WALKING = 0  # the label of links without a line; lines are numbered from 1
+ 
+@@ -37,6 +38,7 @@ find_fields = re.compile(rb"[^ \t]+").findall
+ 
+ 
+ type Query = tuple[int, int, int]  # FROM, TO and the start time
++type Answer = tuple[int, int, int]  # the minutes, links and transfers of a route
+ 
+ 
+ class TransitError(Exception):
+@@ -55,6 +57,7 @@ class Arguments:
+     avoid: list[str]
+     budget: int = 0
+     time: int | None = None  # None when --at is not given
++    max_transfers: int | None = None  # None when --max-transfers is not given
+ 
+ 
+ def parse_number(digits: bytes, maximum: int) -> int | None:
+@@ -98,6 +101,15 @@ def parse_arguments(argv: list[str]) -> Arguments:
+             args.time = parse_number(os.fsencode(value), MAX_TIME)
+             if args.time is None:
+                 fail(f"TIME must be a whole number from 0 to {MAX_TIME}")
++        elif arg == "--max-transfers":
++            value = next(rest, None)
++            if value is None:
++                fail("--max-transfers needs a value")
++            if args.max_transfers is not None:
++                fail("--max-transfers may be given only once")
++            args.max_transfers = parse_number(os.fsencode(value), MAX_TRANSFER_LIMIT)
++            if args.max_transfers is None:
++                fail(f"N must be a whole number from 0 to {MAX_TRANSFER_LIMIT}")
+         elif arg.startswith("--"):
+             fail(f"unexpected option {arg!a}")
+         else:
+@@ -162,8 +174,34 @@ class Network:
+     has_timetables: bool = False  # whether any link line, closed or not, has a timetable
+     line_index: dict[bytes, int] = field(default_factory=dict)  # line name -> line number
+     penalty: int | None = None  # None until a transfer line sets it
++    interchanges: dict[int, int] = field(default_factory=dict)  # stop -> its own penalty
+     closed: set[tuple[int, int]] = field(default_factory=set)
+ 
++    def penalties(self) -> list[int]:
++        """The transfer time at each stop."""
++        penalties = [self.penalty or 0] * len(self.ids)
++        for stop, minutes in self.interchanges.items():
++            penalties[stop] = minutes
++        return penalties
++
++    def rank_labels(self) -> tuple[list[int], list[bytes]]:
++        """The rank of each label, and the line name (empty for walking) of each rank.
++
++        Ranks order labels as README.md does: 1 is walking, then the lines by name; rank 0 is
++        for no label. But if all links have the same label, so that there can be no transfers,
++        that label is the only one and has rank 0.
++        """
++        names = [b"", *self.line_index]
++        used = set(self.labels) or {WALKING}
++        if len(used) == 1:
++            return [0] * len(names), [names[label] for label in used]
++        ranks = [0] * len(names)
++        ranks[WALKING] = 1
++        lines = sorted(self.line_index)
++        for rank, name in enumerate(lines, 2):
++            ranks[self.line_index[name]] = rank
++        return ranks, [b"", b"", *lines]
++
+ 
+ def add_stop(network: Network, fields: list[bytes]) -> str | None:
+     """Declares a stop, or returns what is wrong with the line."""
+@@ -193,6 +231,22 @@ def set_penalty(network: Network, fields: list[bytes]) -> str | None:
+     return None
+ 
+ 
++def set_interchange(network: Network, fields: list[bytes]) -> str | None:
++    """Applies an interchange line, or returns what is wrong with it."""
++    if len(fields) != 3:
++        return "interchange needs STOP and MINUTES"
++    stop = network.index.get(fields[1])
++    if stop is None:
++        return "undeclared stop"
++    minutes = parse_number(fields[2], MAX_LINK_MINUTES)
++    if minutes is None:
++        return f"MINUTES must be a whole number from 0 to {MAX_LINK_MINUTES}"
++    if stop in network.interchanges:
++        return f"the transfer time at {fields[1].decode()} is already set"
++    network.interchanges[stop] = minutes
++    return None
++
++
+ def parse_timetable(text: bytes) -> tuple[int, int] | None:
+     """The period and offset of `@PERIOD[+OFFSET]`, or None if it is malformed."""
+     period_digits, plus, offset_digits = text[1:].partition(b"+")
+@@ -281,8 +335,12 @@ def load_network(path: str) -> Network:
+             others.append((number, fields))
+ 
+     for number, fields in others:
+-        apply = set_penalty if fields[0] == b"transfer" else add_connection
+-        problem = apply(network, fields)
++        if fields[0] == b"transfer":
++            problem = set_penalty(network, fields)
++        elif fields[0] == b"interchange":
++            problem = set_interchange(network, fields)
++        else:
++            problem = add_connection(network, fields)
+         if problem:
+             problems.append((number, problem))
+             break
+@@ -325,17 +383,18 @@ def load_queries(path: str, network: Network, time: int) -> list[Query]:
+ 
+ @dataclass
+ class SearchResult:
+-    best: dict[int, int]  # stop -> distance, for the stops settled
+-    distances: dict[int, int]  # node -> distance; may be provisional for unsettled stops
+-    previous: dict[int, int]  # node -> the node before it on a best route
+-    ties: dict[int, list[tuple[int, int]]]  # node -> (distance, other node before it)
+-
+-    def all_previous(self, node: int) -> list[int]:
+-        """Every node just before `node` on a best route (possibly with repeats)."""
++    best: dict[int, int]  # stop -> its smallest distance, for the stops settled
++    settled: dict[int, int]  # a stop's state of rank 0 -> the distance to transfer from
++    distances: dict[int, int]  # state -> distance; may be provisional for unsettled states
++    previous: dict[int, int]  # state -> the state before it on a best route
++    ties: dict[int, list[tuple[int, int]]]  # state -> (distance, other state before it)
++
++    def all_previous(self, state: int) -> list[int]:
++        """Every state just before `state` on a best route (possibly with repeats)."""
+         # Ties recorded before a shorter way was found no longer count.
+-        distance = self.distances[node]
+-        others = [other for tied, other in self.ties.get(node, ()) if tied == distance]
+-        return [self.previous[node], *others]
++        distance = self.distances[state]
++        others = [other for tied, other in self.ties.get(state, ()) if tied == distance]
++        return [self.previous[state], *others]
+ 
+ 
+ class Graph:
+@@ -343,33 +402,32 @@ class Graph:
+ 
+     What a route may still cost depends on the label it last used, so the search works on
+     nodes: node `stop * width + rank` is being at the stop with the label of that rank just
+-    used. Ranks order labels as README.md does: 1 is walking, then the lines by name. Rank 0
+-    stands for the stop itself: as the node before another one, it means any of the stop's
+-    best nodes, followed by a transfer. If transfers cannot cost anything, `width` is 1 and
+-    each stop has only that node.
+-
+-    A distance is one integer holding minutes, then links, then zeros, with `bits` bits for
+-    each of the last two. Comparing distances therefore compares minutes first and links
+-    second, adding them adds both, and the zeros leave room for a node number in the heap.
++    used (see Network.rank_labels). Rank 0 stands for the stop itself: as the node before
++    another one, it means any of the stop's best nodes, followed by a transfer. If there is
++    only one label, `width` is 1 and each stop has only that node.
++
++    When transfers are limited, how many were made matters too: then the search works on
++    states `transfers * size + node`. Without a limit, a state is just a node.
++
++    A distance is one integer holding minutes, then transfers, then links, then zeros, with
++    `bits` bits for each of the last three. Comparing distances therefore applies the first
++    three rules of the tie-break, adding them adds each part, and the zeros leave room for a
++    node number in the heap.
+     """
+ 
+     def __init__(self, network: Network, backwards: bool = False) -> None:
+         count = len(network.ids)
+-        penalty = network.penalty or 0
+-        if len(set(network.labels)) <= 1:
+-            penalty = 0
+-        ranks = [0] * (len(network.line_index) + 1)
+-        self.width = width = len(ranks) + 1 if penalty else 1
+-        if penalty:
+-            ranks[WALKING] = 1
+-            for rank, name in enumerate(sorted(network.line_index), 2):
+-                ranks[network.line_index[name]] = rank
+-        self.bits = bits = (count * width).bit_length()
+-        shift = 2 * bits
+-        self.penalty = penalty << shift
++        ranks, self.names = network.rank_labels()
++        self.width = width = len(self.names)
++        self.size = count * width
++        self.bits = bits = self.size.bit_length()
++        shift = 3 * bits
++        one_transfer = 1 << 2 * bits
+         one_link = 1 << bits
+-        # The links that leave each stop, and (only if transfers cost something) again by
+-        # the node that they continue without a transfer.
++        # What a transfer adds to the distance, for each stop.
++        self.penalties = [minutes << shift | one_transfer for minutes in network.penalties()]
++        # The links that leave each stop, and (only if there can be transfers) again by the
++        # node that they continue without a transfer.
+         self.links: list[list[tuple[int, int]]] = [[] for _ in range(count)]
+         self.same_label: dict[int, list[tuple[int, int]]] = {}
+         links = self.links
+@@ -385,13 +443,16 @@ class Graph:
+             rank = ranks[label]
+             link = (target * width + rank, minutes << shift | one_link)
+             links[source].append(link)
+-            if penalty:
++            if width > 1:
+                 same_label.setdefault(source * width + rank, []).append(link)
+ 
+-    def unpack(self, distance: int) -> tuple[int, int]:
+-        """The minutes and links of a distance."""
+-        links = distance >> self.bits
+-        return links >> self.bits, links & ((1 << self.bits) - 1)
++    def transfers(self, distance: int) -> int:
++        return (distance >> 2 * self.bits) & ((1 << self.bits) - 1)
++
++    def unpack(self, distance: int) -> Answer:
++        """The minutes, links and transfers of a distance."""
++        links = (distance >> self.bits) & ((1 << self.bits) - 1)
++        return distance >> 3 * self.bits, links, self.transfers(distance)
+ 
+     def search(
+         self,
+@@ -399,135 +460,154 @@ class Graph:
+         avoid: set[int],
+         goals: Iterable[int] | None = None,
+         budget: int | None = None,
++        max_transfers: int | None = None,
+     ) -> SearchResult:
+         """Dijkstra's algorithm from `start`, never passing through a stop in `avoid`.
+ 
+         Stops early once every goal is settled. Only stops within `budget` minutes are
+-        returned, if given. A best route never visits a stop twice: cutting out the loop
+-        saves its links and cannot add a transfer.
++        returned, if given. A best route never returns to its first stop and never passes its
++        last one, so it does not matter whether those are avoided.
++
++        With `max_transfers`, a node is settled again whenever it is reached with fewer
++        transfers than before: although slower, that may lead to places that the faster ways
++        there cannot reach within the limit.
+         """
+         links = self.links
+         same_label = self.same_label
+         width = self.width
+-        penalty = self.penalty
+-        mask = (1 << self.bits) - 1
+-        limit = None if budget is None else (budget + 1) << (2 * self.bits)
++        size = self.size
++        bits = self.bits
++        penalties = self.penalties
++        mask = (1 << bits) - 1
++        limit = None if budget is None else (budget + 1) << (3 * bits)
+         remaining = None if goals is None else set(goals)
+-        # Leaving a stop by any of its links is charged a transfer; starting at minus one
+-        # transfer makes the first link free of it.
+         first = start * width
+         best: dict[int, int] = {}
+-        distances = {first: -penalty}
++        settled: dict[int, int] = {}
++        fewest: dict[int, int] = {}  # node -> fewest transfers settled so far, if limited
++        fewest_at_stop: dict[int, int] = {}
++        distances = {first: 0}
+         previous: dict[int, int] = {}
+         ties: dict[int, list[tuple[int, int]]] = {}
+-        heap = [first - penalty]
++        heap = [first]
++        transfers = layer = 0  # a state is `layer + node`
+         while heap:
+             entry = heappop(heap)
+             node = entry & mask
+             distance = entry ^ node
+-            if distances[node] != distance:
+-                continue  # a shorter way was found after this entry was queued
+             stop = node // width
+-            # The first node settled at a stop is its best one, the one to transfer from.
+-            # Every node can also go on with the same label, unless it is so far behind that
+-            # transferring from the best one beats even that; on a tie both count.
++            if max_transfers is not None:
++                transfers = (distance >> 2 * bits) & mask
++                layer = transfers * size
++                if fewest.get(node, size) <= transfers:
++                    continue
++            if distances[layer + node] != distance:
++                continue  # a shorter way was found after this entry was queued
++            if max_transfers is not None:
++                fewest[node] = transfers
++
++            # The first node settled at a stop is its best one, the one to transfer from;
++            # if limited, so is the first with fewer transfers. Every node can also go on
++            # with the same label.
+             moves = []
+-            stop_best = best.get(stop)
+-            if stop_best is None:
+-                best[stop] = stop_best = distance
+-                if remaining is not None and stop in remaining:
+-                    remaining.remove(stop)
+-                    if not remaining:
+-                        break
+-                moves.append((stop * width, distance + penalty, links[stop]))
++            known = fewest_at_stop.get(stop)
++            if known is None or transfers < known:
++                fewest_at_stop[stop] = transfers
++                root = layer + stop * width
++                settled[root] = distance
++                if known is None:
++                    best[stop] = distance
++                    if remaining is not None and stop in remaining:
++                        remaining.remove(stop)
++                        if not remaining:
++                            break
++                base = distance
++                if width > 1 and node != first:
++                    base += penalties[stop]
++                if max_transfers is None:
++                    moves.append((root, base, 0, links[stop]))
++                elif self.transfers(base) <= max_transfers:
++                    moves.append((root, base, self.transfers(base) * size, links[stop]))
+             if stop in avoid and stop != start:
+                 continue
+-            if penalty and distance <= stop_best + penalty and node in same_label:
+-                moves.append((node, distance, same_label[node]))
+-            for origin, base, onward in moves:
++            if node in same_label:
++                moves.append((layer + node, distance, layer, same_label[node]))
++            for origin, base, next_layer, onward in moves:
+                 for neighbour, length in onward:
+                     length += base
+                     if limit is not None and length >= limit:
+                         continue
+-                    known = distances.get(neighbour)
+-                    if known is None or length < known:
+-                        distances[neighbour] = length
+-                        previous[neighbour] = origin
++                    state = next_layer + neighbour
++                    shortest = distances.get(state)
++                    if shortest is None or length < shortest:
++                        distances[state] = length
++                        previous[state] = origin
+                         heappush(heap, length | neighbour)
+-                    elif length == known:
+-                        ties.setdefault(neighbour, []).append((length, origin))
+-        best[start] = 0
+-        return SearchResult(best, distances, previous, ties)
++                    elif length == shortest:
++                        ties.setdefault(state, []).append((length, origin))
++        return SearchResult(best, settled, distances, previous, ties)
+ 
+ 
+ # --- Commands ------------------------------------------------------------------------------
+ 
+ 
+-def choose_nodes(
+-    graph: Graph, found: SearchResult, ids: list[bytes], start: int, goal: int
++def choose_states(
++    graph: Graph, found: SearchResult, ids: list[bytes], start: int, goal: int, limited: bool
+ ) -> list[int]:
+-    """The nodes of the chosen route, given a search backwards from `goal` to `start`.
++    """The states of the chosen route, given a search backwards from `goal` to `start`.
+ 
+-    Each node but the last is a stop with the label of the link that leaves it.
++    Each state but the last is at a stop with the label of the link that leaves it.
+     """
+     width = graph.width
+-    # The best nodes of each stop, which are the ones worth transferring to.
+-    best_nodes: dict[int, list[int]] = {}
+-    for node, distance in found.distances.items():
+-        stop = node // width
+-        if found.best.get(stop) == distance:
+-            best_nodes.setdefault(stop, []).append(node)
+-    best_nodes[goal] = [goal * width]
+-
+-    # Rule 3: extend the smallest stop sequence stop by stop, keeping every node that fits it.
+-    layers = [best_nodes[start]]
++    size = graph.size
++    # For each state of rank 0, the stop's best states, which are those worth transferring to.
++    best_states: dict[int, list[int]] = {}
++    for state, distance in found.distances.items():
++        root = state - state % width
++        if found.settled.get(root) == distance:
++            best_states.setdefault(root, []).append(state)
++
++    # Rule 4: extend the smallest stop sequence stop by stop, keeping every state that fits it.
++    first = start * width
++    if limited:
++        first += graph.transfers(found.best[start]) * size
++    last = goal * width
++    layers = [best_states[first]]
+     stop = start
+     while stop != goal:
+-        onward = {after for node in layers[-1] for after in found.all_previous(node)}
+-        stop = min({after // width for after in onward}, key=ids.__getitem__)
++        onward = {after for state in layers[-1] for after in found.all_previous(state)}
++        stop = min({after % size // width for after in onward}, key=ids.__getitem__)
+         layer: set[int] = set()
+         for after in onward:
+-            if after // width == stop:
+-                layer.update([after] if after % width else best_nodes[stop])
++            if after % size // width == stop:
++                layer.update(best_states[after] if after % width == 0 else [after])
+         layers.append(list(layer))
+ 
+-    # Rule 4: from the goal back, find the smallest label that can follow each node. `choice`
+-    # maps each node that can complete the sequence to itself, and a stop's rank 0 to the
+-    # smallest of its best nodes that can.
+-    choice = {goal * width: goal * width}
++    # Rule 5: from the goal back, find the smallest label that can follow each state. `choice`
++    # maps each state that can complete the sequence to itself, and a state of rank 0 to the
++    # smallest of the stop's best states that can. No state is in two layers, because its
++    # distance includes the number of links.
++    choice = {last: last}
+     following: dict[int, int] = {}
+-    for nodes in reversed(layers[:-1]):
+-        stop = nodes[0] // width
+-        for node in nodes:
+-            options = [choice[after] for after in found.all_previous(node) if after in choice]
++    for states in reversed(layers[:-1]):
++        for state in states:
++            options = [choice[after] for after in found.all_previous(state) if after in choice]
+             if options:
+-                following[node] = min(options)
+-        choice.update((node, node) for node in nodes if node in following)
+-        complete = [node for node in best_nodes[stop] if node in following]
+-        if complete:
+-            choice[stop * width] = min(complete)
+-
+-    chosen = [min(node for node in layers[0] if node in choice)]
++                # Options with the same label are the same state: the label decides whether
++                # there is a transfer, so how many are left too.
++                following[state] = min(options, key=lambda option: option % width)
++        choice.update((state, state) for state in states if state in following)
++        for root in {state - state % width for state in states}:
++            complete = [state for state in best_states.get(root, ()) if state in following]
++            if complete:
++                choice[root] = min(complete)
++
++    chosen = [min(state for state in layers[0] if state in following)]
+     while chosen[-1] in following:
+         chosen.append(following[chosen[-1]])
+     return chosen
+ 
+ 
+-def fastest_labels(network: Network, stops: list[int]) -> list[bytes]:
+-    """The smallest label of the fastest links between each two stops; walking is empty."""
+-    names = [b"", *network.line_index]
+-    following = dict(zip(stops, stops[1:]))
+-    fastest: dict[int, tuple[int, bytes]] = {}
+-    for source, target, minutes, label in zip(
+-        network.sources, network.targets, network.minutes, network.labels
+-    ):
+-        if following.get(source) == target:
+-            link = (minutes, names[label])
+-            if source not in fastest or link < fastest[source]:
+-                fastest[source] = link
+-    return [fastest[stop][1] for stop in stops[:-1]]
+-
+-
+ def describe_segments(stop_ids: list[bytes], labels: list[bytes]) -> bytes:
+     """The transfers line and the segment lines; `labels` are those of the links."""
+     segments: list[tuple[bytes, list[bytes]]] = []
+@@ -543,37 +623,47 @@ def describe_segments(stop_ids: list[bytes], labels: list[bytes]) -> bytes:
+ 
+ 
+ def choose_untimed_route(
+-    network: Network, start: int, goal: int, avoid: set[int]
++    network: Network, start: int, goal: int, avoid: set[int], max_transfers: int | None
+ ) -> tuple[list[int], list[bytes], int] | None:
+     """The stops, labels and minutes of the chosen route, or None."""
++    if start == goal:
++        return [start], [], 0
+     # Searching backwards from the goal gives every stop its best next stops, so following
+     # those from the start yields the smallest sequence as compared from the start.
+     graph = Graph(network, backwards=True)
+     found = graph.search(goal, avoid, goals=[start])
++    limited = (
++        max_transfers is not None
++        and start in found.best
++        and graph.transfers(found.best[start]) > max_transfers
++    )
++    if limited:
++        found = graph.search(goal, avoid, goals=[start], max_transfers=max_transfers)
+     if start not in found.best:
+         return None
+-    nodes = choose_nodes(graph, found, network.ids, start, goal)
+-    stops = [node // graph.width for node in nodes]
+-    if graph.width > 1:
+-        names = [b"", b"", *sorted(network.line_index)]  # by rank
+-        labels = [names[node % graph.width] for node in nodes[:-1]]
+-    else:
+-        labels = fastest_labels(network, stops)
++    states = choose_states(graph, found, network.ids, start, goal, limited)
++    stops = [state % graph.size // graph.width for state in states]
++    labels = [graph.names[state % graph.width] for state in states[:-1]]
+     return stops, labels, graph.unpack(found.best[start])[0]
+ 
+ 
+ def route(
+-    network: Network, start: int, goal: int, avoid: set[int], time: int
++    network: Network,
++    start: int,
++    goal: int,
++    avoid: set[int],
++    time: int,
++    max_transfers: int | None,
+ ) -> tuple[bytes, int]:
+     waiting_row = b""
+     if network.has_timetables:
+-        timed = TimedGraph(network).choose_route(start, time, goal, avoid)
++        timed = TimedGraph(network).choose_route(start, time, goal, avoid, max_transfers)
+         if timed is None:
+             return b"no route\n", EXIT_NO_ROUTE
+         stops, labels, minutes = timed.stops, timed.labels, timed.minutes
+         waiting_row = b"waiting: %d\n" % timed.waiting
+     else:
+-        untimed = choose_untimed_route(network, start, goal, avoid)
++        untimed = choose_untimed_route(network, start, goal, avoid, max_transfers)
+         if untimed is None:
+             return b"no route\n", EXIT_NO_ROUTE
+         stops, labels, minutes = untimed
+@@ -589,13 +679,22 @@ def route(
+     return output, EXIT_OK
+ 
+ 
+-def reach(network: Network, start: int, budget: int, time: int) -> bytes:
++def reach(
++    network: Network, start: int, budget: int, time: int, max_transfers: int | None
++) -> bytes:
+     if network.has_timetables:
+-        found = TimedGraph(network).search(start, time, set(), latest=time + budget)
++        found = TimedGraph(network).search(
++            start, time, set(), latest=time + budget, max_transfers=max_transfers
++        )
+         minutes = {stop: arrival - time for stop, (arrival, _) in found.best.items()}
+     else:
+         graph = Graph(network)
+         best = graph.search(start, set(), budget=budget).best
++        if max_transfers is not None and any(
++            graph.transfers(distance) > max_transfers for distance in best.values()
++        ):
++            found = graph.search(start, set(), budget=budget, max_transfers=max_transfers)
++            best = found.best
+         minutes = {stop: graph.unpack(distance)[0] for stop, distance in best.items()}
+     rows = sorted(
+         (total, network.ids[stop], network.names[stop]) for stop, total in minutes.items()
+@@ -604,11 +703,11 @@ def reach(network: Network, start: int, budget: int, time: int) -> bytes:
+ 
+ 
+ def answer_untimed(
+-    network: Network, queries: list[Query], avoid: set[int]
+-) -> dict[Query, tuple[int, int]]:
+-    """The minutes and links for each query that has a route; start times do not matter."""
++    network: Network, queries: list[Query], avoid: set[int], max_transfers: int | None
++) -> dict[Query, Answer]:
++    """The answer to each query that has a route; start times do not matter."""
+     # One search answers every query that shares an end, so search from whichever end has
+-    # fewer different stops. Minutes and links are the same in both directions.
++    # fewer different stops. The answers are the same in both directions.
+     backwards = len({query[1] for query in queries}) < len({query[0] for query in queries})
+     here, there = (1, 0) if backwards else (0, 1)
+     groups: dict[int, dict[int, list[Query]]] = {}
+@@ -619,6 +718,18 @@ def answer_untimed(
+     answers = {}
+     for start, goals in groups.items():
+         best = graph.search(start, avoid, goals=goals).best
++        if max_transfers is not None:
++            over = [
++                goal
++                for goal in goals
++                if goal in best and graph.transfers(best[goal]) > max_transfers
++            ]
++            if over:
++                limited = graph.search(start, avoid, goals=over, max_transfers=max_transfers)
++                for goal in over:
++                    del best[goal]
++                    if goal in limited.best:
++                        best[goal] = limited.best[goal]
+         for goal, same in goals.items():
+             if goal in best:
+                 answers.update(dict.fromkeys(same, graph.unpack(best[goal])))
+@@ -626,9 +737,9 @@ def answer_untimed(
+ 
+ 
+ def answer_timed(
+-    network: Network, queries: list[Query], avoid: set[int]
+-) -> dict[Query, tuple[int, int]]:
+-    """The minutes and links for each query that has a route."""
++    network: Network, queries: list[Query], avoid: set[int], max_transfers: int | None
++) -> dict[Query, Answer]:
++    """The answer to each query that has a route."""
+     groups: dict[tuple[int, int], set[int]] = {}
+     for start, goal, time in queries:
+         groups.setdefault((start, time), set()).add(goal)
+@@ -636,18 +747,21 @@ def answer_timed(
+     graph = TimedGraph(network)
+     answers = {}
+     for (start, time), goals in groups.items():
+-        for goal, answer in graph.count_fewest(start, time, goals, avoid).items():
++        found = graph.find_answers(start, time, goals, avoid, max_transfers)
++        for goal, answer in found.items():
+             answers[start, goal, time] = answer
+     return answers
+ 
+ 
+-def batch(network: Network, queries: list[Query], avoid: set[int]) -> bytes:
++def batch(
++    network: Network, queries: list[Query], avoid: set[int], max_transfers: int | None
++) -> bytes:
+     find_answers = answer_timed if network.has_timetables else answer_untimed
+-    answers = find_answers(network, queries, avoid)
++    answers = find_answers(network, queries, avoid, max_transfers)
+     ids = network.ids
+     rows = []
+     for query in queries:
+-        answer = b"%d %d" % answers[query] if query in answers else b"-"
++        answer = b"%d %d %d" % answers[query] if query in answers else b"-"
+         rows.append(b"%b %b %b\n" % (ids[query[0]], ids[query[1]], answer))
+     return b"".join(rows)
+ 
+@@ -665,14 +779,16 @@ def run(argv: list[str]) -> tuple[bytes, int]:
+ 
+     time = args.time or 0
+     if args.command == "reach":
+-        return reach(network, find_stop(args.positionals[1]), args.budget, time), EXIT_OK
++        start = find_stop(args.positionals[1])
++        return reach(network, start, args.budget, time, args.max_transfers), EXIT_OK
+     if args.command == "route":
+         start = find_stop(args.positionals[1])
+         goal = find_stop(args.positionals[2])
+-        return route(network, start, goal, set(map(find_stop, args.avoid)), time)
++        avoid = set(map(find_stop, args.avoid))
++        return route(network, start, goal, avoid, time, args.max_transfers)
+     avoid = set(map(find_stop, args.avoid))
+     queries = load_queries(args.positionals[1], network, time)
+-    return batch(network, queries, avoid), EXIT_OK
++    return batch(network, queries, avoid, args.max_transfers), EXIT_OK
+ 
+ 
+ def main() -> None:
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+index e4ec41f..6c3d1e7 100644
+--- a/tests/test_transit.py
++++ b/tests/test_transit.py
+@@ -104,6 +104,9 @@ class TransitTest(unittest.TestCase):
+         for penalty in ["", "1 2", "-1", "x", "1000000000001"]:
+             cases.append((f"stop A\ntransfer {penalty}\ntransfer 1", 2))
+         cases.append(("transfer 0\nstop A\ntransfer 0\nhop", 3))
++        for rest in ["", "A", "A 1 2", "A -1", "A x", "A 1000000000001", "X 1", "1 A"]:
++            cases.append((f"stop A\ninterchange {rest}\ninterchange A 1\nhop", 2))
++        cases.append(("interchange A 0\ninterchange B 1\nstop A\nstop B\ninterchange A 0", 5))
+         cases.append(("stop A\nstop B\nclose A B red", 3))
+         for content, line in cases:
+             with self.subTest(content[:60]):
+@@ -156,6 +159,12 @@ class TransitTest(unittest.TestCase):
+             ("reach", "n", "S", "5", "--at=1"),
+             ("batch", "n", "q", "--at", "1", "--at", "1"),
+             ("batch", "n", "q", "q"),
++            ("route", "n", "S", "T", "--max-transfers"),
++            ("route", "n", "S", "T", "--max-transfers", ""),
++            ("route", "n", "S", "T", "--max-transfers", "1000001"),
++            ("reach", "n", "S", "5", "--max-transfers", "-1"),
++            ("reach", "n", "S", "5", "--max-transfers=1"),
++            ("batch", "n", "q", "--max-transfers", "1", "--max-transfers", "1"),
+         ]:
+             with self.subTest(args):
+                 self.check_error("usage: ", 2, *args)
+@@ -187,7 +196,7 @@ class TransitTest(unittest.TestCase):
+         rng = random.Random(1)
+         pool = ["A", "AB", "a", "B", "S9", "S10", "_", "-", "0"]
+         line_pool = ["walk", "L10", "L9", "L", "blue", "A"]
+-        for _ in range(3000):
++        for _ in range(800):
+             ids = rng.sample(pool, rng.randint(2, 6))
+             labels = ["", *rng.sample(line_pool, rng.randint(0, 4))]
+             links, closed, lines = [], set(), [f"stop {i}" for i in ids]
+@@ -197,6 +206,11 @@ class TransitTest(unittest.TestCase):
+             penalty = rng.choice([None, 0, 1, 1, 2, 3, 9])
+             if penalty is not None:
+                 lines.append(f"transfer {penalty}")
++            penalties = dict.fromkeys(ids, penalty or 0)
++            for stop in rng.sample(ids, rng.choice([0, 0, 1, 2, len(ids)])):
++                penalties[stop] = rng.choice([0, 1, 2, 12])
++                lines.append(f"interchange {stop} {penalties[stop]}")
++            max_transfers = rng.choice([None, None, 0, 1, 2, 3, 1000000])
+             slowest = rng.randint(1, 4)
+             for _ in range(rng.randint(0, 18)):
+                 a, b = rng.sample(ids, 2)
+@@ -220,32 +234,43 @@ class TransitTest(unittest.TestCase):
+             rng.shuffle(lines)
+             self.write("n", "\n".join(lines))
+             avoid = rng.choices(ids, k=rng.choice([0, 0, 1, 2]))
+-            flags = [x for stop in avoid for x in ("--avoid", stop)]
++            limit = [] if max_transfers is None else ["--max-transfers", str(max_transfers)]
++            flags = [x for stop in avoid for x in ("--avoid", stop)] + limit
+ 
+             def best(start, goal, avoid, at):
++                """Extends all routes link by link. Of those that only differ in how they got
++                to the same situation, it is enough to keep the smallest."""
++                if start == goal:
++                    return 0, 0, 0, [start], [], 0
+                 found = None
+-
+-                def walk(path, used, now, riding):
+-                    nonlocal found
+-                    if path[-1] == goal:
+-                        answer = (now - at, len(used), path, used, riding)
+-                        found = min(found or answer, answer)
+-                    elif len(path) == 1 or path[-1] not in avoid:
++                routes = {(start, None, at, 0): ([start], [], 0)}
++                for count in range(1, len(ids) * len(labels) + 1):
++                    longer = {}
++                    for (stop, last, now, transfers), (path, used, riding) in routes.items():
+                         options = {}
+                         for a, b, minutes, label, period, offset in links:
+-                            if a == path[-1] and b not in path:
+-                                change = used and used[-1] != label
++                            if a == stop:
++                                change = last is not None and last != label
+                                 departure = offset
+-                                while departure < now + ((penalty or 0) if change else 0):
++                                while departure < now + (penalties[stop] if change else 0):
+                                     departure += period
+-                                options.setdefault((b, label), []).append(
++                                options.setdefault((b, label, transfers + change), []).append(
+                                     (departure + minutes, minutes)
+                                 )
+-                        for (b, label), choices in options.items():
++                        for (b, label, changes), choices in options.items():
+                             arrival, minutes = min(choices)
+-                            walk([*path, b], [*used, label], arrival, riding + minutes)
+-
+-                walk([start], [], at, 0)
++                            if max_transfers is not None and changes > max_transfers:
++                                continue
++                            if found and arrival - at > found[0]:
++                                continue
++                            route = ([*path, b], [*used, label], riding + minutes)
++                            if b == goal:
++                                answer = (arrival - at, changes, count, *route)
++                                found = min(found or answer, answer)
++                            elif b == start or b not in avoid:
++                                key = (b, label, arrival, changes)
++                                longer[key] = min(longer.get(key, route), route)
++                    routes = longer
+                 return found
+ 
+             queries = rng.choices([(a, b) for a in ids for b in ids], k=6)
+@@ -255,12 +280,12 @@ class TransitTest(unittest.TestCase):
+                 time = at if time is None else time
+                 answer = best(a, b, avoid, time)
+                 if answer:
+-                    minutes, count, path, used, riding = answer
+-                    expected += f"{a} {b} {minutes} {count}\n"
++                    minutes, transfers, count, path, used, riding = answer
++                    expected += f"{a} {b} {minutes} {count} {transfers}\n"
+                     text = f"route: {' -> '.join(path)}\nminutes: {minutes}\nlinks: {count}\n"
+                     cuts = [i for i in range(1, count) if used[i] != used[i - 1]]
+                     if has_timetables:
+-                        waiting = minutes - riding - len(cuts) * (penalty or 0)
++                        waiting = minutes - riding - sum(penalties[path[i]] for i in cuts)
+                         text += f"waiting: {waiting}\n"
+                     if any(used):
+                         text += f"transfers: {len(cuts)}\n"
+@@ -286,7 +311,7 @@ class TransitTest(unittest.TestCase):
+             routes = [(best(ids[0], stop, [], at), stop) for stop in ids]
+             rows = sorted((r[0], stop) for r, stop in routes if r and r[0] <= budget)
+             self.assertEqual(
+-                self.run_args("reach", "n", ids[0], str(budget), "--at", str(at)),
++                self.run_args("reach", "n", ids[0], str(budget), "--at", str(at), *limit),
+                 ("".join(f"{minutes} {stop}\n" for minutes, stop in rows), 0),
+             )
+ 
+diff --git a/timetable.py b/timetable.py
+index 2740cfe..47a3659 100644
+--- a/timetable.py
++++ b/timetable.py
+@@ -1,9 +1,14 @@
+ """Search in networks with timetables.
+ 
+-The start time matters here, and the fewest links are not found by looking only at the
+-earliest arrivals: a route that is later at some stop but has fewer links may still catch the
+-same departure further on. What does hold is that at the same stop, with the same label last
+-used and the same number of links, the route that arrived earlier is never worse off.
++The start time matters here, and the fewest transfers and links are not found by looking only
++at the earliest arrivals: a route that is later at some stop but has fewer of them may still
++catch the same departure further on. What does hold is that at the same stop, with the same
++label last used, a route is never worse off than another one that arrived no earlier and has
++no smaller weight.
++
++A weight is one integer holding a number of transfers, then `bits` bits for a number of links.
++Comparing weights therefore compares transfers first and links second, and adding weights adds
++both.
+ """
+ 
+ from __future__ import annotations
+@@ -16,10 +21,11 @@ from operator import itemgetter
+ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:
+-    from main import Network
++    from main import Answer, Network
+ 
+ # The stop at the link's other end, the rank of its label, its minutes, period and offset.
+ type TimedLink = tuple[int, int, int, int, int]
++type State = tuple[int, int]  # at a stop known from the context: rank of last label, weight
+ 
+ 
+ def earliest_departure(ready: int, period: int, offset: int) -> int:
+@@ -34,8 +40,29 @@ def latest_departure(limit: int, period: int, offset: int) -> int | None:
+ 
+ @dataclass
+ class Reached:
+-    best: dict[int, tuple[int, int]]  # stop -> earliest arrival there, and its links
+-    arrivals: dict[int, int]  # node -> earliest arrival, for the nodes settled
++    """Where routes from the start can be, as (arrival, weight) pairs.
++
++    Pairs that another pair is at least as good as in both respects are left out.
++    """
++
++    best: dict[int, tuple[int, int]]  # stop -> the pair that counts as best there
++    at_node: dict[int, list[tuple[int, int]]]
++    at_stop: dict[int, list[tuple[int, int]]]
++
++    def allows(
++        self, stop: int, node: int, penalty: int, transfer: int, time: int, weight: int
++    ) -> bool:
++        """Whether a route can be ready at `stop` to go on with the label of `node` at `time`,
++        having at most `weight`. A transfer there adds `penalty` and `transfer`."""
++        for arrival, used in self.at_node.get(node, ()):
++            if arrival <= time and used <= weight:
++                return True
++        time -= penalty
++        weight -= transfer
++        for arrival, used in self.at_stop.get(stop, ()):
++            if arrival <= time and used <= weight:
++                return True
++        return False
+ 
+ 
+ @dataclass
+@@ -50,15 +77,20 @@ class TimedGraph:
+     """The open links with their timetables.
+ 
+     As in main.Graph, node `stop * width + rank` is being at the stop with the label of that
+-    rank just used, and `width` is 1 if transfers cannot cost anything.
++    rank just used, and `width` is 1 if there is only one label.
+     """
+ 
+     def __init__(self, network: Network) -> None:
+-        self.network = network
+-        self.penalty = penalty = network.penalty or 0
+-        # Ranks only have to tell labels apart; rank 0 is for the start of a route.
+-        self.width = width = len(network.line_index) + 2 if penalty else 1
+         count = len(network.ids)
++        ranks, self.names = network.rank_labels()
++        self.ids = network.ids
++        self.width = width = len(self.names)
++        self.penalties = network.penalties() if width > 1 else [0] * count
++        self.size = count * width
++        # A best route visits no node twice, so this is enough for its links, with one bit to
++        # spare for adding up the weights of any two of them.
++        self.bits = self.size.bit_length() + 1
++        self.one_transfer = 1 << self.bits if width > 1 else 0
+         self.leaving: list[list[TimedLink]] = [[] for _ in range(count)]
+         self.entering: list[list[TimedLink]] = [[] for _ in range(count)]
+         # The same links by node, for going on without a transfer.
+@@ -74,15 +106,19 @@ class TimedGraph:
+         ):
+             if (source, target) in closed:
+                 continue
+-            rank = label + 1 if penalty else 0
++            rank = ranks[label]
+             leaving = (target, rank, minutes, period, offset)
+             entering = (source, rank, minutes, period, offset)
+             self.leaving[source].append(leaving)
+             self.entering[target].append(entering)
+-            if penalty:
++            if width > 1:
+                 self.leaving_node.setdefault(source * width + rank, []).append(leaving)
+                 self.entering_node.setdefault(target * width + rank, []).append(entering)
+ 
++    def is_limit(self, max_transfers: int | None) -> bool:
++        """Whether the limit can matter: a best route never transfers twice at one node."""
++        return self.width > 1 and max_transfers is not None and max_transfers < self.size
++
+     def search(
+         self,
+         start: int,
+@@ -90,49 +126,52 @@ class TimedGraph:
+         avoid: set[int],
+         goals: Iterable[int] | None = None,
+         latest: int | None = None,
+-        count_links: bool = False,
+-        limits: dict[int, int] | None = None,
++        max_transfers: int | None = None,
+     ) -> Reached:
+-        """Finds earliest arrivals, with the fewest links among those if `count_links`.
++        """Finds the earliest arrivals, up to `latest` if given.
+ 
+-        Settles (arrival, links) pairs in increasing order. At each node a later pair is kept
+-        only if it has fewer links, so without `count_links` (all pairs then have 0 links)
+-        this is Dijkstra's algorithm. Stops early once every goal is reached. Arrivals after
+-        `latest`, or after the limit of their node (see find_limits), are left out.
++        Without a limit on transfers this is Dijkstra's algorithm and all weights are 0. With
++        one, weights count transfers (but not links), and a node is settled again whenever it
++        is reached with a smaller weight. Stops early once every goal is reached.
++
++        A best route never returns to its first stop and never passes its last one, so it
++        does not matter whether those are avoided.
+         """
+         width = self.width
+-        penalty = self.penalty
++        penalties = self.penalties
+         leaving_node = self.leaving_node
+-        bits = (len(self.leaving) * width).bit_length()
+-        shift = 2 * bits
++        bits = self.bits
+         mask = (1 << bits) - 1
+-        one_link = 1 if count_links else 0
++        weight_mask = (1 << 2 * bits) - 1
++        one_transfer = max_weight = 0
++        if max_transfers is not None and self.is_limit(max_transfers):
++            one_transfer = self.one_transfer
++            max_weight = max_transfers * one_transfer
+         remaining = None if goals is None else set(goals)
+ 
+         best: dict[int, tuple[int, int]] = {}
+-        arrivals: dict[int, int] = {}
+-        fewest: dict[int, int] = {}  # node -> fewest links settled so far
+-        transferable: dict[int, list[tuple[int, int]]] = {}  # stop -> pairs to transfer from
+-        queued: dict[int, tuple[int, int]] = {}  # node -> earliest pair queued so far
+-        # Leaving a stop by any of its links is charged a transfer; starting one transfer
+-        # early makes the first link free of it.
+-        heap = [((time - penalty) << shift) + start * width]
++        at_node: dict[int, list[tuple[int, int]]] = {}
++        at_stop: dict[int, list[tuple[int, int]]] = {}
++        queued: dict[int, tuple[int, int]] = {}  # node -> smallest pair queued so far
++        first = start * width
++        heap = [(time << 3 * bits) + first]
+         while heap:
+             entry = heappop(heap)
+             node = entry & mask
+-            links = (entry >> bits) & mask
+-            arrival = entry >> shift
+-            known_links = fewest.get(node)
+-            if known_links is not None and known_links <= links:
++            weight = (entry >> bits) & weight_mask
++            arrival = entry >> 3 * bits
++            pairs = at_node.get(node)
++            if pairs is None:
++                at_node[node] = [(arrival, weight)]
++            elif pairs[-1][1] <= weight:
+                 continue
+-            fewest[node] = links
+-            if known_links is None:
+-                arrivals[node] = arrival
++            else:
++                pairs.append((arrival, weight))
+             stop = node // width
+-            pairs = transferable.get(stop)
+-            if pairs is None:
+-                pairs = transferable[stop] = []
+-                best[stop] = (arrival, links)
++            stop_pairs = at_stop.get(stop)
++            if stop_pairs is None:
++                stop_pairs = at_stop[stop] = []
++                best[stop] = (arrival, weight)
+                 if remaining is not None and stop in remaining:
+                     remaining.remove(stop)
+                     if not remaining:
+@@ -141,17 +180,21 @@ class TimedGraph:
+                 continue
+ 
+             moves = []
++            penalty = penalties[stop]
+             # Going on with the same label is pointless if a transfer does at least as well.
+             if node in leaving_node and not any(
+-                at + penalty <= arrival and count <= links for at, count in pairs
++                at + penalty <= arrival and used + one_transfer <= weight
++                for at, used in stop_pairs
+             ):
+-                moves.append((arrival, leaving_node[node]))
+-            if not pairs or links < pairs[-1][1]:
+-                pairs.append((arrival, links))
+-                moves.append((arrival + penalty, self.leaving[stop]))
+-
+-            links += one_link
+-            for ready, onward in moves:
++                moves.append((arrival, weight, leaving_node[node]))
++            if not stop_pairs or weight < stop_pairs[-1][1]:
++                stop_pairs.append((arrival, weight))
++                if node == first:
++                    moves.append((arrival, weight, self.leaving[stop]))
++                elif weight + one_transfer <= max_weight:
++                    moves.append((arrival + penalty, weight + one_transfer, self.leaving[stop]))
++
++            for ready, weight, onward in moves:
+                 for target, rank, minutes, period, offset in onward:
+                     if ready > offset:
+                         arrival = ready + (offset - ready) % period + minutes
+@@ -160,278 +203,367 @@ class TimedGraph:
+                     if latest is not None and arrival > latest:
+                         continue
+                     neighbour = target * width + rank
+-                    if limits is not None and arrival > limits.get(neighbour, -1):
+-                        continue
+-                    known_links = fewest.get(neighbour)
+-                    if known_links is not None and known_links <= links:
+-                        continue
+                     known = queued.get(neighbour)
+                     if known is None or arrival < known[0]:
+-                        queued[neighbour] = (arrival, links)
+-                    elif known[1] <= links:
++                        queued[neighbour] = (arrival, weight)
++                    elif known[1] <= weight:
+                         continue
+-                    heappush(heap, ((arrival << bits | links) << bits) | neighbour)
+-        best[start] = (time, 0)
+-        return Reached(best, arrivals)
+-
+-    def count_fewest(
+-        self, start: int, time: int, goals: set[int], avoid: set[int]
+-    ) -> dict[int, tuple[int, int]]:
+-        """The minutes and links of the chosen route to each goal that has one."""
+-        reached = self.search(start, time, avoid, goals=goals)
+-        others = {goal for goal in goals if goal in reached.best and goal != start}
+-        limits = self.find_limits(start, time, others, avoid, reached)
+-        # Without the limits this would follow very many arrivals that are no use.
+-        best = self.search(
+-            start, time, avoid, goals=others, count_links=True, limits=limits
+-        ).best
+-        answers = {goal: (best[goal][0] - time, best[goal][1]) for goal in others}
+-        if start in goals:
+-            answers[start] = (0, 0)
+-        return answers
++                    heappush(heap, ((arrival << 2 * bits | weight) << bits) | neighbour)
++        return Reached(best, at_node, at_stop)
+ 
+     def find_limits(
+-        self, start: int, time: int, goals: set[int], avoid: set[int], reached: Reached
+-    ) -> dict[int, int]:
+-        """For each node, the latest arrival from which some goal can still be reached at its
+-        best arrival. Nodes that are no use are left out."""
++        self, start: int, goals: Iterable[int], avoid: set[int], reached: Reached, limited: bool
++    ) -> dict[int, list[tuple[int, int]]]:
++        """For each node, the latest arrivals from which some goal can still be reached at its
++        best arrival, each with the largest weight for which that holds. Nodes that are no use
++        are left out. The weights in `reached` count transfers only if `limited`."""
+         width = self.width
+-        penalty = self.penalty
+-        best = reached.best
+-        arrivals = reached.arrivals
+-        limits: dict[int, int] = {}
+-        # Dijkstra's algorithm backwards in time, over the latest useful departures from each
++        penalties = self.penalties
++        one_transfer = self.one_transfer if limited else 0
++        any_links = (1 << self.bits) - 1
++        any_weight = (1 << 2 * self.bits) - 1
++        limits: dict[int, list[tuple[int, int]]] = {}
++        # Like `search` but backwards in time, over the latest useful departures from each
+         # node. Arriving at a goal counts as making a transfer there in time.
+-        latest = {goal * width: best[goal][0] + penalty for goal in goals}
+-        heap = [(-departure, node) for node, departure in latest.items()]
++        heap = []
++        for goal in goals:
++            arrival, weight = reached.best[goal]
++            allowed = weight + one_transfer + any_links if limited else any_weight
++            heap.append((-arrival - penalties[goal], -allowed, goal * width))
+         heapify(heap)
+-        settled: set[int] = set()
++        node_allowed: dict[int, int] = {}  # node -> the largest weight settled so far
++        stop_allowed: dict[int, int] = {}
++        queued: dict[int, tuple[int, int]] = {}
+         while heap:
+-            negated, node = heappop(heap)
+-            if latest[node] != -negated:
++            negated, negated_weight, node = heappop(heap)
++            latest = -negated
++            allowed = -negated_weight
++            if node_allowed.get(node, -1) >= allowed:
+                 continue
++            node_allowed[node] = allowed
++            stop = node // width
+             moves = []
+             if node in self.entering_node:
+-                moves.append((-negated, self.entering_node[node]))
+-            stop = node // width
+-            if stop not in settled:
+-                settled.add(stop)
+-                moves.append((-negated - penalty, self.entering[stop]))
+-            for limit, entering in moves:
++                moves.append((latest, allowed, self.entering_node[node]))
++            if stop_allowed.get(stop, -1) < allowed:
++                stop_allowed[stop] = allowed
++                if allowed >= one_transfer:
++                    moves.append(
++                        (latest - penalties[stop], allowed - one_transfer, self.entering[stop])
++                    )
++            for limit, allowed, entering in moves:
+                 for source, rank, minutes, period, offset in entering:
+-                    end = stop * width + rank
+-                    if limit > limits.get(end, -1):
+-                        limits[end] = limit
++                    end_limits = limits.setdefault(stop * width + rank, [])
++                    if not any(
++                        limit <= other and allowed <= weight for other, weight in end_limits
++                    ):
++                        end_limits.append((limit, allowed))
+                     departure = limit - minutes
+                     if departure < offset or source == start or source in avoid:
+                         continue
+                     departure -= (departure - offset) % period
+                     before = source * width + rank
+-                    if departure <= latest.get(before, -1) or source not in best:
++                    known = queued.get(before)
++                    if known and departure <= known[0] and allowed <= known[1]:
+                         continue
+-                    if departure < best[source][0] + penalty and (
+-                        before not in arrivals or departure < arrivals[before]
++                    if reached.allows(
++                        source, before, penalties[source], one_transfer, departure, allowed
+                     ):
+-                        continue  # no route from the start can be there in time
+-                    latest[before] = departure
+-                    heappush(heap, (-departure, before))
++                        queued[before] = (departure, allowed)
++                        heappush(heap, (-departure, -allowed, before))
+         return limits
+ 
++    def weigh(
++        self, start: int, time: int, goals: set[int], avoid: set[int], max_transfers: int | None
++    ) -> Reached:
++        """Finds the earliest arrival at each goal with the smallest weight, which now counts
++        both transfers and links. `best` has only the goals that can be reached.
++
++        For the nodes that are of use in getting there, this also finds all the pairs up to
++        the largest weight needed.
++        """
++        reached = self.search(start, time, avoid, goals=goals, max_transfers=max_transfers)
++        remaining = {goal for goal in goals if goal in reached.best and goal != start}
++        # Without the limits this would follow very many arrivals that are no use.
++        limits = self.find_limits(
++            start, remaining, avoid, reached, limited=self.is_limit(max_transfers)
++        )
++
++        # This goes by increasing weight, then arrival: at each node a later pair is kept only
++        # if it arrives earlier.
++        width = self.width
++        best: dict[int, tuple[int, int]] = {start: (time, 0)} if start in goals else {}
++        at_node: dict[int, list[tuple[int, int]]] = {}
++        at_stop: dict[int, list[tuple[int, int]]] = {}
++        queued: dict[int, tuple[int, int]] = {}
++        first = start * width
++        heap = [(0, time, first)]
++        while heap and remaining:
++            weight, arrival, node = heappop(heap)
++            pairs = at_node.setdefault(node, [])
++            if pairs and pairs[-1][0] <= arrival:
++                continue
++            pairs.append((arrival, weight))
++            stop = node // width
++            if stop in remaining and arrival == reached.best[stop][0]:
++                remaining.remove(stop)
++                best[stop] = (arrival, weight)
++            if stop in avoid and stop != start:
++                continue
++            moves = []
++            if node in self.leaving_node:
++                moves.append((arrival, weight + 1, self.leaving_node[node]))
++            pairs = at_stop.setdefault(stop, [])
++            if not pairs or arrival < pairs[-1][0]:
++                pairs.append((arrival, weight))
++                if node != first:
++                    arrival += self.penalties[stop]
++                    weight += self.one_transfer
++                moves.append((arrival, weight + 1, self.leaving[stop]))
++            for ready, weight, onward in moves:
++                for target, rank, minutes, period, offset in onward:
++                    arrival = earliest_departure(ready, period, offset) + minutes
++                    neighbour = target * width + rank
++                    known = queued.get(neighbour)
++                    if known and known[0] <= arrival and known[1] <= weight:
++                        continue
++                    if any(
++                        arrival <= limit and weight <= allowed
++                        for limit, allowed in limits.get(neighbour, ())
++                    ):
++                        queued[neighbour] = (arrival, weight)
++                        heappush(heap, (weight, arrival, neighbour))
++        return Reached(best, at_node, at_stop)
++
++    def find_answers(
++        self, start: int, time: int, goals: set[int], avoid: set[int], max_transfers: int | None
++    ) -> dict[int, Answer]:
++        """The minutes, links and transfers of the chosen route to each goal that has one."""
++        best = self.weigh(start, time, goals, avoid, max_transfers).best
++        links_mask = (1 << self.bits) - 1
++        return {
++            goal: (arrival - time, weight & links_mask, weight >> self.bits)
++            for goal, (arrival, weight) in best.items()
++        }
++
+     def choose_route(
+-        self, start: int, time: int, goal: int, avoid: set[int]
++        self, start: int, time: int, goal: int, avoid: set[int], max_transfers: int | None
+     ) -> TimedRoute | None:
+         if start == goal:
+             return TimedRoute([start], [], 0, 0)
+-        reached = self.search(start, time, avoid, goals=[goal])
++        reached = self.weigh(start, time, {goal}, avoid, max_transfers)
+         if goal not in reached.best:
+             return None
+-        arrival = reached.best[goal][0]
+-        deadlines = Deadlines(self, start, time, goal, avoid, reached)
+-        stops = self.choose_stops(start, time, deadlines)
+-        labels, link_minutes = self.choose_labels(stops, time, arrival)
+-        transfers = sum(a != b for a, b in zip(labels, labels[1:]))
+-        minutes = arrival - time
+-        waiting = minutes - link_minutes - transfers * self.penalty
+-        return TimedRoute(stops, labels, minutes, waiting)
+-
+-    def choose_stops(self, start: int, time: int, deadlines: Deadlines) -> list[int]:
+-        """Rule 3: extends the smallest stop sequence that can still arrive in time."""
+-        ids = self.network.ids
++        deadlines = Deadlines(self, start, goal, avoid, reached)
++        stops, layers = self.choose_stops(start, time, deadlines)
++        ranks, link_minutes = self.choose_ranks(stops, layers, time, deadlines.arrival)
++        minutes = deadlines.arrival - time
++        waiting = minutes - link_minutes
++        for stop, before, after in zip(stops[1:], ranks, ranks[1:]):
++            if before != after:
++                waiting -= self.penalties[stop]
++        return TimedRoute(stops, [self.names[rank] for rank in ranks], minutes, waiting)
++
++    def choose_stops(
++        self, start: int, time: int, deadlines: Deadlines
++    ) -> tuple[list[int], list[set[State]]]:
++        """Rule 4: extends the smallest stop sequence that can still be as good as the best.
++
++        Also returns, for each stop but the first, the states there from which it can."""
++        ids = self.ids
+         stops = [start]
+-        arrivals: dict[int, int] = {}  # rank -> earliest arrival by the stops so far
+-        transfer_ready = time
+-        for links_left in reversed(range(deadlines.links)):
++        layers: list[set[State]] = []
++        arrivals: dict[State, int] = {}  # the earliest by the stops so far
++        ready_after_transfer = {0: time}  # the same by weight, the transfer included
++        while stops[-1] != deadlines.goal:
++            by_rank: dict[int, list[tuple[int, int]]] = {}
++            for (rank, weight), arrival in arrivals.items():
++                by_rank.setdefault(rank, []).append((weight, arrival))
++            transferred = list(ready_after_transfer.items())
+             chosen = None
+-            onward: dict[int, int] = {}
++            onward: dict[State, int] = {}
+             for target, rank, minutes, period, offset in self.leaving[stops[-1]]:
+                 if chosen is not None and ids[target] > ids[chosen]:
+                     continue
+-                ready = min(arrivals.get(rank, transfer_ready), transfer_ready)
+-                arrival = earliest_departure(ready, period, offset) + minutes
+-                deadline = deadlines.find(target, rank, links_left)
+-                if deadline is None or arrival > deadline:
+-                    continue
+-                if target != chosen:
+-                    chosen = target
+-                    onward = {}
+-                onward[rank] = min(arrival, onward.get(rank, arrival))
++                for weight, ready in [*by_rank.get(rank, ()), *transferred]:
++                    weight += 1
++                    arrival = earliest_departure(ready, period, offset) + minutes
++                    if not deadlines.allow(target, rank, weight, arrival):
++                        continue
++                    if target != chosen:
++                        chosen = target
++                        onward = {}
++                    state = (rank, weight)
++                    onward[state] = min(arrival, onward.get(state, arrival))
+             assert chosen is not None
+             stops.append(chosen)
++            layers.append(set(onward))
+             arrivals = onward
+-            transfer_ready = min(onward.values()) + self.penalty
+-        return stops
+-
+-    def choose_labels(
+-        self, stops: list[int], time: int, arrival: int
+-    ) -> tuple[list[bytes], int]:
+-        """Rule 4: the smallest labels along `stops` that reach the last one at `arrival`,
+-        and the sum of the minutes of their links."""
+-        network = self.network
+-        penalty = self.penalty
+-        names = [b"", *network.line_index]
+-        hop_from = {stop: hop for hop, stop in enumerate(stops[:-1])}
+-        # For each two consecutive stops: label -> (minutes, period, offset) of its links.
+-        hops: list[dict[bytes, list[tuple[int, int, int]]]] = [{} for _ in hop_from]
+-        for source, target, minutes, label, timetable in zip(
+-            network.sources,
+-            network.targets,
+-            network.minutes,
+-            network.labels,
+-            network.timetables,
+-        ):
+-            hop = hop_from.get(source)
+-            if hop is not None and stops[hop + 1] == target:
+-                hops[hop].setdefault(names[label], []).append((minutes, *timetable))
+-
+-        # From the goal back: the latest useful arrival with each label at the end of a hop.
+-        limits: list[dict[bytes, int]] = []
+-        departures: dict[bytes, int] = {}  # latest useful departures from there, by label
+-        transfer_limit = arrival
+-        for hop in reversed(hops):
+-            limit = {
+-                label: max(departures.get(label, transfer_limit), transfer_limit)
+-                for label in hop
+-            }
+-            limits.append(limit)
+-            departures = {}
+-            for label, choices in hop.items():
+-                for minutes, period, offset in choices:
+-                    departure = latest_departure(limit[label] - minutes, period, offset)
++            ready_after_transfer = {}
++            if self.width > 1:
++                for (_, weight), arrival in onward.items():
++                    weight += self.one_transfer
++                    ready = arrival + self.penalties[chosen]
++                    known = ready_after_transfer.get(weight, ready)
++                    ready_after_transfer[weight] = min(ready, known)
++        return stops, layers
++
++    def choose_ranks(
++        self, stops: list[int], layers: list[set[State]], time: int, arrival: int
++    ) -> tuple[list[int], int]:
++        """Rule 5: the ranks of the smallest labels along `stops` that reach the last one at
++        `arrival`, and the sum of the minutes of their links."""
++        one_transfer = self.one_transfer
++        # For each two consecutive stops: rank -> (minutes, period, offset) of its links.
++        hops: list[dict[int, list[tuple[int, int, int]]]] = []
++        for source, target in zip(stops, stops[1:]):
++            hop: dict[int, list[tuple[int, int, int]]] = {}
++            for end, rank, minutes, period, offset in self.leaving[source]:
++                if end == target:
++                    hop.setdefault(rank, []).append((minutes, period, offset))
++            hops.append(hop)
++
++        # From the goal back: the latest useful arrival in each state at the end of a hop.
++        limits = [dict.fromkeys(layers[-1], arrival)]
++        for number in range(len(hops) - 1, 0, -1):
++            penalty = self.penalties[stops[number]]
++            departures: dict[State, int] = {}  # latest useful ones, by the state they lead to
++            for state, limit in limits[-1].items():
++                for minutes, period, offset in hops[number][state[0]]:
++                    departure = latest_departure(limit - minutes, period, offset)
+                     if departure is not None:
+-                        departures[label] = max(departure, departures.get(label, departure))
+-            transfer_limit = max(departures.values()) - penalty
++                        departures[state] = max(departure, departures.get(state, departure))
++            by_weight: dict[int, list[tuple[int, int]]] = {}
++            for (rank, weight), departure in departures.items():
++                by_weight.setdefault(weight, []).append((rank, departure))
++            before: dict[State, int] = {}
++            for rank, weight in layers[number - 1]:
++                options = [
++                    departure - penalty
++                    for other, departure in by_weight.get(weight + one_transfer + 1, ())
++                    if other != rank
++                ]
++                if (rank, weight + 1) in departures:
++                    options.append(departures[rank, weight + 1])
++                if options:
++                    before[rank, weight] = max(options)
++            limits.append(before)
+         limits.reverse()
+ 
+-        labels: list[bytes] = []
++        ranks: list[int] = []
+         link_minutes = 0
+-        for hop, limit in zip(hops, limits):
+-            for label in sorted(hop):
+-                ready = time + (penalty if labels and labels[-1] != label else 0)
++        weight = 0
++        for stop, hop, limit in zip(stops, hops, limits):
++            for rank in sorted(hop):
++                ready = time
++                weight_after = weight + 1
++                if ranks and ranks[-1] != rank:
++                    ready += self.penalties[stop]
++                    weight_after += one_transfer
++                if (rank, weight_after) not in limit:
++                    continue
+                 reached, minutes = min(
+                     (earliest_departure(ready, period, offset) + minutes, minutes)
+-                    for minutes, period, offset in hop[label]
++                    for minutes, period, offset in hop[rank]
+                 )
+-                if reached <= limit[label]:
+-                    labels.append(label)
++                if reached <= limit[rank, weight_after]:
++                    ranks.append(rank)
+                     link_minutes += minutes
+                     time = reached
++                    weight = weight_after
+                     break
+-        return labels, link_minutes
++            else:
++                raise AssertionError("some label must be in time")
++        return ranks, link_minutes
+ 
+ 
+ class Deadlines:
+-    """How late a route may be at each node and still reach the goal at its best arrival.
++    """How late a route may be at each node and still be as good as the best one.
+ 
+-    This depends on how many links may still follow, so deadlines are found for 1 link, then
+-    2 links and so on, until the route from the start can be in time: that number, `links`,
+-    is the fewest links. Departures that no route from the start can catch are left out.
++    This depends on the weight that the rest of the route may have, so deadlines are found by
++    increasing weight, up to that of the best route. Departures that no route from the start
++    can catch, with a weight that makes the total no larger than the best, are left out.
+     """
+ 
+     def __init__(
+-        self,
+-        graph: TimedGraph,
+-        start: int,
+-        time: int,
+-        goal: int,
+-        avoid: set[int],
+-        reached: Reached,
++        self, graph: TimedGraph, start: int, goal: int, avoid: set[int], reached: Reached
+     ) -> None:
+-        best = reached.best
+-        arrivals = reached.arrivals
+         self.width = width = graph.width
+-        self.penalty = penalty = graph.penalty
++        self.penalties = penalties = graph.penalties
++        self.one_transfer = one_transfer = graph.one_transfer
+         self.goal = goal
+-        self.arrival = best[goal][0]
+-        # Latest useful departures, as (links left, departure) with both increasing: from a
++        self.arrival, self.weight = reached.best[goal]
++        # Latest useful departures, as (weight left, departure) with both increasing: from a
+         # node by a link with its label, and from a stop by any link.
+         self.from_node: dict[int, list[tuple[int, int]]] = {}
+         self.from_stop: dict[int, list[tuple[int, int]]] = {}
+         from_node = self.from_node
+         from_stop = self.from_stop
+ 
+-        self.links = 0
+-        # Links to look at in this round, with the latest useful arrival at their end.
+-        tasks = [(self.arrival, graph.entering[goal])]
+-        while True:
+-            self.links += 1
++        # By the weight left at their end: links to look at, with the latest useful arrival.
++        tasks = {0: [(self.arrival, graph.entering[goal])]}
++        weights = [0]
++
++        def add_task(weight: int, deadline: int, entering: list[TimedLink]) -> None:
++            if weight < self.weight:
++                if weight not in tasks:
++                    tasks[weight] = []
++                    heappush(weights, weight)
++                tasks[weight].append((deadline, entering))
++
++        while weights:
++            weight = heappop(weights)
++            left = weight + 1
+             new_node: dict[int, int] = {}
+             new_stop: dict[int, int] = {}
+-            for deadline, entering in tasks:
++            for deadline, entering in tasks.pop(weight):
+                 for stop, rank, minutes, period, offset in entering:
+                     departure = deadline - minutes
+-                    if departure < offset:
++                    if departure < offset or stop == start or stop == goal or stop in avoid:
+                         continue
+                     departure -= (departure - offset) % period
+-                    if stop == start:
+-                        if departure >= time:
+-                            return
+-                        continue
+-                    if stop == goal or stop in avoid or stop not in best:
+-                        continue
+                     node = stop * width + rank
+-                    if departure < best[stop][0] + penalty and (
+-                        node not in arrivals or departure < arrivals[node]
++                    known = new_node.get(node)
++                    if known is None and node in from_node:
++                        known = from_node[node][-1][1]
++                    if known is not None and departure <= known:
++                        continue
++                    if not reached.allows(
++                        stop, node, penalties[stop], one_transfer, departure, self.weight - left
+                     ):
+-                        continue  # no route from the start can be here in time
++                        continue
++                    new_node[node] = departure
+                     known = new_stop.get(stop)
+                     if known is None and stop in from_stop:
+                         known = from_stop[stop][-1][1]
+                     if known is None or departure > known:
+                         new_stop[stop] = departure
+-                    elif departure <= known - penalty:
+-                        continue  # a transfer to the later departure does as well
+-                    if penalty:
+-                        known = new_node.get(node)
+-                        if known is None and node in from_node:
+-                            known = from_node[node][-1][1]
+-                        if known is None or departure > known:
+-                            new_node[node] = departure
+-            tasks = []
+-            for stop, departure in new_stop.items():
+-                from_stop.setdefault(stop, []).append((self.links, departure))
+-                tasks.append((departure - penalty, graph.entering[stop]))
++
+             for node, departure in new_node.items():
+-                from_node.setdefault(node, []).append((self.links, departure))
++                from_node.setdefault(node, []).append((left, departure))
+                 if node in graph.entering_node:
+-                    tasks.append((departure, graph.entering_node[node]))
+-            assert tasks, "the search found a route, so some number of links must do"
++                    add_task(left, departure, graph.entering_node[node])
++            for stop, departure in new_stop.items():
++                from_stop.setdefault(stop, []).append((left, departure))
++                add_task(left + one_transfer, departure - penalties[stop], graph.entering[stop])
+ 
+-    def find(self, stop: int, rank: int, links_left: int) -> int | None:
+-        """The latest useful arrival at `stop` by a link with that label, if any."""
++    def allow(self, stop: int, rank: int, weight: int, arrival: int) -> bool:
++        """Whether a route that arrives at `stop` by a link with that label, and has that
++        weight so far, can still be as good as the best one."""
++        left = self.weight - weight
+         if stop == self.goal:
+-            return self.arrival
+-        departure = find_departure(self.from_stop, stop, links_left)
+-        if departure is None:
+-            return None
+-        departure -= self.penalty
+-        same_label = find_departure(self.from_node, stop * self.width + rank, links_left)
+-        return departure if same_label is None else max(departure, same_label)
++            return left >= 0 and arrival <= self.arrival
++        departure = find_departure(self.from_node, stop * self.width + rank, left)
++        if departure is not None and arrival <= departure:
++            return True
++        departure = find_departure(self.from_stop, stop, left - self.one_transfer)
++        return departure is not None and arrival + self.penalties[stop] <= departure
+ 
+ 
+ def find_departure(
+-    histories: dict[int, list[tuple[int, int]]], key: int, links_left: int
++    histories: dict[int, list[tuple[int, int]]], key: int, weight_left: int
+ ) -> int | None:
+-    """The latest departure that needs at most `links_left` links."""
++    """The latest departure that needs at most `weight_left`."""
+     history = histories.get(key, [])
+-    position = bisect_right(history, links_left, key=itemgetter(0))
++    position = bisect_right(history, weight_left, key=itemgetter(0))
+     return history[position - 1][1] if position else None

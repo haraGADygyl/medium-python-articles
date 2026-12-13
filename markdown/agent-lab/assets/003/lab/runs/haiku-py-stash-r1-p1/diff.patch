@@ -1,0 +1,790 @@
+ main.py             | 478 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/test_stash.py | 291 ++++++++++++++++++++++++++++++++
+ 2 files changed, 766 insertions(+), 3 deletions(-)
+
+diff --git a/main.py b/main.py
+index fb3d081..687197a 100644
+--- a/main.py
++++ b/main.py
+@@ -1,9 +1,481 @@
++"""stash: an in-memory key-value store driven by a line protocol.
++
++Reads commands from standard input, one per line, and writes one response per
++command to standard output. See README.md for the full contract.
++"""
++
++import json
++import re
+ import sys
+ 
++MAX_INT = 2**63 - 1
++MIN_INT = -(2**63)
++
++INT_RE = re.compile(r"0|-?[1-9][0-9]*")
++
++
++class CommandError(Exception):
++    """A command answered with an ERR line; carries the full response text."""
++
++    def __init__(self, message: str) -> None:
++        super().__init__(message)
++        self.message = message
++
++
++SYNTAX = "ERR syntax error"
++UNKNOWN = "ERR unknown command"
++ARITY = "ERR wrong number of arguments"
++NOT_INT = "ERR not an integer"
++OVERFLOW = "ERR overflow"
++INVALID_TIME = "ERR invalid time"
++NO_TXN = "ERR no transaction"
++IN_TXN = "ERR in transaction"
++NO_FILE = "ERR no such file"
++BAD_SNAPSHOT = "ERR bad snapshot"
++CANNOT_WRITE = "ERR cannot write file"
++
++
++# ---------------------------------------------------------------- tokenizing
++
++
++def tokenize(line: str) -> list[str]:
++    """Split a line into tokens. Raises CommandError(SYNTAX) on bad quoting."""
++    tokens: list[str] = []
++    i = 0
++    n = len(line)
++    while True:
++        while i < n and line[i] == " ":
++            i += 1
++        if i >= n:
++            break
++        if line[i] == '"':
++            i += 1
++            buf: list[str] = []
++            while True:
++                if i >= n:
++                    raise CommandError(SYNTAX)  # never closed
++                c = line[i]
++                if c == '"':
++                    i += 1
++                    break
++                if c == "\\":
++                    if i + 1 >= n:
++                        raise CommandError(SYNTAX)
++                    d = line[i + 1]
++                    if d == '"':
++                        buf.append('"')
++                    elif d == "\\":
++                        buf.append("\\")
++                    elif d == "n":
++                        buf.append("\n")
++                    else:
++                        raise CommandError(SYNTAX)
++                    i += 2
++                else:
++                    buf.append(c)
++                    i += 1
++            if i < n and line[i] != " ":
++                raise CommandError(SYNTAX)  # closing quote glued to more text
++            tokens.append("".join(buf))
++        else:
++            start = i
++            while i < n and line[i] != " ":
++                if line[i] == '"':
++                    raise CommandError(SYNTAX)
++                i += 1
++            tokens.append(line[start:i])
++    return tokens
++
++
++def ascii_upper(text: str) -> str:
++    """Fold ASCII letters to upper case; leave every other character alone."""
++    return "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in text)
++
++
++def quote(text: str) -> str:
++    """Render a string in the response form."""
++    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
++
++
++def parse_int(text: str) -> int | None:
++    """Integer syntax and 64-bit range; None if the text is not an integer."""
++    if not INT_RE.fullmatch(text):
++        return None
++    value = int(text)
++    if MIN_INT <= value <= MAX_INT:
++        return value
++    return None
++
++
++def is_int64(value: object) -> bool:
++    return type(value) is int and MIN_INT <= value <= MAX_INT
++
++
++# ---------------------------------------------------------------- patterns
++
++
++STAR = object()
++ANY = object()
++
++
++def compile_pattern(pattern: str) -> list:
++    items: list = []
++    i = 0
++    while i < len(pattern):
++        c = pattern[i]
++        if c == "*":
++            items.append(STAR)
++        elif c == "?":
++            items.append(ANY)
++        elif c == "\\":
++            if i + 1 < len(pattern):
++                i += 1
++                items.append(pattern[i])
++            else:
++                items.append("\\")
++        else:
++            items.append(c)
++        i += 1
++    return items
++
++
++def glob_match(items: list, text: str) -> bool:
++    """Whole-string match of compiled pattern items against text."""
++    pi = 0
++    si = 0
++    star_pi = -1
++    star_si = 0
++    while si < len(text):
++        if pi < len(items) and items[pi] is STAR:
++            star_pi = pi
++            star_si = si
++            pi += 1
++        elif pi < len(items) and (items[pi] is ANY or items[pi] == text[si]):
++            pi += 1
++            si += 1
++        elif star_pi >= 0:
++            pi = star_pi + 1
++            star_si += 1
++            si = star_si
++        else:
++            return False
++    while pi < len(items) and items[pi] is STAR:
++        pi += 1
++    return pi == len(items)
++
++
++# ---------------------------------------------------------------- store
++
++
++class Store:
++    def __init__(self) -> None:
++        # key -> (value, absolute expiry or None); may hold expired entries,
++        # which every command treats as absent.
++        self.data: dict[str, tuple[str, int | None]] = {}
++        self.clock = 0
++        # Stack of open transactions; each maps key -> raw entry before the
++        # transaction first changed it (None means the key was absent).
++        self.txn: list[dict[str, tuple[str, int | None] | None]] = []
++
++    def live(self, key: str) -> tuple[str, int | None] | None:
++        entry = self.data.get(key)
++        if entry is None:
++            return None
++        expiry = entry[1]
++        if expiry is not None and expiry <= self.clock:
++            return None
++        return entry
++
++    def _touch(self, key: str) -> None:
++        if self.txn:
++            frame = self.txn[-1]
++            if key not in frame:
++                frame[key] = self.data.get(key)
++
++    def put(self, key: str, value: str, expiry: int | None) -> None:
++        self._touch(key)
++        self.data[key] = (value, expiry)
++
++    def remove(self, key: str) -> None:
++        self._touch(key)
++        self.data.pop(key, None)
++
++    def live_keys(self) -> list[str]:
++        return sorted(k for k in self.data if self.live(k) is not None)
++
++
++# ---------------------------------------------------------------- argument helpers
++
++
++def expiry_at(store: Store, text: str) -> int:
++    """Absolute expiry for an EX / EXPIRE seconds argument (must be >= 1)."""
++    seconds = parse_int(text)
++    if seconds is None:
++        raise CommandError(NOT_INT)
++    if seconds < 1:
++        raise CommandError(INVALID_TIME)
++    absolute = store.clock + seconds
++    if absolute > MAX_INT:
++        raise CommandError(OVERFLOW)
++    return absolute
++
++
++# ---------------------------------------------------------------- commands
++
++
++def cmd_set(store: Store, args: list[str]) -> list[str]:
++    key, value = args[0], args[1]
++    expiry = None
++    if len(args) == 4:
++        if ascii_upper(args[2]) != "EX":
++            raise CommandError(SYNTAX)
++        expiry = expiry_at(store, args[3])
++    store.put(key, value, expiry)
++    return ["OK"]
++
++
++def cmd_get(store: Store, args: list[str]) -> list[str]:
++    entry = store.live(args[0])
++    if entry is None:
++        return ["(nil)"]
++    return [quote(entry[0])]
++
++
++def cmd_del(store: Store, args: list[str]) -> list[str]:
++    count = 0
++    for key in args:
++        if store.live(key) is not None:
++            store.remove(key)
++            count += 1
++    return [f"(integer) {count}"]
++
++
++def cmd_exists(store: Store, args: list[str]) -> list[str]:
++    count = sum(1 for key in args if store.live(key) is not None)
++    return [f"(integer) {count}"]
++
++
++def cmd_incr(store: Store, args: list[str]) -> list[str]:
++    key = args[0]
++    delta = 1
++    if len(args) == 2:
++        parsed = parse_int(args[1])
++        if parsed is None:
++            raise CommandError(NOT_INT)
++        delta = parsed
++    entry = store.live(key)
++    if entry is None:
++        current = 0
++        expiry = None
++    else:
++        parsed = parse_int(entry[0])
++        if parsed is None:
++            raise CommandError(NOT_INT)
++        current = parsed
++        expiry = entry[1]
++    result = current + delta
++    if not MIN_INT <= result <= MAX_INT:
++        raise CommandError(OVERFLOW)
++    store.put(key, str(result), expiry)
++    return [f"(integer) {result}"]
++
++
++def cmd_expire(store: Store, args: list[str]) -> list[str]:
++    key = args[0]
++    absolute = expiry_at(store, args[1])
++    entry = store.live(key)
++    if entry is None:
++        return ["(integer) 0"]
++    store.put(key, entry[0], absolute)
++    return ["(integer) 1"]
++
++
++def cmd_ttl(store: Store, args: list[str]) -> list[str]:
++    entry = store.live(args[0])
++    if entry is None:
++        return ["(integer) -2"]
++    if entry[1] is None:
++        return ["(integer) -1"]
++    return [f"(integer) {entry[1] - store.clock}"]
++
++
++def cmd_tick(store: Store, args: list[str]) -> list[str]:
++    seconds = parse_int(args[0])
++    if seconds is None:
++        raise CommandError(NOT_INT)
++    if seconds < 0:
++        raise CommandError(INVALID_TIME)
++    new_clock = store.clock + seconds
++    if new_clock > MAX_INT:
++        raise CommandError(OVERFLOW)
++    store.clock = new_clock
++    return [f"(integer) {new_clock}"]
++
++
++def cmd_keys(store: Store, args: list[str]) -> list[str]:
++    items = compile_pattern(args[0])
++    matches = [k for k in store.live_keys() if glob_match(items, k)]
++    return [f"(list) {len(matches)}"] + [quote(k) for k in matches]
++
++
++def cmd_begin(store: Store, args: list[str]) -> list[str]:
++    store.txn.append({})
++    return ["OK"]
++
++
++def cmd_commit(store: Store, args: list[str]) -> list[str]:
++    if not store.txn:
++        raise CommandError(NO_TXN)
++    frame = store.txn.pop()
++    if store.txn:
++        parent = store.txn[-1]
++        for key, prior in frame.items():
++            # The parent keeps its own, older record if it has one.
++            parent.setdefault(key, prior)
++    return ["OK"]
++
++
++def cmd_rollback(store: Store, args: list[str]) -> list[str]:
++    if not store.txn:
++        raise CommandError(NO_TXN)
++    frame = store.txn.pop()
++    for key, prior in frame.items():
++        if prior is None:
++            store.data.pop(key, None)
++        else:
++            store.data[key] = prior
++    return ["OK"]
++
++
++def cmd_save(store: Store, args: list[str]) -> list[str]:
++    if store.txn:
++        raise CommandError(IN_TXN)
++    entries = []
++    for key in store.live_keys():
++        value, expiry = store.data[key]
++        entries.append([key, value, expiry])
++    payload = {"stash": 1, "clock": store.clock, "keys": entries}
++    text = json.dumps(payload, ensure_ascii=True)
++    try:
++        with open(args[0], "w", encoding="utf-8") as handle:
++            handle.write(text)
++    except (OSError, ValueError):
++        raise CommandError(CANNOT_WRITE)
++    return ["OK"]
++
++
++def _read_snapshot(path: str) -> dict:
++    try:
++        with open(path, "rb") as handle:
++            raw = handle.read()
++    except (FileNotFoundError, NotADirectoryError, ValueError):
++        raise CommandError(NO_FILE)
++    except OSError:
++        raise CommandError(BAD_SNAPSHOT)
++    try:
++        obj = json.loads(raw.decode("utf-8"))
++    except (UnicodeDecodeError, ValueError, RecursionError):
++        raise CommandError(BAD_SNAPSHOT)
++    if not isinstance(obj, dict) or set(obj) != {"stash", "clock", "keys"}:
++        raise CommandError(BAD_SNAPSHOT)
++    return obj
++
++
++def _decode_snapshot(obj: dict) -> tuple[dict, int]:
++    """Validate a parsed snapshot; return (new data, new clock)."""
++    if not is_int64(obj["stash"]) or obj["stash"] != 1:
++        raise CommandError(BAD_SNAPSHOT)
++    clock = obj["clock"]
++    if not is_int64(clock) or clock < 0:
++        raise CommandError(BAD_SNAPSHOT)
++    entries = obj["keys"]
++    if not isinstance(entries, list):
++        raise CommandError(BAD_SNAPSHOT)
++    data: dict[str, tuple[str, int | None]] = {}
++    for item in entries:
++        if not isinstance(item, list) or len(item) != 3:
++            raise CommandError(BAD_SNAPSHOT)
++        key, value, expiry = item
++        if not isinstance(key, str) or not isinstance(value, str):
++            raise CommandError(BAD_SNAPSHOT)
++        if expiry is not None and not is_int64(expiry):
++            raise CommandError(BAD_SNAPSHOT)
++        try:
++            key.encode("utf-8")
++            value.encode("utf-8")
++        except UnicodeEncodeError:
++            raise CommandError(BAD_SNAPSHOT)
++        if key in data:
++            raise CommandError(BAD_SNAPSHOT)
++        data[key] = (value, expiry)
++    return data, clock
++
++
++def cmd_load(store: Store, args: list[str]) -> list[str]:
++    if store.txn:
++        raise CommandError(IN_TXN)
++    obj = _read_snapshot(args[0])
++    data, clock = _decode_snapshot(obj)
++    store.data = data
++    store.clock = clock
++    return ["OK"]
++
++
++# name -> (handler, minimum token count, maximum token count or None)
++COMMANDS = {
++    "SET": (cmd_set, 3, 5),
++    "GET": (cmd_get, 2, 2),
++    "DEL": (cmd_del, 2, None),
++    "EXISTS": (cmd_exists, 2, None),
++    "INCR": (cmd_incr, 2, 3),
++    "EXPIRE": (cmd_expire, 3, 3),
++    "TTL": (cmd_ttl, 2, 2),
++    "TICK": (cmd_tick, 2, 2),
++    "KEYS": (cmd_keys, 2, 2),
++    "SAVE": (cmd_save, 2, 2),
++    "LOAD": (cmd_load, 2, 2),
++    "BEGIN": (cmd_begin, 1, 1),
++    "COMMIT": (cmd_commit, 1, 1),
++    "ROLLBACK": (cmd_rollback, 1, 1),
++}
++
++
++def process_line(store: Store, line: str) -> list[str]:
++    """Answer one input line; returns the response lines (no newlines)."""
++    try:
++        tokens = tokenize(line)
++    except CommandError as err:
++        return [err.message]
++    if not tokens:
++        return []
++    entry = COMMANDS.get(ascii_upper(tokens[0]))
++    if entry is None:
++        return [UNKNOWN]
++    handler, low, high = entry
++    count = len(tokens)
++    if count < low or (high is not None and count > high):
++        return [ARITY]
++    try:
++        return handler(store, tokens[1:])
++    except CommandError as err:
++        return [err.message]
++
+ 
+-def main() -> None:
+-    sys.exit("not implemented yet")
++def main(argv: list[str]) -> int:
++    if argv:
++        sys.stderr.write("error: usage: stash takes no arguments\n")
++        return 2
++    store = Store()
++    out = sys.stdout.buffer
++    for raw in sys.stdin.buffer:
++        line = raw.decode("utf-8", "replace")
++        if line.endswith("\n"):
++            line = line[:-1]
++        for response in process_line(store, line):
++            out.write((response + "\n").encode("utf-8"))
++        out.flush()
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main(sys.argv[1:]))
+diff --git a/tests/test_stash.py b/tests/test_stash.py
+new file mode 100644
+index 0000000..98cdc19
+--- /dev/null
++++ b/tests/test_stash.py
+@@ -0,0 +1,291 @@
++"""Tests for stash. Run from the repository root: python3 -m unittest discover -s tests"""
++
++import glob
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, ROOT)
++
++import main as stash  # noqa: E402
++
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run(args, stdin_text, cwd):
++    proc = subprocess.run(
++        [sys.executable, MAIN, *args],
++        input=stdin_text.encode("utf-8"),
++        cwd=cwd,
++        capture_output=True,
++    )
++    return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
++
++
++class ExampleTests(unittest.TestCase):
++    def test_examples(self):
++        for path in sorted(glob.glob(os.path.join(ROOT, "examples", "*.json"))):
++            with open(path, encoding="utf-8") as handle:
++                case = json.load(handle)
++            with self.subTest(case=case["name"]), tempfile.TemporaryDirectory() as tmp:
++                for name, content in case.get("files", {}).items():
++                    with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
++                        handle.write(content)
++                steps = case.get("steps") or [case]
++                for step in steps:
++                    code, out, err = run(step["args"], step["stdin"], tmp)
++                    self.assertEqual(out, step["stdout"])
++                    self.assertEqual(code, step["exit"])
++                    if step.get("stderr_prefix"):
++                        self.assertTrue(err.startswith(step["stderr_prefix"]), err)
++                    else:
++                        self.assertEqual(err, "")
++
++
++class TokenTests(unittest.TestCase):
++    def test_bare_and_quoted(self):
++        self.assertEqual(stash.tokenize('  a   "b c"  d\\e  '), ["a", "b c", "d\\e"])
++
++    def test_empty_quoted_and_escapes(self):
++        self.assertEqual(stash.tokenize('""'), [""])
++        self.assertEqual(stash.tokenize(r'"a\"b\\c\nd"'), ['a"b\\c\nd'])
++
++    def test_tab_and_cr_are_ordinary(self):
++        self.assertEqual(stash.tokenize("a\tb\r"), ["a\tb\r"])
++
++    def test_syntax_errors(self):
++        for line in ['"open', '"a\\x"', 'a"b', '"a"b', '"a\\', '"a\\"']:
++            with self.subTest(line=line), self.assertRaises(stash.CommandError) as ctx:
++                stash.tokenize(line)
++            self.assertEqual(ctx.exception.message, stash.SYNTAX)
++
++    def test_closing_quote_then_space_ok(self):
++        self.assertEqual(stash.tokenize('"a" b'), ["a", "b"])
++
++
++class IntegerTests(unittest.TestCase):
++    def test_syntax(self):
++        for good in ["0", "5", "-5", "9223372036854775807", "-9223372036854775808"]:
++            self.assertIsNotNone(stash.parse_int(good), good)
++        for bad in ["-0", "+5", "007", " 5", "5 ", "1_000", "", "-", "٣", "9223372036854775808", "-9223372036854775809", "1.0"]:
++            self.assertIsNone(stash.parse_int(bad), bad)
++
++
++class PatternTests(unittest.TestCase):
++    def match(self, pattern, text):
++        return stash.glob_match(stash.compile_pattern(pattern), text)
++
++    def test_wildcards(self):
++        self.assertTrue(self.match("*", ""))
++        self.assertTrue(self.match("a*c", "a\nxc"))
++        self.assertTrue(self.match("?", "x"))
++        self.assertFalse(self.match("?", ""))
++        self.assertFalse(self.match("?", "xy"))
++        self.assertTrue(self.match("*a*a*b", "xaxaxb"))
++        self.assertFalse(self.match("*a*a*b", "xaxaxc"))
++
++    def test_escapes(self):
++        self.assertTrue(self.match(r"\*", "*"))
++        self.assertFalse(self.match(r"\*", "x"))
++        self.assertTrue(self.match(r"\?x", "?x"))
++        self.assertTrue(self.match("a\\", "a\\"))
++        self.assertTrue(self.match("[a]", "[a]"))
++        self.assertFalse(self.match("[a]", "a"))
++        self.assertTrue(self.match(r"\\", "\\"))
++
++
++class StoreRunner:
++    """Feeds lines to the in-process processor, returns joined output."""
++
++    def __init__(self):
++        self.store = stash.Store()
++
++    def __call__(self, text):
++        out = []
++        for line in text.split("\n"):
++            out.extend(stash.process_line(self.store, line))
++        return out
++
++
++class SemanticTests(unittest.TestCase):
++    def test_keys_sorted_by_code_point(self):
++        s = StoreRunner()
++        s("SET b 1\nSET B 1\nSET a 1\nSET é 1\nSET ab 1")
++        self.assertEqual(s("KEYS *"), ["(list) 5", '"B"', '"a"', '"ab"', '"b"', '"é"'])
++
++    def test_del_and_exists_counting(self):
++        s = StoreRunner()
++        s("SET a 1\nSET b 1")
++        self.assertEqual(s("EXISTS a a b zz"), ["(integer) 3"])
++        self.assertEqual(s("DEL a a b"), ["(integer) 2"])
++
++    def test_incr_missing_and_expiry_kept(self):
++        s = StoreRunner()
++        self.assertEqual(s("INCR n 5"), ["(integer) 5"])
++        s("SET k 1 EX 10")
++        self.assertEqual(s("INCR k"), ["(integer) 2"])
++        self.assertEqual(s("TTL k"), ["(integer) 10"])
++
++    def test_incr_overflow_leaves_value(self):
++        s = StoreRunner()
++        s("SET k 9223372036854775807")
++        self.assertEqual(s("INCR k"), [stash.OVERFLOW])
++        self.assertEqual(s("GET k"), ['"9223372036854775807"'])
++
++    def test_incr_bad_stored_value(self):
++        s = StoreRunner()
++        s('SET k "007"')
++        self.assertEqual(s("INCR k"), [stash.NOT_INT])
++        self.assertEqual(s("INCR k abc"), [stash.NOT_INT])
++
++    def test_expiry_argument_checks(self):
++        s = StoreRunner()
++        self.assertEqual(s("SET a b EX x"), [stash.NOT_INT])
++        self.assertEqual(s("SET a b EX 0"), [stash.INVALID_TIME])
++        self.assertEqual(s("SET a b FOO 0"), [stash.SYNTAX])
++        self.assertEqual(s("SET a b ex 9223372036854775807"), ["OK"])
++        self.assertEqual(s("TICK 1"), ["(integer) 1"])
++        self.assertEqual(s("EXPIRE a 9223372036854775807"), [stash.OVERFLOW])
++
++    def test_tick(self):
++        s = StoreRunner()
++        self.assertEqual(s("TICK 0"), ["(integer) 0"])
++        self.assertEqual(s("TICK -1"), [stash.INVALID_TIME])
++        self.assertEqual(s("TICK 9223372036854775807"), ["(integer) 9223372036854775807"])
++        self.assertEqual(s("TICK 1"), [stash.OVERFLOW])
++        self.assertEqual(s("TTL nothing"), ["(integer) -2"])
++
++    def test_precedence(self):
++        s = StoreRunner()
++        self.assertEqual(s('FROB "open'), [stash.SYNTAX])
++        self.assertEqual(s("FROB a b c"), [stash.UNKNOWN])
++        self.assertEqual(s("GET"), [stash.ARITY])
++        self.assertEqual(s("INCR a b c"), [stash.ARITY])
++        self.assertEqual(s("INCR a x"), [stash.NOT_INT])
++        self.assertEqual(s("COMMIT"), [stash.NO_TXN])
++
++    def test_expired_keys_invisible(self):
++        s = StoreRunner()
++        s("SET a 1 EX 2\nTICK 2")
++        self.assertEqual(s("GET a\nEXISTS a\nKEYS *\nTTL a\nDEL a\nINCR a\nGET a"),
++                         ["(nil)", "(integer) 0", "(list) 0", "(integer) -2",
++                          "(integer) 0", "(integer) 1", '"1"'])
++
++    def test_expire_on_missing_key(self):
++        s = StoreRunner()
++        self.assertEqual(s("EXPIRE a 5"), ["(integer) 0"])
++        self.assertEqual(s("EXPIRE a 0"), [stash.INVALID_TIME])
++
++    def test_string_quoting_roundtrip(self):
++        s = StoreRunner()
++        value = 'a"b\\c\nd é'
++        self.assertEqual(s("SET k " + stash.quote(value)), ["OK"])
++        printed = s("GET k")[0]
++        self.assertEqual(stash.tokenize(printed), [value])
++
++
++class TransactionTests(unittest.TestCase):
++    def test_nested_commit_then_outer_rollback(self):
++        s = StoreRunner()
++        s("SET a 0")
++        s("BEGIN\nSET a 1\nBEGIN\nSET a 2\nSET b 2\nCOMMIT")
++        self.assertEqual(s("GET a\nGET b"), ['"2"', '"2"'])
++        self.assertEqual(s("ROLLBACK\nGET a\nGET b"), ["OK", '"0"', "(nil)"])
++
++    def test_inner_rollback_keeps_outer(self):
++        s = StoreRunner()
++        s("BEGIN\nSET a 1\nBEGIN\nSET a 2\nDEL a\nROLLBACK\nGET a\nCOMMIT\nGET a")
++        self.assertEqual(s("GET a"), ['"1"'])
++
++    def test_rollback_restores_expiry(self):
++        s = StoreRunner()
++        s("SET a 1 EX 10")
++        s("BEGIN\nPERSIST_NOT_A_COMMAND_X\nEXPIRE a 100\nROLLBACK")
++        self.assertEqual(s("TTL a"), ["(integer) 10"])
++
++    def test_rollback_restores_expired_key_as_gone(self):
++        s = StoreRunner()
++        s("SET a 1 EX 5")
++        s("BEGIN\nSET a 2\nTICK 5\nROLLBACK")
++        self.assertEqual(s("GET a\nTICK 0"), ["(nil)", "(integer) 5"])
++
++    def test_clock_not_transactional(self):
++        s = StoreRunner()
++        s("BEGIN\nTICK 9\nROLLBACK")
++        self.assertEqual(s("TICK 0"), ["(integer) 9"])
++
++    def test_open_transaction_dropped_at_end(self):
++        # Each process starts with a fresh store, so the change is gone.
++        with tempfile.TemporaryDirectory() as tmp:
++            self.assertEqual(run([], "BEGIN\nSET a 1", tmp)[1], "OK\nOK\n")
++            self.assertEqual(run([], "GET a", tmp)[1], "(nil)\n")
++
++    def test_incr_in_transaction_rolls_back(self):
++        s = StoreRunner()
++        s("BEGIN\nINCR n\nINCR n\nROLLBACK")
++        self.assertEqual(s("GET n"), ["(nil)"])
++
++
++class SnapshotTests(unittest.TestCase):
++    def test_save_load_round_trip_across_runs(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            code, out, _ = run([], 'SET "x y" "a\\nb"\nSET t 1 EX 100\nTICK 3\nSAVE s.snap\nBEGIN\nSAVE s2.snap', tmp)
++            self.assertEqual(out, 'OK\nOK\n(integer) 3\nOK\nOK\nERR in transaction\n')
++            code, out, _ = run([], 'LOAD s.snap\nGET "x y"\nTTL t\nTICK 0', tmp)
++            self.assertEqual(out, 'OK\n"a\\nb"\n(integer) 97\n(integer) 3\n')
++
++    def test_save_in_transaction(self):
++        s = StoreRunner()
++        self.assertEqual(s("BEGIN\nSAVE x"), ["OK", stash.IN_TXN])
++        self.assertEqual(s("LOAD x"), [stash.IN_TXN])
++
++    def test_save_cannot_write(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            s = StoreRunner()
++            self.assertEqual(s("SAVE " + os.path.join(tmp, "nodir", "f")), [stash.CANNOT_WRITE])
++            self.assertEqual(s('SAVE ""'), [stash.CANNOT_WRITE])
++
++    def test_load_bad_snapshot(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            bad = os.path.join(tmp, "bad")
++            with open(bad, "w", encoding="utf-8") as handle:
++                handle.write("not a snapshot")
++            empty = os.path.join(tmp, "empty")
++            open(empty, "w").close()
++            s = StoreRunner()
++            s("SET keep 1")
++            self.assertEqual(s("LOAD " + bad), [stash.BAD_SNAPSHOT])
++            self.assertEqual(s("LOAD " + empty), [stash.BAD_SNAPSHOT])
++            self.assertEqual(s("LOAD " + tmp), [stash.BAD_SNAPSHOT])
++            self.assertEqual(s("GET keep"), ['"1"'])
++            self.assertEqual(s("LOAD " + os.path.join(tmp, "missing")), [stash.NO_FILE])
++
++    def test_load_replaces_store(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            s = StoreRunner()
++            s("SET a 1\nSAVE " + os.path.join(tmp, "f"))
++            s("SET b 2\nTICK 50")
++            self.assertEqual(s("LOAD " + os.path.join(tmp, "f")), ["OK"])
++            self.assertEqual(s("GET a\nGET b\nTICK 0"), ['"1"', "(nil)", "(integer) 0"])
++
++
++class UsageTests(unittest.TestCase):
++    def test_arguments_rejected(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            code, out, err = run(["x"], "SET a 1\n", tmp)
++            self.assertEqual((code, out), (2, ""))
++            self.assertTrue(err.startswith("error: usage"))
++            self.assertEqual(err.count("\n"), 1)
++
++    def test_no_trailing_newline_and_stderr_quiet(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            code, out, err = run([], 'SET a "x"\nGET a', tmp)
++            self.assertEqual((code, out, err), (0, 'OK\n"x"\n', ""))
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,383 @@
+ main.py       | 232 +++++++++++++++++++++++++++++++++++++++++++++-------------
+ test_stash.py |  28 +++++++
+ 2 files changed, 210 insertions(+), 50 deletions(-)
+
+diff --git a/main.py b/main.py
+index ce9fb60..386251c 100644
+--- a/main.py
++++ b/main.py
+@@ -16,6 +16,13 @@ from typing import TypeGuard
+ INT_MIN = -(2**63)
+ INT_MAX = 2**63 - 1
+ 
++# The number of databases, numbered 0 to DB_COUNT - 1.
++DB_COUNT = 16
++
++# Snapshot format version written by SAVE. Version 1 (one database, entries of
++# [key, value, expiry]) is still read, as database 0.
++SNAPSHOT_VERSION = 2
++
+ # A stored value: a string, a hash (a map from fields to values, never empty),
+ # or a list (a sequence of strings, never empty).
+ Value = str | dict[str, str] | list[str]
+@@ -223,8 +230,11 @@ def _decode_value(value: object) -> Value:
+     raise ProtocolError("bad snapshot")
+ 
+ 
+-def parse_snapshot(raw: bytes) -> tuple[int, dict[str, Entry]]:
+-    """Validate and decode a snapshot file. Raises ProtocolError("bad snapshot")."""
++def parse_snapshot(raw: bytes) -> tuple[int, list[dict[str, Entry]]]:
++    """Validate and decode a snapshot file into the clock and DB_COUNT databases.
++
++    Raises ProtocolError("bad snapshot") if the file is not a valid snapshot.
++    """
+     try:
+         doc: object = json.loads(
+             raw.decode("utf-8"), object_pairs_hook=_no_duplicate_fields
+@@ -233,7 +243,10 @@ def parse_snapshot(raw: bytes) -> tuple[int, dict[str, Entry]]:
+         raise ProtocolError("bad snapshot") from None
+     if not isinstance(doc, dict):
+         raise ProtocolError("bad snapshot")
+-    if doc.get("format") != "stash-snapshot" or doc.get("version") != 1:
++    version: object = doc.get("version")
++    if doc.get("format") != "stash-snapshot" or not _is_int(version):
++        raise ProtocolError("bad snapshot")
++    if version not in (1, SNAPSHOT_VERSION):
+         raise ProtocolError("bad snapshot")
+     clock: object = doc.get("clock")
+     if not _is_int(clock) or clock < 0:
+@@ -242,40 +255,57 @@ def parse_snapshot(raw: bytes) -> tuple[int, dict[str, Entry]]:
+     if not isinstance(raw_entries, list):
+         raise ProtocolError("bad snapshot")
+ 
+-    entries: dict[str, Entry] = {}
++    # Version 1 entries are [key, value, expiry]; version 2 entries are
++    # [db, key, value, expiry].
++    width = 3 if version == 1 else 4
++    dbs: list[dict[str, Entry]] = [{} for _ in range(DB_COUNT)]
+     for item in raw_entries:
+-        if not isinstance(item, list) or len(item) != 3:
++        if not isinstance(item, list) or len(item) != width:
+             raise ProtocolError("bad snapshot")
+-        key: object = item[0]
+-        expiry: object = item[2]
++        parts: list[object] = item
++        db = 0
++        if width == 4:
++            db_number = parts.pop(0)
++            if not _is_int(db_number) or not 0 <= db_number < DB_COUNT:
++                raise ProtocolError("bad snapshot")
++            db = db_number
++        key, raw_value, expiry = parts
+         if not isinstance(key, str) or not _storable(key):
+             raise ProtocolError("bad snapshot")
+-        value = _decode_value(item[1])
++        value = _decode_value(raw_value)
+         if expiry is not None and not _is_int(expiry):
+             raise ProtocolError("bad snapshot")
+-        if key in entries:
++        if key in dbs[db]:
+             raise ProtocolError("bad snapshot")
+-        entries[key] = (value, expiry)
+-    return clock, entries
++        dbs[db][key] = (value, expiry)
++    return clock, dbs
+ 
+ 
+ class Store:
+-    """Key-value entries, the logical clock and the transaction journal.
++    """The databases, the selected database, the logical clock and the transaction journal.
+ 
+     Entries whose expiry is at or before the clock are treated as absent by
+-    every reader; they are never returned by `live`.
++    every reader; they are never returned by `live`. Methods without a `db`
++    argument act on the selected database; the `*_in` variants take one
++    explicitly.
+     """
+ 
+     def __init__(self) -> None:
+-        self.entries: dict[str, Entry] = {}
++        self.dbs: list[dict[str, Entry]] = [{} for _ in range(DB_COUNT)]
++        self.selected = 0
+         self.clock = 0
+-        # One frame per open BEGIN: key -> entry before the first change in
+-        # that frame (None if the key was absent). Hashes are copied, so they
+-        # may be changed in place after `note`.
+-        self.journal: list[dict[str, Entry | None]] = []
+-
+-    def live(self, key: str) -> Entry | None:
+-        entry = self.entries.get(key)
++        # One frame per open BEGIN: (db, key) -> entry before the first change
++        # in that frame (None if the key was absent). Hashes and lists are
++        # copied, so they may be changed in place after `note`.
++        self.journal: list[dict[tuple[int, str], Entry | None]] = []
++
++    @property
++    def entries(self) -> dict[str, Entry]:
++        """The selected database."""
++        return self.dbs[self.selected]
++
++    def live_in(self, db: int, key: str) -> Entry | None:
++        entry = self.dbs[db].get(key)
+         if entry is None:
+             return None
+         expiry = entry[1]
+@@ -283,21 +313,63 @@ class Store:
+             return None
+         return entry
+ 
+-    def note(self, key: str) -> None:
+-        """Record the entry of `key` before a change, if the frame has none yet."""
++    def live(self, key: str) -> Entry | None:
++        return self.live_in(self.selected, key)
++
++    def live_count(self, db: int) -> tuple[int, int]:
++        """The number of live keys in `db`, and how many of them have an expiry."""
++        total = 0
++        expiring = 0
++        for key in self.dbs[db]:
++            entry = self.live_in(db, key)
++            if entry is not None:
++                total += 1
++                if entry[1] is not None:
++                    expiring += 1
++        return total, expiring
++
++    def note_in(self, db: int, key: str) -> None:
++        """Record the entry of `key` in `db` before a change, if the frame has none yet."""
+         if self.journal:
+             frame = self.journal[-1]
+-            if key not in frame:
+-                before = self.entries.get(key)
+-                frame[key] = None if before is None else (copy_value(before[0]), before[1])
++            if (db, key) not in frame:
++                before = self.dbs[db].get(key)
++                frame[(db, key)] = None if before is None else (copy_value(before[0]), before[1])
++
++    def note(self, key: str) -> None:
++        self.note_in(self.selected, key)
++
++    def put_in(self, db: int, key: str, entry: Entry) -> None:
++        self.note_in(db, key)
++        self.dbs[db][key] = entry
+ 
+     def put(self, key: str, entry: Entry) -> None:
+-        self.note(key)
+-        self.entries[key] = entry
++        self.put_in(self.selected, key, entry)
++
++    def remove_in(self, db: int, key: str) -> None:
++        self.note_in(db, key)
++        self.dbs[db].pop(key, None)
+ 
+     def remove(self, key: str) -> None:
+-        self.note(key)
+-        self.entries.pop(key, None)
++        self.remove_in(self.selected, key)
++
++    def flush(self, dbs: list[int]) -> None:
++        """Remove every key of each database in `dbs`."""
++        for db in dbs:
++            for key in list(self.dbs[db]):
++                self.note_in(db, key)
++            self.dbs[db].clear()
++
++    def swap(self, first: int, second: int) -> None:
++        """Exchange the contents of two databases."""
++        if first == second:
++            return
++        # Every key of either database is noted in both, so ROLLBACK can put
++        # back each pair exactly as it was.
++        for key in set(self.dbs[first]) | set(self.dbs[second]):
++            self.note_in(first, key)
++            self.note_in(second, key)
++        self.dbs[first], self.dbs[second] = self.dbs[second], self.dbs[first]
+ 
+     def begin(self) -> None:
+         self.journal.append({})
+@@ -306,16 +378,16 @@ class Store:
+         frame = self.journal.pop()
+         if self.journal:
+             parent = self.journal[-1]
+-            for key, before in frame.items():
+-                parent.setdefault(key, before)
++            for slot, before in frame.items():
++                parent.setdefault(slot, before)
+ 
+     def rollback(self) -> None:
+         frame = self.journal.pop()
+-        for key, before in frame.items():
++        for (db, key), before in frame.items():
+             if before is None:
+-                self.entries.pop(key, None)
++                self.dbs[db].pop(key, None)
+             else:
+-                self.entries[key] = before
++                self.dbs[db][key] = before
+ 
+ 
+ class Stash:
+@@ -352,6 +424,13 @@ class Stash:
+             "BEGIN": (lambda n: n == 0, self._begin),
+             "COMMIT": (lambda n: n == 0, self._commit),
+             "ROLLBACK": (lambda n: n == 0, self._rollback),
++            "SELECT": (lambda n: n == 1, self._select),
++            "MOVE": (lambda n: n == 2, self._move),
++            "SWAPDB": (lambda n: n == 2, self._swapdb),
++            "DBSIZE": (lambda n: n == 0, self._dbsize),
++            "FLUSHDB": (lambda n: n == 0, self._flushdb),
++            "FLUSHALL": (lambda n: n == 0, self._flushall),
++            "KEYSPACE": (lambda n: n == 0, self._keyspace),
+         }
+ 
+     def run(self, text: str) -> list[str]:
+@@ -388,6 +467,14 @@ class Stash:
+             raise ProtocolError("invalid time")
+         return value
+ 
++    def _database(self, text: str) -> int:
++        value = parse_int(text)
++        if value is None:
++            raise ProtocolError("not an integer")
++        if not 0 <= value < DB_COUNT:
++            raise ProtocolError("invalid database")
++        return value
++
+     def _expiry_at(self, seconds: int) -> int:
+         at = self.store.clock + seconds
+         if at > INT_MAX:
+@@ -701,6 +788,50 @@ class Stash:
+         )
+         return [f"(list) {len(matches)}"] + [quote(key) for key in matches]
+ 
++    # Databases.
++
++    def _select(self, args: list[str]) -> list[str]:
++        self.store.selected = self._database(args[0])
++        return ["OK"]
++
++    def _move(self, args: list[str]) -> list[str]:
++        key = args[0]
++        target = self._database(args[1])
++        if target == self.store.selected:
++            raise ProtocolError("same database")
++        entry = self.store.live(key)
++        if entry is None or self.store.live_in(target, key) is not None:
++            return ["(integer) 0"]
++        self.store.remove(key)
++        self.store.put_in(target, key, entry)
++        return ["(integer) 1"]
++
++    def _swapdb(self, args: list[str]) -> list[str]:
++        first = self._database(args[0])
++        second = self._database(args[1])
++        self.store.swap(first, second)
++        return ["OK"]
++
++    def _dbsize(self, args: list[str]) -> list[str]:
++        total, _ = self.store.live_count(self.store.selected)
++        return [f"(integer) {total}"]
++
++    def _flushdb(self, args: list[str]) -> list[str]:
++        self.store.flush([self.store.selected])
++        return ["OK"]
++
++    def _flushall(self, args: list[str]) -> list[str]:
++        self.store.flush(list(range(DB_COUNT)))
++        return ["OK"]
++
++    def _keyspace(self, args: list[str]) -> list[str]:
++        lines: list[str] = []
++        for db in range(DB_COUNT):
++            total, expiring = self.store.live_count(db)
++            if total:
++                lines.append(f"db{db} keys={total} expires={expiring}")
++        return [f"(list) {len(lines)}"] + lines
++
+     def _begin(self, args: list[str]) -> list[str]:
+         self.store.begin()
+         return ["OK"]
+@@ -738,28 +869,29 @@ class Stash:
+             raise ProtocolError("no such file") from None
+         except OSError:
+             raise ProtocolError("bad snapshot") from None
+-        clock, entries = parse_snapshot(raw)
++        clock, dbs = parse_snapshot(raw)
+         self.store.clock = clock
+-        self.store.entries = entries
++        self.store.dbs = dbs
+         return ["OK"]
+ 
+     def _snapshot_bytes(self) -> bytes:
+         entries: list[list[object]] = []
+-        for key in sorted(self.store.entries):
+-            entry = self.store.live(key)
+-            if entry is not None:
+-                value, expiry = entry
+-                encoded: object
+-                if isinstance(value, str):
+-                    encoded = value
+-                elif isinstance(value, dict):
+-                    encoded = dict(sorted(value.items()))
+-                else:
+-                    encoded = list(value)
+-                entries.append([key, encoded, expiry])
++        for db in range(DB_COUNT):
++            for key in sorted(self.store.dbs[db]):
++                entry = self.store.live_in(db, key)
++                if entry is not None:
++                    value, expiry = entry
++                    encoded: object
++                    if isinstance(value, str):
++                        encoded = value
++                    elif isinstance(value, dict):
++                        encoded = dict(sorted(value.items()))
++                    else:
++                        encoded = list(value)
++                    entries.append([db, key, encoded, expiry])
+         doc: dict[str, object] = {
+             "format": "stash-snapshot",
+-            "version": 1,
++            "version": SNAPSHOT_VERSION,
+             "clock": self.store.clock,
+             "entries": entries,
+         }
+diff --git a/test_stash.py b/test_stash.py
+index 4192eb5..b034602 100644
+--- a/test_stash.py
++++ b/test_stash.py
+@@ -302,6 +302,34 @@ class SnapshotTests(unittest.TestCase):
+             self.assertFalse(os.path.exists(os.path.join(tmp, "x")))
+ 
+ 
++class DatabaseTests(unittest.TestCase):
++    def test_select_arguments(self) -> None:
++        self.assertEqual(run_lines("SELECT 16\nSELECT -1\nSELECT x\nSELECT 01\nSELECT 15\nSELECT 0"),
++                         ["ERR invalid database", "ERR invalid database", "ERR not an integer",
++                          "ERR not an integer", "OK", "OK"])
++
++    def test_move_and_swap_argument_order(self) -> None:
++        self.assertEqual(run_lines("SET a 1\nMOVE a 0\nMOVE a 99\nSWAPDB 0 0\nSWAPDB 99 x\n"
++                                   "SWAPDB x 99\nSWAPDB 0 16"),
++                         ["OK", "ERR same database", "ERR invalid database", "OK",
++                          "ERR invalid database", "ERR not an integer", "ERR invalid database"])
++
++    def test_rollback_covers_every_database(self) -> None:
++        text = ("SET a 1\nSELECT 3\nSET c 3\nBEGIN\nSWAPDB 0 3\nFLUSHALL\nSELECT 0\nMOVE c 2\n"
++                "ROLLBACK\nKEYSPACE\nSELECT 3\nKEYS *\nSELECT 0\nKEYS *")
++        self.assertEqual(run_lines(text), [
++            "OK", "OK", "OK", "OK", "OK", "OK", "OK", "(integer) 0", "OK",
++            "(list) 2", "db0 keys=1 expires=0", "db3 keys=1 expires=0",
++            "OK", "(list) 1", '"c"', "OK", "(list) 1", '"a"'])
++
++    def test_snapshot_keeps_databases(self) -> None:
++        with tempfile.TemporaryDirectory() as tmp:
++            result = run_stash([], "SET a 1\nSELECT 7\nSET b 2 EX 5\nSAVE s.snap\n", tmp)
++            self.assertEqual(result.stdout, b"OK\nOK\nOK\nOK\n")
++            result = run_stash([], "SELECT 2\nLOAD s.snap\nGET a\nSELECT 7\nGET b\nTTL b\n", tmp)
++            self.assertEqual(result.stdout, b'OK\nOK\n(nil)\nOK\n"2"\n(integer) 5\n')
++
++
+ class CliTests(unittest.TestCase):
+     def test_usage(self) -> None:
+         with tempfile.TemporaryDirectory() as tmp:

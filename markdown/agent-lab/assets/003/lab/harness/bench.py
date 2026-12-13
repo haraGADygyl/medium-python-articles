@@ -10,6 +10,9 @@ reference's output.
 """
 
 import argparse
+import os
+import resource
+import signal
 import json
 import shutil
 import statistics
@@ -22,6 +25,7 @@ from grade import build
 
 REPEATS = 3
 TIMEOUT = 180
+MEMORY_LIMIT = 8 * 1024 ** 3  # address-space cap per program, protects the machine
 BENCH_ROOT = WORK_ROOT / "bench"
 
 
@@ -43,21 +47,33 @@ def bench_input(project) -> tuple[Path, dict, bytes]:
 def run_timed(command: list[str], folder: Path, spec: dict) -> dict:
     stdin = (folder / spec["stdin"]).read_bytes() if spec.get("stdin") else b""
     timing = folder / "_time.txt"
+    def cap() -> None:
+        resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
+
+    # A new session, so a timeout kills the program itself and not just /usr/bin/time
+    # (killing only the wrapper left timed-out programs running as orphans).
+    proc = subprocess.Popen(["/usr/bin/time", "-f", "%e %M", "-o", str(timing), *command,
+                             *spec["args"]], cwd=folder, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=tool_env(),
+                            preexec_fn=cap, start_new_session=True)
     try:
-        done = subprocess.run(["/usr/bin/time", "-f", "%e %M", "-o", str(timing), *command,
-                               *spec["args"]], cwd=folder, input=stdin, capture_output=True,
-                              timeout=TIMEOUT, env=tool_env())
+        stdout, _stderr = proc.communicate(stdin, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
         return {"timeout": True, "stdout": b""}
+    done = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, b"")
     wall, rss = timing.read_text().split()[-2:]
     return {"timeout": False, "wall_s": float(wall), "rss_kb": int(rss), "exit": done.returncode,
             "stdout": done.stdout}
 
 
 def measure(command: list[str], folder: Path, spec: dict, expected: bytes) -> dict:
-    runs = [run_timed(command, folder, spec) for _ in range(REPEATS)]
-    if any(r["timeout"] for r in runs):
-        return {"timeout": True, "correct": False}
+    runs = []
+    for _ in range(REPEATS):  # stop at the first timeout: a slow program is not re-timed
+        runs.append(run_timed(command, folder, spec))
+        if runs[-1]["timeout"]:
+            return {"timeout": True, "correct": False}
     return {"timeout": False, "wall_s": statistics.median(r["wall_s"] for r in runs),
             "rss_mb": round(max(r["rss_kb"] for r in runs) / 1024, 1),
             "exit": runs[0]["exit"], "correct": runs[0]["stdout"] == expected}

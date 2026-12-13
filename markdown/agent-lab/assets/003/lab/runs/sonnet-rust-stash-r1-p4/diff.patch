@@ -1,0 +1,779 @@
+ src/engine.rs     |  82 +++++++++++++++++++++++++-
+ src/protocol.rs   |   4 ++
+ src/snapshot.rs   |  97 ++++++++++++++++++++----------
+ src/store.rs      | 172 +++++++++++++++++++++++++++++++++++++++++-------------
+ tests/protocol.rs |  54 +++++++++++++++++
+ 5 files changed, 333 insertions(+), 76 deletions(-)
+
+diff --git a/src/engine.rs b/src/engine.rs
+index 6fc10dc..9f10cd7 100644
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -5,7 +5,7 @@ use std::io::{self, Write};
+ use crate::glob::Pattern;
+ use crate::protocol::{Error, parse_integer, tokenize, write_quoted};
+ use crate::snapshot;
+-use crate::store::{End, Entry, Hash, List, Store, Value};
++use crate::store::{DATABASES, End, Entry, Hash, List, Store, Value};
+ 
+ enum Reply {
+     Ok,
+@@ -14,6 +14,14 @@ enum Reply {
+     Int(i64),
+     List(Vec<String>),
+     Hash(Hash),
++    Keyspace(Vec<Summary>),
++}
++
++/// One line of `KEYSPACE` output.
++struct Summary {
++    database: usize,
++    keys: usize,
++    expires: usize,
+ }
+ 
+ #[derive(Default)]
+@@ -53,6 +61,17 @@ impl Engine {
+                     write_line(out, value)
+                 })
+             }
++            Ok(Some(Reply::Keyspace(summaries))) => {
++                writeln!(out, "(list) {}", summaries.len())?;
++                summaries.iter().try_for_each(|summary| {
++                    let Summary {
++                        database,
++                        keys,
++                        expires,
++                    } = summary;
++                    writeln!(out, "db{database} keys={keys} expires={expires}")
++                })
++            }
+             Err(error) => writeln!(out, "ERR {}", error.message()),
+         }
+     }
+@@ -78,6 +97,9 @@ impl Engine {
+             "LLEN" => count == 1,
+             "LINDEX" => count == 2,
+             "LRANGE" | "LSET" => count == 3,
++            "SELECT" => count == 1,
++            "MOVE" | "SWAPDB" => count == 2,
++            "DBSIZE" | "FLUSHDB" | "FLUSHALL" | "KEYSPACE" => count == 0,
+             "BEGIN" | "COMMIT" | "ROLLBACK" => count == 0,
+             _ => return Err(Error::UnknownCommand),
+         };
+@@ -269,7 +291,7 @@ impl Engine {
+             "KEYS" => {
+                 let pattern = Pattern::new(&next()?);
+                 let keys = store
+-                    .iter()
++                    .iter(store.selected())
+                     .filter(|(key, _)| pattern.matches(key))
+                     .map(|(key, _)| key.clone())
+                     .collect();
+@@ -286,9 +308,37 @@ impl Engine {
+                 if store.in_transaction() {
+                     return Err(Error::InTransaction);
+                 }
+-                *store = snapshot::load(&next()?)?;
++                store.replace_contents(snapshot::load(&next()?)?);
++                Reply::Ok
++            }
++            "SELECT" => {
++                store.select(database_of(&next()?)?);
++                Reply::Ok
++            }
++            "DBSIZE" => Reply::Int(store.iter(store.selected()).count() as i64),
++            "FLUSHDB" => {
++                store.flush(store.selected());
++                Reply::Ok
++            }
++            "FLUSHALL" => {
++                (0..DATABASES).for_each(|database| store.flush(database));
++                Reply::Ok
++            }
++            "MOVE" => {
++                let key = next()?;
++                let to = database_of(&next()?)?;
++                if to == store.selected() {
++                    return Err(Error::SameDatabase);
++                }
++                Reply::Int(store.move_key(key, to).into())
++            }
++            "SWAPDB" => {
++                let first = database_of(&next()?)?;
++                let second = database_of(&next()?)?;
++                store.swap(first, second);
+                 Reply::Ok
+             }
++            "KEYSPACE" => Reply::Keyspace(keyspace(store)),
+             "BEGIN" => {
+                 store.begin();
+                 Reply::Ok
+@@ -310,6 +360,32 @@ fn expiry_at(store: &Store, text: &str) -> Result<i64, Error> {
+     store.clock().checked_add(seconds).ok_or(Error::Overflow)
+ }
+ 
++/// Checks a database number argument.
++fn database_of(text: &str) -> Result<usize, Error> {
++    usize::try_from(parse_integer(text)?)
++        .ok()
++        .filter(|&database| database < DATABASES)
++        .ok_or(Error::InvalidDatabase)
++}
++
++/// The key counts of every database that has a key, in order of number.
++fn keyspace(store: &Store) -> Vec<Summary> {
++    (0..DATABASES)
++        .filter_map(|database| {
++            let (mut keys, mut expires) = (0, 0);
++            for (_, entry) in store.iter(database) {
++                keys += 1;
++                expires += usize::from(entry.expiry.is_some());
++            }
++            (keys > 0).then_some(Summary {
++                database,
++                keys,
++                expires,
++            })
++        })
++        .collect()
++}
++
+ /// The string at `key` and its expiry, or `None` if the key does not exist.
+ fn string_at<'a>(store: &'a Store, key: &str) -> Result<Option<(&'a str, Option<i64>)>, Error> {
+     match store.get(key) {
+diff --git a/src/protocol.rs b/src/protocol.rs
+index a0a77a1..b4d21a7 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -19,6 +19,8 @@ pub enum Error {
+     InvalidCount,
+     NoSuchKey,
+     IndexOutOfRange,
++    InvalidDatabase,
++    SameDatabase,
+ }
+ 
+ impl Error {
+@@ -39,6 +41,8 @@ impl Error {
+             Error::InvalidCount => "invalid count",
+             Error::NoSuchKey => "no such key",
+             Error::IndexOutOfRange => "index out of range",
++            Error::InvalidDatabase => "invalid database",
++            Error::SameDatabase => "same database",
+         }
+     }
+ }
+diff --git a/src/snapshot.rs b/src/snapshot.rs
+index 92be6dd..5b2219f 100644
+--- a/src/snapshot.rs
++++ b/src/snapshot.rs
+@@ -1,25 +1,27 @@
+ //! The snapshot file. All numbers are little-endian:
+ //!
+ //! ```text
+-//! magic, clock: i64, count: u64,
+-//! count * (key: string, value, expiry: i64 (0 = none))
++//! magic, clock: i64,
++//! 16 databases, in order of number, each:
++//!     count: u64, count * (key: string, value, expiry: i64 (0 = none))
+ //! value  = 0: u8, string
+ //!        | 1: u8, fields: u64 (at least 1), fields * (field: string, value: string)
+ //!        | 2: u8, elements: u64 (at least 1), elements * (element: string)
+ //! string = length: u64, UTF-8 bytes
+ //! ```
+ //!
+-//! Version 1 files, from before hashes, have a bare string as the value; they
+-//! can still be loaded.
++//! Files of earlier versions can still be loaded. They hold a single database,
++//! which becomes database 0; version 1, from before hashes, also has a bare
++//! string as the value.
+ 
+-use std::collections::BTreeMap;
+ use std::fs::{self, File, OpenOptions};
+ use std::io::{self, ErrorKind, Write};
+ 
+ use crate::protocol::Error;
+-use crate::store::{Entry, Hash, List, Store, Value};
++use crate::store::{DATABASES, Database, Entry, Hash, List, Store, Value};
+ 
+-const MAGIC: &[u8] = b"STASHv2\n";
++const MAGIC: &[u8] = b"STASHv3\n";
++const MAGIC_V2: &[u8] = b"STASHv2\n";
+ const MAGIC_V1: &[u8] = b"STASHv1\n";
+ const STRING: u8 = 0;
+ const HASH: u8 = 1;
+@@ -100,33 +102,39 @@ fn fill(mut file: File, bytes: &[u8], existing: Option<fs::Metadata>) -> io::Res
+ fn encode(store: &Store) -> Vec<u8> {
+     let mut out = MAGIC.to_vec();
+     out.extend(store.clock().to_le_bytes());
+-    out.extend((store.iter().count() as u64).to_le_bytes());
+-    for (key, entry) in store.iter() {
+-        put_string(&mut out, key);
++    for database in 0..DATABASES {
++        put_database(&mut out, store, database);
++    }
++    out
++}
++
++fn put_database(out: &mut Vec<u8>, store: &Store, database: usize) {
++    out.extend((store.iter(database).count() as u64).to_le_bytes());
++    for (key, entry) in store.iter(database) {
++        put_string(out, key);
+         match &entry.value {
+             Value::Str(text) => {
+                 out.push(STRING);
+-                put_string(&mut out, text);
++                put_string(out, text);
+             }
+             Value::Hash(hash) => {
+                 out.push(HASH);
+                 out.extend((hash.len() as u64).to_le_bytes());
+                 for (field, value) in hash {
+-                    put_string(&mut out, field);
+-                    put_string(&mut out, value);
++                    put_string(out, field);
++                    put_string(out, value);
+                 }
+             }
+             Value::List(list) => {
+                 out.push(LIST);
+                 out.extend((list.len() as u64).to_le_bytes());
+                 for element in list {
+-                    put_string(&mut out, element);
++                    put_string(out, element);
+                 }
+             }
+         }
+         out.extend(entry.expiry.unwrap_or(0).to_le_bytes());
+     }
+-    out
+ }
+ 
+ fn put_string(out: &mut Vec<u8>, text: &str) {
+@@ -134,33 +142,42 @@ fn put_string(out: &mut Vec<u8>, text: &str) {
+     out.extend(text.as_bytes());
+ }
+ 
+-/// Returns `None` for anything that neither `encode` nor its version 1 could have
+-/// produced.
++/// Returns `None` for anything that neither `encode` nor its earlier versions
++/// could have produced.
+ fn decode(bytes: &[u8]) -> Option<Store> {
+-    let (mut input, typed) = match bytes.strip_prefix(MAGIC) {
+-        Some(rest) => (rest, true),
+-        None => (bytes.strip_prefix(MAGIC_V1)?, false),
+-    };
++    let (mut input, version) = [MAGIC_V1, MAGIC_V2, MAGIC]
++        .into_iter()
++        .zip(1..)
++        .find_map(|(magic, version)| Some((bytes.strip_prefix(magic)?, version)))?;
+     let clock = i64::from_le_bytes(take_array(&mut input)?);
+     if clock < 0 {
+         return None;
+     }
+-    let count = u64::from_le_bytes(take_array(&mut input)?);
+-    let mut entries = BTreeMap::new();
++    let mut databases: [Database; DATABASES] = Default::default();
++    let stored = if version >= 3 { DATABASES } else { 1 };
++    for database in &mut databases[..stored] {
++        *database = take_database(&mut input, clock, version >= 2)?;
++    }
++    input.is_empty().then(|| Store::restore(clock, databases))
++}
++
++fn take_database(input: &mut &[u8], clock: i64, typed: bool) -> Option<Database> {
++    let count = u64::from_le_bytes(take_array(input)?);
++    let mut entries = Database::new();
+     for _ in 0..count {
+-        let key = take_string(&mut input)?;
++        let key = take_string(input)?;
+         let tag = if typed {
+-            u8::from_le_bytes(take_array(&mut input)?)
++            u8::from_le_bytes(take_array(input)?)
+         } else {
+             STRING
+         };
+         let value = match tag {
+-            STRING => Value::Str(take_string(&mut input)?),
+-            HASH => Value::Hash(take_hash(&mut input)?),
+-            LIST => Value::List(take_list(&mut input)?),
++            STRING => Value::Str(take_string(input)?),
++            HASH => Value::Hash(take_hash(input)?),
++            LIST => Value::List(take_list(input)?),
+             _ => return None,
+         };
+-        let expiry = match i64::from_le_bytes(take_array(&mut input)?) {
++        let expiry = match i64::from_le_bytes(take_array(input)?) {
+             0 => None,
+             at if at > clock => Some(at),
+             _ => return None,
+@@ -169,7 +186,7 @@ fn decode(bytes: &[u8]) -> Option<Store> {
+             return None;
+         }
+     }
+-    input.is_empty().then(|| Store::restore(clock, entries))
++    Some(entries)
+ }
+ 
+ fn take_hash(input: &mut &[u8]) -> Option<Hash> {
+@@ -231,18 +248,36 @@ mod tests {
+         let value = Value::List(List::from([String::new(), "b".into(), String::new()]));
+         let expiry = None;
+         store.put("l".into(), Entry { value, expiry });
++        store.select(15);
++        let value = Value::Str("other".to_string());
++        store.put("k".into(), Entry { value, expiry });
+         store.set_clock(9);
+ 
+         let bytes = encode(&store);
+         let back = decode(&bytes).expect("own output decodes");
+         assert_eq!(back.clock(), 9);
+-        assert!(back.iter().eq(store.iter()));
++        assert!((0..DATABASES).all(|db| back.iter(db).eq(store.iter(db))));
+         for length in 0..bytes.len() {
+             assert!(decode(&bytes[..length]).is_none(), "prefix {length}");
+         }
+         assert!(decode(&[&bytes[..], b"x"].concat()).is_none());
+     }
+ 
++    #[test]
++    fn loads_version_2() {
++        let mut bytes = MAGIC_V2.to_vec();
++        bytes.extend(3i64.to_le_bytes());
++        bytes.extend(1u64.to_le_bytes());
++        put_string(&mut bytes, "k");
++        bytes.push(STRING);
++        put_string(&mut bytes, "v");
++        bytes.extend(0i64.to_le_bytes());
++
++        let back = decode(&bytes).expect("version 2 decodes");
++        assert_eq!(back.iter(0).count(), 1);
++        assert!((1..DATABASES).all(|db| back.iter(db).next().is_none()));
++    }
++
+     #[test]
+     fn loads_version_1() {
+         let mut bytes = MAGIC_V1.to_vec();
+diff --git a/src/store.rs b/src/store.rs
+index e5fd1bd..d21e00f 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -1,4 +1,4 @@
+-//! The keys, the logical clock and the undo journal of open transactions.
++//! The databases, the logical clock and the undo journal of open transactions.
+ 
+ use std::collections::{BTreeMap, VecDeque};
+ 
+@@ -8,6 +8,12 @@ pub type Hash = BTreeMap<String, String>;
+ /// A list's elements, head first.
+ pub type List = VecDeque<String>;
+ 
++/// The number of databases, numbered from 0.
++pub const DATABASES: usize = 16;
++
++/// The keys of one database.
++pub type Database = BTreeMap<String, Entry>;
++
+ /// The end of a list that a push or pop works on.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum End {
+@@ -31,7 +37,8 @@ pub struct Entry {
+     pub expiry: Option<i64>,
+ }
+ 
+-/// How to reverse one change.
++/// How to reverse one change. Those that name a key apply to the database
++/// recorded beside them in the journal.
+ #[derive(Debug)]
+ enum Undo {
+     Key(String, Option<Entry>),
+@@ -43,31 +50,53 @@ enum Undo {
+     Popped(String, End, Vec<String>),
+     /// The element at this position was replaced; this is the old one.
+     Element(String, usize, String),
++    /// The whole database was flushed; these were its keys.
++    Flushed(Database),
++    /// The database was swapped with this one.
++    Swapped(usize),
+ }
+ 
+-/// Expired entries may linger in `entries`; every read filters them out. This
++/// Expired entries may linger in `databases`; every read filters them out. This
+ /// is sound because the clock only goes back on `LOAD`, which replaces all.
+ #[derive(Debug, Default)]
+ pub struct Store {
+-    entries: BTreeMap<String, Entry>,
++    databases: [Database; DATABASES],
++    /// The database that key commands act on; below `DATABASES`.
++    selected: usize,
+     clock: i64,
+-    /// Changes made since the outermost `BEGIN`, oldest first.
+-    journal: Vec<Undo>,
++    /// Changes made since the outermost `BEGIN`, oldest first, each with the
++    /// number of the database it was made in.
++    journal: Vec<(usize, Undo)>,
+     /// The journal's length at each open `BEGIN`.
+     marks: Vec<usize>,
+ }
+ 
+ impl Store {
+-    /// Builds a store from a snapshot's contents.
+-    pub fn restore(clock: i64, entries: BTreeMap<String, Entry>) -> Self {
++    /// Builds a store from a snapshot's contents, with database 0 selected.
++    pub fn restore(clock: i64, databases: [Database; DATABASES]) -> Self {
+         Store {
+-            entries,
++            databases,
+             clock,
+-            journal: Vec::new(),
+-            marks: Vec::new(),
++            ..Store::default()
+         }
+     }
+ 
++    /// Takes over the clock and every database of `loaded`. The selection stays.
++    /// Must not be called inside a transaction.
++    pub fn replace_contents(&mut self, loaded: Store) {
++        self.databases = loaded.databases;
++        self.clock = loaded.clock;
++    }
++
++    pub fn selected(&self) -> usize {
++        self.selected
++    }
++
++    /// `index` must be below `DATABASES`.
++    pub fn select(&mut self, index: usize) {
++        self.selected = index;
++    }
++
+     pub fn clock(&self) -> i64 {
+         self.clock
+     }
+@@ -77,46 +106,103 @@ impl Store {
+         self.clock = clock;
+     }
+ 
++    /// The entry of `key` in the selected database, if the key exists.
+     pub fn get(&self, key: &str) -> Option<&Entry> {
+-        self.entries.get(key).filter(|e| alive(e, self.clock))
++        self.get_in(self.selected, key)
+     }
+ 
+-    /// The existing keys in code point order (which is UTF-8 byte order).
+-    pub fn iter(&self) -> impl Iterator<Item = (&String, &Entry)> {
+-        self.entries.iter().filter(|(_, e)| alive(e, self.clock))
++    fn get_in(&self, database: usize, key: &str) -> Option<&Entry> {
++        self.databases[database]
++            .get(key)
++            .filter(|e| alive(e, self.clock))
++    }
++
++    /// The existing keys of one database in code point order (which is UTF-8
++    /// byte order).
++    pub fn iter(&self, database: usize) -> impl Iterator<Item = (&String, &Entry)> {
++        self.databases[database]
++            .iter()
++            .filter(|(_, e)| alive(e, self.clock))
+     }
+ 
+     pub fn put(&mut self, key: String, entry: Entry) {
++        self.put_in(self.selected, key, entry);
++    }
++
++    fn put_in(&mut self, database: usize, key: String, entry: Entry) {
+         if self.in_transaction() {
+-            let old = self.entries.insert(key.clone(), entry);
+-            self.journal.push(Undo::Key(key, old));
++            let old = self.databases[database].insert(key.clone(), entry);
++            self.journal.push((database, Undo::Key(key, old)));
+         } else {
+-            self.entries.insert(key, entry);
++            self.databases[database].insert(key, entry);
+         }
+     }
+ 
+     /// Removes a key and says whether it existed.
+     pub fn remove(&mut self, key: &str) -> bool {
+-        let Some((key, old)) = self.entries.remove_entry(key) else {
++        let Some((key, old)) = self.databases[self.selected].remove_entry(key) else {
+             return false;
+         };
+         let existed = alive(&old, self.clock);
+         if self.in_transaction() {
+-            self.journal.push(Undo::Key(key, Some(old)));
++            self.record(Undo::Key(key, Some(old)));
+         }
+         existed
+     }
+ 
++    /// Moves a key from the selected database to another one. Says false, and
++    /// changes nothing, if it is missing here or already exists there.
++    pub fn move_key(&mut self, key: String, to: usize) -> bool {
++        if self.get_in(to, &key).is_some() {
++            return false;
++        }
++        let Some(entry) = self.get(&key) else {
++            return false;
++        };
++        // Cloned because the journal keeps the original until the commit.
++        let entry = entry.clone();
++        self.remove(&key);
++        self.put_in(to, key, entry);
++        true
++    }
++
++    /// Removes every key of one database.
++    pub fn flush(&mut self, database: usize) {
++        let old = std::mem::take(&mut self.databases[database]);
++        if self.in_transaction() && !old.is_empty() {
++            self.journal.push((database, Undo::Flushed(old)));
++        }
++    }
++
++    /// Exchanges the contents of two databases.
++    pub fn swap(&mut self, first: usize, second: usize) {
++        if first == second {
++            return;
++        }
++        self.databases.swap(first, second);
++        if self.in_transaction() {
++            self.journal.push((first, Undo::Swapped(second)));
++        }
++    }
++
++    /// Notes how to reverse a change to the selected database.
++    fn record(&mut self, undo: Undo) {
++        self.journal.push((self.selected, undo));
++    }
++
+     /// Sets the expiry of an existing key; false if there is no such key.
+     pub fn set_expiry(&mut self, key: &str, expiry: Option<i64>) -> bool {
+         let recording = self.in_transaction();
+         let clock = self.clock;
+-        let Some(entry) = self.entries.get_mut(key).filter(|e| alive(e, clock)) else {
++        let Some(entry) = self.databases[self.selected]
++            .get_mut(key)
++            .filter(|e| alive(e, clock))
++        else {
+             return false;
+         };
+         if recording {
+             self.journal
+-                .push(Undo::Expiry(key.to_owned(), entry.expiry));
++                .push((self.selected, Undo::Expiry(key.to_owned(), entry.expiry)));
+         }
+         entry.expiry = expiry;
+         true
+@@ -127,7 +213,7 @@ impl Store {
+     pub fn set_field(&mut self, key: &str, field: String, value: String) -> bool {
+         let recording = self.in_transaction();
+         let clock = self.clock;
+-        let Some(hash) = live_hash(&mut self.entries, key, clock) else {
++        let Some(hash) = live_hash(&mut self.databases[self.selected], key, clock) else {
+             return false;
+         };
+         if !recording {
+@@ -135,7 +221,7 @@ impl Store {
+         }
+         let old = hash.insert(field.clone(), value);
+         let added = old.is_none();
+-        self.journal.push(Undo::Field(key.to_owned(), field, old));
++        self.record(Undo::Field(key.to_owned(), field, old));
+         added
+     }
+ 
+@@ -144,7 +230,7 @@ impl Store {
+     pub fn remove_field(&mut self, key: &str, field: &str) -> bool {
+         let recording = self.in_transaction();
+         let clock = self.clock;
+-        let Some(hash) = live_hash(&mut self.entries, key, clock) else {
++        let Some(hash) = live_hash(&mut self.databases[self.selected], key, clock) else {
+             return false;
+         };
+         let Some((field, old)) = hash.remove_entry(field) else {
+@@ -153,7 +239,7 @@ impl Store {
+         let emptied = hash.is_empty();
+         if recording {
+             let undo = Undo::Field(key.to_owned(), field, Some(old));
+-            self.journal.push(undo);
++            self.record(undo);
+         }
+         if emptied {
+             self.remove(key);
+@@ -166,14 +252,14 @@ impl Store {
+     pub fn push(&mut self, key: String, end: End, elements: impl Iterator<Item = String>) -> usize {
+         let recording = self.in_transaction();
+         let clock = self.clock;
+-        if let Some(list) = live_list(&mut self.entries, &key, clock) {
++        if let Some(list) = live_list(&mut self.databases[self.selected], &key, clock) {
+             let before = list.len();
+             for element in elements {
+                 push_at(list, end, element);
+             }
+             let length = list.len();
+             if recording {
+-                self.journal.push(Undo::Pushed(key, end, length - before));
++                self.record(Undo::Pushed(key, end, length - before));
+             }
+             return length;
+         }
+@@ -198,7 +284,7 @@ impl Store {
+     pub fn pop(&mut self, key: &str, end: End, count: usize) -> Vec<String> {
+         let recording = self.in_transaction();
+         let clock = self.clock;
+-        let Some(list) = live_list(&mut self.entries, key, clock) else {
++        let Some(list) = live_list(&mut self.databases[self.selected], key, clock) else {
+             return Vec::new();
+         };
+         let count = count.min(list.len());
+@@ -209,7 +295,7 @@ impl Store {
+         let emptied = list.is_empty();
+         if recording && !removed.is_empty() {
+             let undo = Undo::Popped(key.to_owned(), end, removed.clone());
+-            self.journal.push(undo);
++            self.record(undo);
+         }
+         if emptied {
+             self.remove(key);
+@@ -222,14 +308,14 @@ impl Store {
+     pub fn set_element(&mut self, key: &str, index: usize, element: String) {
+         let recording = self.in_transaction();
+         let clock = self.clock;
+-        let Some(slot) =
+-            live_list(&mut self.entries, key, clock).and_then(|list| list.get_mut(index))
++        let Some(slot) = live_list(&mut self.databases[self.selected], key, clock)
++            .and_then(|list| list.get_mut(index))
+         else {
+             return;
+         };
+         let old = std::mem::replace(slot, element);
+         if recording {
+-            self.journal.push(Undo::Element(key.to_owned(), index, old));
++            self.record(Undo::Element(key.to_owned(), index, old));
+         }
+     }
+ 
+@@ -259,16 +345,17 @@ impl Store {
+             return false;
+         };
+         // Newest first, so each step sees the state its change left behind.
+-        for undo in self.journal.drain(mark..).rev() {
++        for (database, undo) in self.journal.drain(mark..).rev() {
++            let entries = &mut self.databases[database];
+             match undo {
+                 Undo::Key(key, Some(entry)) => {
+-                    self.entries.insert(key, entry);
++                    entries.insert(key, entry);
+                 }
+                 Undo::Key(key, None) => {
+-                    self.entries.remove(&key);
++                    entries.remove(&key);
+                 }
+                 Undo::Expiry(key, expiry) => {
+-                    if let Some(entry) = self.entries.get_mut(&key) {
++                    if let Some(entry) = entries.get_mut(&key) {
+                         entry.expiry = expiry;
+                     }
+                 }
+@@ -277,7 +364,7 @@ impl Store {
+                     if let Some(Entry {
+                         value: Value::Hash(hash),
+                         ..
+-                    }) = self.entries.get_mut(&key)
++                    }) = entries.get_mut(&key)
+                     {
+                         match old {
+                             Some(value) => hash.insert(field, value),
+@@ -287,7 +374,7 @@ impl Store {
+                 }
+                 // As above, expiry does not matter when restoring.
+                 Undo::Pushed(key, end, count) => {
+-                    if let Some(list) = any_list(&mut self.entries, &key) {
++                    if let Some(list) = any_list(entries, &key) {
+                         for _ in 0..count {
+                             match end {
+                                 End::Head => list.pop_front(),
+@@ -297,15 +384,16 @@ impl Store {
+                     }
+                 }
+                 Undo::Popped(key, end, removed) => {
+-                    if let Some(list) = any_list(&mut self.entries, &key) {
++                    if let Some(list) = any_list(entries, &key) {
+                         for element in removed.into_iter().rev() {
+                             push_at(list, end, element);
+                         }
+                     }
+                 }
++                Undo::Flushed(old) => *entries = old,
++                Undo::Swapped(other) => self.databases.swap(database, other),
+                 Undo::Element(key, index, old) => {
+-                    if let Some(slot) =
+-                        any_list(&mut self.entries, &key).and_then(|list| list.get_mut(index))
++                    if let Some(slot) = any_list(entries, &key).and_then(|list| list.get_mut(index))
+                     {
+                         *slot = old;
+                     }
+diff --git a/tests/protocol.rs b/tests/protocol.rs
+index 8f12526..142aca1 100644
+--- a/tests/protocol.rs
++++ b/tests/protocol.rs
+@@ -287,3 +287,57 @@ fn list_rollback_and_snapshot() {
+         ("EXISTS l", "(integer) 0"),
+     ]);
+ }
++
++#[test]
++fn databases() {
++    let invalid = "ERR invalid database";
++    session(&[
++        ("SELECT 16", invalid),
++        ("SELECT -1", invalid),
++        ("SELECT 01", "ERR not an integer"),
++        ("SELECT", "ERR wrong number of arguments"),
++        ("MOVE k 0", "ERR same database"),
++        ("MOVE k 16", invalid),
++        ("SWAPDB 16 x", invalid),
++        ("SWAPDB x 16", "ERR not an integer"),
++        ("SWAPDB 0 16", invalid),
++        ("KEYSPACE", "(list) 0"),
++        ("SET a 0 EX 5", "OK"),
++        ("RPUSH l x", "(integer) 1"),
++        ("SELECT 15", "OK"),
++        ("SET a 15", "OK"),
++        ("MOVE a 0", "(integer) 0"),
++        ("SELECT 0", "OK"),
++        ("BEGIN", "OK"),
++        ("MOVE a 1", "(integer) 1"),
++        ("RPUSH l y", "(integer) 2"),
++        ("SWAPDB 0 15", "OK"),
++        ("SET a new", "OK"),
++        ("BEGIN", "OK"),
++        ("FLUSHDB", "OK"),
++        ("SELECT 15", "OK"),
++        ("LPOP l", "\"x\""),
++        ("FLUSHALL", "OK"),
++        ("DBSIZE", "(integer) 0"),
++        ("COMMIT", "OK"),
++        ("ROLLBACK", "OK"),
++        ("DBSIZE", "(integer) 1"),
++        ("GET a", "\"15\""),
++        (
++            "KEYSPACE",
++            "(list) 2\ndb0 keys=2 expires=1\ndb15 keys=1 expires=0",
++        ),
++        ("SAVE db.snap", "OK"),
++        ("FLUSHALL", "OK"),
++        ("LOAD db.snap", "OK"),
++        ("GET a", "\"15\""),
++        ("SELECT 0", "OK"),
++        ("LRANGE l 0 -1", "(list) 1\n\"x\""),
++        ("TICK 5", "(integer) 5"),
++        ("DBSIZE", "(integer) 1"),
++        ("MOVE a 15", "(integer) 0"),
++        ("SELECT 15", "OK"),
++        ("MOVE a 0", "(integer) 1"),
++        ("KEYSPACE", "(list) 1\ndb0 keys=2 expires=0"),
++    ]);
++}

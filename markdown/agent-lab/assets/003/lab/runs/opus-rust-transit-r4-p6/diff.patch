@@ -1,0 +1,762 @@
+ src/alternatives.rs |   2 +-
+ src/main.rs         |  10 +-
+ src/network.rs      | 321 ++++++++++++++++++++++++++++++++++++++++++++++++----
+ src/routing.rs      |  30 +++--
+ src/text.rs         |  53 ++++++++-
+ tests/cli.rs        |  63 +++++++++++
+ 6 files changed, 435 insertions(+), 44 deletions(-)
+
+diff --git a/src/alternatives.rs b/src/alternatives.rs
+index 2fddf37..ec89163 100644
+--- a/src/alternatives.rs
++++ b/src/alternatives.rs
+@@ -289,7 +289,7 @@ fn split<'a>(
+             .filter_map(|link| {
+                 let is_transfer = start.label.is_some_and(|label| label != link.label);
+                 let transfer = is_transfer.then(|| network.transfer(link.from));
+-                let mut cost = ahead.bound(link, start.cost.plus(link, transfer))?;
++                let mut cost = ahead.bound(link, start.cost.plus(network, link, transfer))?;
+                 // Every route that remains comes after the best one: with the same cost, it
+                 // cannot turn off to a smaller stop.
+                 let next = network.id(link.to);
+diff --git a/src/main.rs b/src/main.rs
+index 9702187..fe31b69 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -220,7 +220,7 @@ fn write_route(network: &Network, from: StopId, start: u64, hops: &[Hop], out: &
+     out.extend_from_slice(b"route: ");
+     write_stops(network, from, hops, out);
+     out.extend_from_slice(format!("minutes: {minutes}\nlinks: {}\n", hops.len()).as_bytes());
+-    if network.has_timetables() {
++    if network.is_timed() {
+         let moving: u64 = hops.iter().map(|hop| hop.minutes).sum();
+         let transferring: u64 = hops
+             .windows(2)
+@@ -289,15 +289,11 @@ fn reach(
+ }
+ 
+ fn batch(network: &Network, search: &mut Search, queries: &[Query], out: &mut Vec<u8>) {
+-    // One search answers every query that shares its starting stop and time. Without timetables
++    // One search answers every query that shares its starting stop and time. In an untimed network
+     // the time makes no difference. Some stops need a search of their own.
+     let mut by_start: HashMap<(StopId, u64, Option<StopId>), Vec<usize>> = HashMap::new();
+     for (index, query) in queries.iter().enumerate() {
+-        let start = if network.has_timetables() {
+-            query.start
+-        } else {
+-            0
+-        };
++        let start = if network.is_timed() { query.start } else { 0 };
+         let own = Some(query.to).filter(|&to| search.needs_own_search(to));
+         let key = (query.from, start, own);
+         by_start.entry(key).or_default().push(index);
+diff --git a/src/network.rs b/src/network.rs
+index c6aa381..f86243c 100644
+--- a/src/network.rs
++++ b/src/network.rs
+@@ -1,6 +1,8 @@
+ //! The network file: parsing, validation and the resulting graph.
+ 
++use std::cell::OnceCell;
+ use std::collections::{HashMap, HashSet};
++use std::hash::Hash;
+ use std::ops::Range;
+ 
+ use crate::text::{self, LineError, parse_number, printable};
+@@ -27,25 +29,127 @@ pub struct Link {
+     pub minutes: u64,
+     pub label: Label,
+     timetable: Timetable,
++    /// When it may not depart: an index in `Network::closures`, or `NEVER_CLOSED`.
++    closure: u32,
+     /// The arrival at `to` with `label`.
+     pub arrival: ArrivalId,
+ }
+ 
+-impl Link {
+-    /// When a traveller who is ready at this time arrives.
+-    pub fn arrival_time(&self, ready: u64) -> u64 {
+-        self.timetable.next_departure(ready) + self.minutes
++const NEVER_CLOSED: u32 = u32::MAX;
++
++/// The times from `start` up to but not including `end`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++struct Window {
++    start: u64,
++    end: u64,
++}
++
++impl Window {
++    /// Parses the bounds of a window.
++    fn parse(start: &[u8], end: &[u8]) -> Result<Window, String> {
++        let window = Window {
++            start: text::parse_time(start)?,
++            end: text::parse_time(end)?,
++        };
++        if window.start >= window.end {
++            return Err("a window must end after it starts".to_string());
++        }
++        Ok(window)
+     }
+ 
+-    /// The latest time to be ready in order to arrive no later than `deadline`.
+-    pub fn latest_ready(&self, deadline: u64) -> Option<u64> {
+-        let departure = deadline.checked_sub(self.minutes)?;
+-        self.timetable.last_departure(departure)
++    /// Sorts the windows and joins those that overlap or touch.
++    fn merge(windows: &mut Vec<Window>) {
++        windows.sort_unstable();
++        windows.dedup_by(|later, kept| {
++            let is_joined = later.start <= kept.end;
++            if is_joined {
++                kept.end = kept.end.max(later.end);
++            }
++            is_joined
++        });
++    }
++
++    /// The window that this time is in, out of a merged list.
++    fn around(windows: &[Window], time: u64) -> Option<Window> {
++        let after = windows.partition_point(|window| window.start <= time);
++        let last = windows[..after].last()?;
++        (time < last.end).then_some(*last)
++    }
++}
++
++/// The windows of all links that have the same timetable and the same lists of windows.
++#[derive(Debug)]
++struct Closure {
++    timetable: Timetable,
++    /// Indexes in `Network::windows` for the stops of the links and for their line.
++    lists: [Option<usize>; 2],
++    /// The longest runs of blocked departures, each from its first one up to the next departure
++    /// that is allowed. Only found when it is worth it.
++    runs: OnceCell<Vec<Window>>,
++}
++
++/// How many windows to skip one by one before finding the runs of blocked departures.
++const FEW_WINDOWS: usize = 8;
++
++impl Closure {
++    fn lists<'w>(&self, windows: &'w [Vec<Window>]) -> impl Iterator<Item = &'w [Window]> {
++        self.lists
++            .into_iter()
++            .flatten()
++            .map(|list| &windows[list][..])
++    }
++
++    /// The first allowed departure at `departure`, which is one by the timetable, or later.
++    fn next_departure(&self, windows: &[Vec<Window>], mut departure: u64) -> u64 {
++        for _ in 0..FEW_WINDOWS {
++            let Some(window) = self.window_around(windows, departure) else {
++                return departure;
++            };
++            departure = self.timetable.next_departure(window.end);
++        }
++        Window::around(self.runs(windows), departure).map_or(departure, |run| run.end)
++    }
++
++    /// The last allowed departure at `departure`, which is one by the timetable, or earlier.
++    fn last_departure(&self, windows: &[Vec<Window>], mut departure: u64) -> Option<u64> {
++        let before = |window: Window| self.timetable.last_departure(window.start.checked_sub(1)?);
++        for _ in 0..FEW_WINDOWS {
++            let Some(window) = self.window_around(windows, departure) else {
++                return Some(departure);
++            };
++            departure = before(window)?;
++        }
++        match Window::around(self.runs(windows), departure) {
++            Some(run) => before(run),
++            None => Some(departure),
++        }
++    }
++
++    fn window_around(&self, windows: &[Vec<Window>], time: u64) -> Option<Window> {
++        self.lists(windows)
++            .find_map(|list| Window::around(list, time))
++    }
++
++    fn runs(&self, windows: &[Vec<Window>]) -> &[Window] {
++        self.runs.get_or_init(|| {
++            let mut all = self.lists(windows).collect::<Vec<_>>().concat();
++            Window::merge(&mut all);
++            let mut runs: Vec<Window> = all
++                .into_iter()
++                .map(|window| Window {
++                    start: self.timetable.next_departure(window.start),
++                    end: self.timetable.next_departure(window.end),
++                })
++                .filter(|run| run.start < run.end)
++                .collect();
++            Window::merge(&mut runs);
++            runs
++        })
+     }
+ }
+ 
+ /// Departures at `offset`, `offset + period`, `offset + 2 * period` and so on.
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ struct Timetable {
+     period: u64,
+     offset: u64,
+@@ -63,7 +167,7 @@ impl Timetable {
+         let mut parts = field.strip_prefix(b"@")?.splitn(2, |&b| b == b'+');
+         let period = parse_number(parts.next()?, MAX_MINUTES).filter(|&period| period > 0)?;
+         let offset = match parts.next() {
+-            Some(digits) => parse_number(digits, MAX_MINUTES)?,
++            Some(time) => text::parse_time(time).ok()?,
+             None => 0,
+         };
+         Some(Timetable { period, offset })
+@@ -99,7 +203,10 @@ pub struct Network<'a> {
+     labels: Vec<&'a [u8]>,
+     /// The transfer time at each stop.
+     transfers: Vec<u64>,
+-    has_timetables: bool,
++    is_timed: bool,
++    /// Lists of windows, each merged.
++    windows: Vec<Vec<Window>>,
++    closures: Vec<Closure>,
+     /// Links grouped by starting stop: those of `s` are `links[starts[s]..starts[s + 1]]`,
+     /// sorted by label.
+     links: Vec<Link>,
+@@ -117,12 +224,23 @@ pub struct Network<'a> {
+ struct Declared<'a> {
+     links: Vec<DeclaredLink<'a>>,
+     closed: HashSet<(StopId, StopId)>,
++    /// The windows of `close` lines, by the stops of the links.
++    closures: HashMap<(StopId, StopId), Vec<Window>>,
++    /// The windows of `suspend` lines, by the name of the line.
++    suspensions: HashMap<&'a [u8], Vec<Window>>,
+     transfer: Option<Transfer>,
+     /// The `interchange` lines, by stop.
+     interchanges: HashMap<StopId, Transfer>,
+     has_timetables: bool,
+ }
+ 
++impl Declared<'_> {
++    /// See `Network::is_timed`.
++    fn is_timed(&self) -> bool {
++        self.has_timetables || !self.closures.is_empty() || !self.suspensions.is_empty()
++    }
++}
++
+ #[derive(Debug)]
+ struct DeclaredLink<'a> {
+     from: StopId,
+@@ -148,29 +266,35 @@ impl<'a> Network<'a> {
+             index: HashMap::new(),
+             labels: Vec::new(),
+             transfers: Vec::new(),
+-            has_timetables: false,
++            is_timed: false,
++            windows: Vec::new(),
++            closures: Vec::new(),
+             links: Vec::new(),
+             starts: Vec::new(),
+             arrivals: Vec::new(),
+             incoming: Vec::new(),
+             incoming_starts: Vec::new(),
+         };
+-        // Stops may be used before they are declared, so all declarations are collected first.
+-        // Errors are left to the second pass, which meets them in line order.
++        // Stops and lines may be used before the lines that declare them, so all of these are
++        // collected first. Errors are left to the second pass, which meets them in line order.
+         network.collect_stops(data);
++        let line_names = collect_line_names(data);
+ 
+         let mut declared = Declared::default();
+         for (line, content) in text::content_lines(data) {
+             network
+-                .read_line(line, content, &mut declared)
++                .read_line(line, content, &line_names, &mut declared)
+                 .map_err(|message| LineError { line, message })?;
+         }
++        network.is_timed = declared.is_timed();
+         let Declared {
+             mut links,
+             closed,
++            closures,
++            suspensions,
+             transfer,
+             interchanges,
+-            has_timetables,
++            ..
+         } = declared;
+         if !closed.is_empty() {
+             links.retain(|link| !closed.contains(&(link.from, link.to)));
+@@ -180,8 +304,9 @@ impl<'a> Network<'a> {
+         for (stop, Transfer { minutes, .. }) in interchanges {
+             network.transfers[stop] = minutes;
+         }
+-        network.has_timetables = has_timetables;
+-        network.set_links(&links);
++        let closures = network.add_windows(closures);
++        let suspensions = network.add_windows(suspensions);
++        network.set_links(&links, &closures, &suspensions);
+         Ok(network)
+     }
+ 
+@@ -209,6 +334,7 @@ impl<'a> Network<'a> {
+         &self,
+         line: usize,
+         content: &'a [u8],
++        line_names: &HashSet<&[u8]>,
+         declared: &mut Declared<'a>,
+     ) -> Result<(), String> {
+         text::check_utf8(content)?;
+@@ -290,8 +416,29 @@ impl<'a> Network<'a> {
+                 }
+             }
+             b"close" => {
+-                let [from, to] = exactly(fields).ok_or("expected: close FROM TO")?;
+-                declared.closed.insert(self.require_pair(from, to)?);
++                let fields: Vec<_> = fields.collect();
++                match fields[..] {
++                    [from, to] => {
++                        declared.closed.insert(self.require_pair(from, to)?);
++                    }
++                    [from, to, b"from", start, b"to", end] => {
++                        let pair = self.require_pair(from, to)?;
++                        let window = Window::parse(start, end)?;
++                        declared.closures.entry(pair).or_default().push(window);
++                    }
++                    _ => return Err("expected: close FROM TO [from TIME to TIME]".to_string()),
++                }
++            }
++            b"suspend" => {
++                let fields: Vec<_> = fields.collect();
++                let [line, b"from", start, b"to", end] = fields[..] else {
++                    return Err("expected: suspend LINE from TIME to TIME".to_string());
++                };
++                if !line_names.contains(line) {
++                    return Err(format!("no link has the line '{}'", printable(line)));
++                }
++                let window = Window::parse(start, end)?;
++                declared.suspensions.entry(line).or_default().push(window);
+             }
+             _ => return Err(format!("unknown directive '{}'", printable(directive))),
+         }
+@@ -306,7 +453,24 @@ impl<'a> Network<'a> {
+         Ok(pair)
+     }
+ 
+-    fn set_links(&mut self, declared: &[DeclaredLink<'a>]) {
++    /// Adds these lists to `windows` and returns where each one is.
++    fn add_windows<K: Eq + Hash>(&mut self, lists: HashMap<K, Vec<Window>>) -> HashMap<K, usize> {
++        let mut add = |mut windows: Vec<Window>| {
++            Window::merge(&mut windows);
++            self.windows.push(windows);
++            self.windows.len() - 1
++        };
++        let lists = lists.into_iter();
++        lists.map(|(key, windows)| (key, add(windows))).collect()
++    }
++
++    /// `closures` and `suspensions` say which list of windows applies to which links.
++    fn set_links(
++        &mut self,
++        declared: &[DeclaredLink<'a>],
++        closures: &HashMap<(StopId, StopId), usize>,
++        suspensions: &HashMap<&[u8], usize>,
++    ) {
+         // Walking's empty name sorts before every line.
+         let mut names: HashSet<&[u8]> = declared.iter().map(|link| link.label).collect();
+         names.insert(b"");
+@@ -314,6 +478,25 @@ impl<'a> Network<'a> {
+         self.labels.sort_unstable();
+         let numbers: HashMap<&[u8], Label> = self.labels.iter().copied().zip(0..).collect();
+ 
++        let mut indexes: HashMap<(Timetable, [Option<usize>; 2]), u32> = HashMap::new();
++        let mut closure_of = |link: &DeclaredLink| {
++            let lists = [
++                closures.get(&(link.from, link.to)).copied(),
++                suspensions.get(link.label).copied(),
++            ];
++            if lists == [None, None] {
++                return NEVER_CLOSED;
++            }
++            *indexes.entry((link.timetable, lists)).or_insert_with(|| {
++                self.closures.push(Closure {
++                    timetable: link.timetable,
++                    lists,
++                    runs: OnceCell::new(),
++                });
++                u32::try_from(self.closures.len() - 1).expect("there are fewer than 2^32 links")
++            })
++        };
++
+         let mut links: Vec<Link> = declared
+             .iter()
+             .map(|link| Link {
+@@ -322,6 +505,7 @@ impl<'a> Network<'a> {
+                 minutes: link.minutes,
+                 label: numbers[link.label],
+                 timetable: link.timetable,
++                closure: closure_of(link),
+                 arrival: 0, // set below
+             })
+             .collect();
+@@ -385,9 +569,32 @@ impl<'a> Network<'a> {
+         self.incoming[range].iter().map(|&index| &self.links[index])
+     }
+ 
+-    /// Whether any link line of the file has a timetable, even if its links are closed.
+-    pub fn has_timetables(&self) -> bool {
+-        self.has_timetables
++    /// Whether the file has any timetable or window, even one that applies to no link. If not,
++    /// there is never any waiting.
++    pub fn is_timed(&self) -> bool {
++        self.is_timed
++    }
++
++    /// When a traveller who is ready for `link` at this time arrives at its end.
++    ///
++    /// Being ready later never leads to an earlier arrival.
++    pub fn arrival_time(&self, link: &Link, ready: u64) -> u64 {
++        let mut departure = link.timetable.next_departure(ready);
++        if link.closure != NEVER_CLOSED {
++            let closure = &self.closures[link.closure as usize];
++            departure = closure.next_departure(&self.windows, departure);
++        }
++        departure + link.minutes
++    }
++
++    /// The latest time to be ready for `link` in order to arrive no later than `deadline`.
++    pub fn latest_ready(&self, link: &Link, deadline: u64) -> Option<u64> {
++        let departure = deadline.checked_sub(link.minutes)?;
++        let departure = link.timetable.last_departure(departure)?;
++        if link.closure == NEVER_CLOSED {
++            return Some(departure);
++        }
++        self.closures[link.closure as usize].last_departure(&self.windows, departure)
+     }
+ 
+     /// The penalty for continuing from `stop` with a different label.
+@@ -416,6 +623,26 @@ impl<'a> Network<'a> {
+     }
+ }
+ 
++/// The lines that some `link` or `both` line uses, even one that has an error elsewhere.
++fn collect_line_names(data: &[u8]) -> HashSet<&[u8]> {
++    let line_name = |(_, content)| {
++        let mut fields = text::fields(content);
++        if !matches!(fields.next()?, b"link" | b"both") {
++            return None;
++        }
++        let fields: Vec<&[u8]> = fields.take(6).collect();
++        match fields[..] {
++            [_, _, _, line] => Some(line),
++            [_, _, _, line, timetable] if timetable.starts_with(b"@") => Some(line),
++            _ => None,
++        }
++    };
++    text::content_lines(data)
++        .filter_map(line_name)
++        .filter(|line| is_valid_id(line))
++        .collect()
++}
++
+ /// Where each of `count` groups starts in a list sorted by group, and the list's length.
+ fn group_starts(count: usize, groups: impl Iterator<Item = usize>) -> Vec<usize> {
+     let mut starts = vec![0; count + 1];
+@@ -451,3 +678,49 @@ fn exactly<'a, const N: usize>(
+     }
+     fields.next().is_none().then_some(found)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Compares departures with trying every minute, for few and for many windows in a row.
++    #[test]
++    fn departures_outside_windows() {
++        let mut file = String::from("stop A\nstop B\n");
++        let timetables = ["", "@2", "@3+1", "@10+25", "@7+0:40", "@100+3"];
++        for timetable in timetables {
++            file += &format!("link A B 1 red {timetable}\n");
++        }
++        let mut blocked = vec![false; 400];
++        for (directive, start, step, count) in [
++            ("close A B", 0, 2, 30),
++            ("suspend red", 41, 2, 10),
++            ("close A B", 70, 5, 2),
++            ("suspend red", 100, 10, 20),
++            ("close A B", 103, 10, 20),
++        ] {
++            for start in (0..count).map(|index| start + index * step) {
++                let end = start + 1 + start % 3;
++                file += &format!("{directive} from {start} to {end}\n");
++                blocked[start..end].fill(true);
++            }
++        }
++        let network = Network::parse(file.as_bytes()).unwrap();
++        assert_eq!(network.links.len(), timetables.len());
++        for link in &network.links {
++            let Timetable { period, offset } = link.timetable;
++            let departures: Vec<u64> = (0..400)
++                .filter(|&time| !blocked[time as usize])
++                .filter(|&time| time >= offset && (time - offset) % period == 0)
++                .collect();
++            for time in 0..300 {
++                let next = departures.iter().copied().find(|&d| d >= time).unwrap();
++                assert_eq!(network.arrival_time(link, time), next + 1, "{link:?}");
++                let last = departures.iter().copied().rfind(|&d| d <= time);
++                assert_eq!(network.latest_ready(link, time + 1), last, "{link:?}");
++            }
++        }
++        let has_runs = |closure: &Closure| closure.runs.get().is_some();
++        assert!(network.closures.iter().any(has_runs));
++    }
++}
+diff --git a/src/routing.rs b/src/routing.rs
+index 00eb819..bc35545 100644
+--- a/src/routing.rs
++++ b/src/routing.rs
+@@ -12,6 +12,9 @@
+ //! - with timetables, a later arrival with fewer transfers or links may catch the same departure
+ //!   further on, and then win the tie-break.
+ //!
++//! With all of these, being ready for a link later never leads to arriving earlier, which the
++//! search relies on throughout. Comments that speak of timetables mean closure windows as well.
++//!
+ //! So each arrival has a front: the costs that no other one there makes useless. `Keep` says
+ //! which those are. Transferring is only ever worth it from a cost that is in the front of the
+ //! whole stop: from any other, every link can be taken from a better one with the same penalty or
+@@ -56,9 +59,9 @@ impl Cost {
+     }
+ 
+     /// The cost after one more link, after a transfer if `transfer` gives its minutes.
+-    pub fn plus(self, link: &Link, transfer: Option<u64>) -> Cost {
++    pub fn plus(self, network: &Network, link: &Link, transfer: Option<u64>) -> Cost {
+         Cost {
+-            time: link.arrival_time(self.time + transfer.unwrap_or(0)),
++            time: network.arrival_time(link, self.time + transfer.unwrap_or(0)),
+             transfers: self.transfers + u32::from(transfer.is_some()),
+             links: self.links + 1,
+         }
+@@ -389,7 +392,7 @@ impl<'n> Search<'n> {
+         let targets: Vec<Place> = targets.iter().map(|&stop| self.last_place(stop)).collect();
+         let targets = &targets[..];
+         self.find_earliest(targets, until);
+-        if self.network.has_timetables() {
++        if self.network.is_timed() {
+             // The earliest times are known now. Finding the best of the routes with these times
+             // takes larger fronts, so first leave out all that cannot be part of such a route.
+             self.find_latest(targets);
+@@ -593,7 +596,8 @@ impl<'n> Search<'n> {
+     /// The cost of taking `link` after a route that arrived with `label`, if it has any links.
+     fn extend(&self, label: Option<Label>, cost: Cost, link: &Link) -> Cost {
+         let is_transfer = label.is_some_and(|label| label != link.label);
+-        cost.plus(link, is_transfer.then(|| self.network.transfer(link.from)))
++        let transfer = is_transfer.then(|| self.network.transfer(link.from));
++        cost.plus(self.network, link, transfer)
+     }
+ 
+     /// Settles costs from the start on, replacing those of the pass before: if there are targets,
+@@ -706,7 +710,7 @@ impl<'n> Search<'n> {
+             &seeds,
+             |node, time| self.fronts.costs(node).any(|cost| cost.time <= time),
+             |link, time| {
+-                let ready = link.latest_ready(time)?;
++                let ready = self.network.latest_ready(link, time)?;
+                 Some((ready, ready.checked_sub(self.network.transfer(link.from))))
+             },
+         );
+@@ -802,7 +806,7 @@ impl<'n> Search<'n> {
+     /// What remains before taking `link`, if `rest` remains after it: when arriving with the same
+     /// label, and when arriving with another one. `time` counts back from the end of the route.
+     fn rests_before(&self, link: &Link, rest: Cost, total: Cost) -> Option<(Cost, Option<Cost>)> {
+-        let ready = link.latest_ready(total.time - rest.time)?;
++        let ready = self.network.latest_ready(link, total.time - rest.time)?;
+         let same = Cost {
+             time: total.time - ready,
+             transfers: rest.transfers,
+@@ -1034,7 +1038,7 @@ mod tests {
+                     if label.is_some_and(|label| label != link.label) {
+                         departure += network.transfer(stop);
+                     }
+-                    while link.latest_ready(departure + link.minutes) != Some(departure) {
++                    while network.latest_ready(link, departure + link.minutes) != Some(departure) {
+                         departure += 1;
+                     }
+                     let arrival = (departure + link.minutes, link.minutes);
+@@ -1103,6 +1107,18 @@ mod tests {
+                 }
+                 file += "\n";
+             }
++            for _ in 0..if with_timetables { random(12) } else { 0 } {
++                let start = random(40);
++                let times = format!("from {start} to {}", start + 1 + random(12));
++                let line = LINES[1 + random(4)];
++                if file.lines().any(|l| l.split(' ').nth(4) == Some(line)) {
++                    file += &format!("suspend {line} {times}\n");
++                } else {
++                    let from = random(6);
++                    let to = (from + 1 + random(5)) % 6;
++                    file += &format!("close {} {} {times}\n", IDS[from], IDS[to]);
++                }
++            }
+             let network = Network::parse(file.as_bytes()).unwrap();
+             let avoided: Vec<bool> = (0..6).map(|_| random(8) == 0).collect();
+             let limit = (random(2) == 0).then(|| random(4) as u32);
+diff --git a/src/text.rs b/src/text.rs
+index 2a42b76..ba65938 100644
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -51,13 +51,22 @@ pub fn parse_number(digits: &[u8], max: u64) -> Option<u64> {
+         .filter(|&value| value <= max)
+ }
+ 
+-/// The latest start time that can be asked for.
++/// The largest TIME that can be written.
+ const MAX_TIME: u64 = 1_000_000_000_000;
+ 
+-/// Parses a start time, from `--at` or from a query.
+-pub fn parse_time(digits: &[u8]) -> Result<u64, String> {
+-    parse_number(digits, MAX_TIME)
+-        .ok_or_else(|| format!("TIME must be digits, from 0 to {MAX_TIME}"))
++/// Parses a TIME: minutes, or a clock time `H:MM`.
++pub fn parse_time(field: &[u8]) -> Result<u64, String> {
++    let time = match field.iter().position(|&b| b == b':') {
++        None => parse_number(field, MAX_TIME),
++        Some(colon) => parse_clock_time(&field[..colon], &field[colon + 1..]),
++    };
++    time.ok_or_else(|| format!("TIME must be digits or H:MM, from 0 to {MAX_TIME} minutes"))
++}
++
++fn parse_clock_time(hours: &[u8], minutes: &[u8]) -> Option<u64> {
++    let minutes = parse_number(minutes, 59).filter(|_| minutes.len() == 2)?;
++    let hours = parse_number(hours, MAX_TIME / 60)?;
++    Some(hours * 60 + minutes).filter(|&time| time <= MAX_TIME)
+ }
+ 
+ /// User-supplied text made safe to show inside a one-line message.
+@@ -81,6 +90,40 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn times() {
++        for (field, time) in [
++            ("450", 450),
++            ("7:30", 450),
++            ("0:05", 5),
++            ("25:00", 1500),
++            ("007:00", 420),
++            ("1000000000000", MAX_TIME),
++            ("16666666666:40", MAX_TIME),
++        ] {
++            assert_eq!(parse_time(field.as_bytes()), Ok(time), "{field}");
++        }
++        for bad in [
++            "",
++            ":",
++            ":30",
++            "7:",
++            "7:3",
++            "7:030",
++            "7:60",
++            "7:30:00",
++            "-7:30",
++            "7:+3",
++            "7.30",
++            "1000000000001",
++            "16666666666:41",
++            "16666666667:00",
++            "99999999999999999999999:00",
++        ] {
++            assert!(parse_time(bad.as_bytes()).is_err(), "{bad}");
++        }
++    }
++
+     #[test]
+     fn lines_and_fields() {
+         let data = b"\r\n # note\n\ta \t b\r\n\nc\r\r\nd #e";
+diff --git a/tests/cli.rs b/tests/cli.rs
+index 18dfe9e..21caae0 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -101,6 +101,8 @@ fn usage_errors_come_before_reading() {
+         &["route", "none", "S", "T", "--at", "-1"],
+         &["route", "none", "S", "T", "--at", "1000000000001"],
+         &["route", "none", "S", "T", "--at=1"],
++        &["route", "none", "S", "T", "--at", "7:5"],
++        &["reach", "none", "S", "0:05"],
+         &["reach", "none", "S", "5", "--at", "1", "--at", "1"],
+         &["batch", "none", "q", "--at", "--avoid", "A"],
+         &["route", "none", "S", "T", "--max-transfers"],
+@@ -223,6 +225,32 @@ fn network_errors_name_the_earliest_line() {
+         (b"stop A\nclose A A", 2),
+         (b"stop A\nclose A B", 2),
+         (b"stop A\nstop B\nclose A B 3", 3),
++        (b"stop A\nstop B\nclose A B from 1", 3),
++        (b"stop A\nstop B\nclose A B from 1 to", 3),
++        (b"stop A\nstop B\nclose A B From 1 to 2", 3),
++        (b"stop A\nstop B\nclose A B from 1 to 2 3", 3),
++        (b"stop A\nstop B\nclose A B from 2 to 0:02", 3),
++        (b"stop A\nstop B\nclose A B from 1 to 0:60", 3),
++        (b"stop A\nstop B\nclose A A from 1 to 2", 3),
++        (b"stop A\nstop B\nclose A C from 1 to 2", 3),
++        (b"stop A\nstop B\nsuspend A from 1 to 2\nlink A B 1", 3),
++        (
++            b"stop A\nstop B\nlink A B 1 red\nsuspend Red from 1 to 2",
++            4,
++        ),
++        (b"stop A\nstop B\nlink A B 1 red\nsuspend red", 4),
++        (
++            b"stop A\nstop B\nlink A B 1 red\nsuspend red from 2 to 1",
++            4,
++        ),
++        (
++            b"stop A\nstop B\nsuspend red from 1 to 2\nlink A B 1 red\nx",
++            5,
++        ),
++        (b"stop A\nstop B\nlink A B 0:01", 3),
++        (b"stop A\nstop B\nlink A B 1 @0:10", 3),
++        (b"stop A\nstop B\nlink A B 1 @10+1:5", 3),
++        (b"transfer 0:01", 1),
+         (b"stop A\nstop B\nlink A B 1 @0", 3),
+         (b"stop A\nstop B\nlink A B 1 @", 3),
+         (b"stop A\nstop B\nlink A B 1 @5+", 3),
+@@ -489,3 +517,38 @@ fn alternatives() {
+          route: S -> X -> T\nminutes: 75\nlinks: 2\ntransfers: 0\nride red: S -> X -> T\n",
+     );
+ }
++
++#[test]
++fn windows_and_clock_times() {
++    // The stops are named like the keywords, and the line is used only after it is suspended.
++    let net = "suspend red from 0:10 to 0:20\nstop from\nstop to\nstop C\n\
++               close from to from 0:00 to 0:05\nclose from to from 20 to 22\n\
++               both from to 3 red @4+0:08\nlink to C 1\nclose C to from 1 to 2\n";
++    let run = |args: &str, queries: &str| {
++        let args: Vec<&str> = args.split(' ').collect();
++        transit("windows", net.as_bytes(), queries.as_bytes(), &args)
++    };
++    assert_prints(
++        run("route net from C --at 0:09", ""),
++        0,
++        "route: from -> to -> C\nminutes: 19\nlinks: 2\nwaiting: 15\n\
++         transfers: 1\nride red: from -> to\nwalk: to -> C\n",
++    );
++    assert_prints(
++        run("batch net q", "from to 8\nfrom to 0:09\nto from 0:09\nC to"),
++        0,
++        "from to 3 1 0\nfrom to 18 1 0\nto from 14 1 0\nC to -\n",
++    );
++    // A window is enough for the waiting line, even without any link in it.
++    let net = "stop A\nstop B\nlink B A 2\nclose A B from 1 to 2\n";
++    assert_prints(
++        transit(
++            "windows-only",
++            net.as_bytes(),
++            b"",
++            &["route", "net", "B", "A"],
++        ),
++        0,
++        "route: B -> A\nminutes: 2\nlinks: 1\nwaiting: 0\n",
++    );
++}

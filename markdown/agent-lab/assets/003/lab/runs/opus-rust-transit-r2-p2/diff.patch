@@ -1,0 +1,899 @@
+ src/main.rs    |  40 ++++++--
+ src/network.rs | 256 ++++++++++++++++++++++++++++++++++++++--------
+ src/routing.rs | 316 +++++++++++++++++++++++++++++++++++++++++++--------------
+ tests/cli.rs   |  17 ++++
+ 4 files changed, 505 insertions(+), 124 deletions(-)
+
+diff --git a/src/main.rs b/src/main.rs
+index 2c40ce2..394a708 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4,7 +4,7 @@ mod routing;
+ mod text;
+ 
+ use cli::{Command, Invocation};
+-use network::{Network, Stop};
++use network::{Label, Network, Stop, WALKING};
+ use routing::{Cost, Search};
+ use std::ffi::{OsStr, OsString};
+ use std::fmt::Write as _;
+@@ -100,15 +100,35 @@ fn route(net: &Network, from: Stop, to: Stop, avoid: &[Stop]) -> Option<String>
+     let mut search = Search::new(net, avoid);
+     search.run(from, u64::MAX, |stop| stop == to);
+     let (_, (minutes, links)) = search.settled().find(|&(stop, _)| stop == to)?;
+-    let sequence: Vec<&str> = search
+-        .stop_sequence(to)
+-        .into_iter()
+-        .map(|stop| net.id(stop))
+-        .collect();
+-    let sequence = sequence.join(" -> ");
+-    Some(format!(
+-        "route: {sequence}\nminutes: {minutes}\nlinks: {links}\n"
+-    ))
++    let steps = search.route_to(to);
++
++    let mut output = format!("route: {}", net.id(from));
++    for &(_, stop) in &steps {
++        let _ = write!(output, " -> {}", net.id(stop));
++    }
++    let _ = writeln!(output, "\nminutes: {minutes}\nlinks: {links}");
++    if steps.iter().any(|&(label, _)| label != WALKING) {
++        write_segments(&mut output, net, from, &steps);
++    }
++    Some(output)
++}
++
++/// Writes the number of transfers and one line per segment of a route with at least one link.
++fn write_segments(output: &mut String, net: &Network, from: Stop, steps: &[(Label, Stop)]) {
++    let segments: Vec<_> = steps.chunk_by(|a, b| a.0 == b.0).collect();
++    let _ = writeln!(output, "transfers: {}", segments.len() - 1);
++    let mut start = from;
++    for segment in segments {
++        let _ = match net.line(segment[0].0) {
++            Some(line) => write!(output, "ride {line}: {}", net.id(start)),
++            None => write!(output, "walk: {}", net.id(start)),
++        };
++        for &(_, stop) in segment {
++            let _ = write!(output, " -> {}", net.id(stop));
++            start = stop;
++        }
++        output.push('\n');
++    }
+ }
+ 
+ fn reach(net: &Network, from: Stop, budget: u64) -> String {
+diff --git a/src/network.rs b/src/network.rs
+index 261b28d..db336e1 100644
+--- a/src/network.rs
++++ b/src/network.rs
+@@ -2,20 +2,53 @@
+ 
+ use crate::text::{LineError, content_lines, first_invalid_utf8_line, parse_number, quote};
+ use std::collections::{HashMap, HashSet};
++use std::ops::Range;
+ 
+-const MAX_LINK_MINUTES: u64 = 1_000_000_000_000;
++const MAX_MINUTES: u64 = 1_000_000_000_000;
+ 
+ /// Index of a stop. Stops are numbered in ASCII order of their IDs, so comparing two indices
+ /// compares the IDs.
+ pub type Stop = usize;
+ 
++/// What a link is labelled with: `WALKING`, or a line. Lines are numbered from 1 in ASCII order
++/// of their names, so comparing two labels compares them as the tie-break does.
++pub type Label = usize;
++
++pub const WALKING: Label = 0;
++
++/// Index of an arrival: a stop together with the label of the last link taken to it. Arrivals
++/// are numbered in order of stop, then label.
++pub type Arrival = usize;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Link {
++    pub to: Arrival,
++    pub minutes: u64,
++}
++
++#[derive(Debug)]
++struct ArrivalInfo {
++    stop: Stop,
++    label: Label,
++    /// The range in `links` that continues from here without a transfer.
++    onward: Range<usize>,
++}
++
+ #[derive(Debug)]
+ pub struct Network {
+     ids: Vec<String>,
+     names: Vec<String>,
+-    /// `links[starts[s]..starts[s + 1]]` are the open links leaving stop `s`.
++    /// Line names in ASCII order; label `n` is `lines[n - 1]`.
++    lines: Vec<String>,
++    transfer_minutes: u64,
++    /// `links[starts[s]..starts[s + 1]]` are the open links leaving stop `s`, ordered by label.
++    /// Of several links alike in everything but minutes, only the fastest is kept.
+     starts: Vec<usize>,
+-    links: Vec<(Stop, u64)>,
++    links: Vec<Link>,
++    /// Every arrival some open link leads to; those at stop `s` are
++    /// `arrivals[arrival_starts[s]..arrival_starts[s + 1]]`.
++    arrivals: Vec<ArrivalInfo>,
++    arrival_starts: Vec<usize>,
+ }
+ 
+ impl Network {
+@@ -33,12 +66,12 @@ impl Network {
+         result
+     }
+ 
+-    fn parse_lines(text: &[u8]) -> Result<Network, LineError> {
++    fn parse_lines<'a>(text: &'a [u8]) -> Result<Network, LineError> {
+         // Stops may be declared after they are used, so find every declaration first. Errors are
+         // all left to the second pass, which therefore meets the earliest one first.
+         let mut declared_on: HashMap<&[u8], usize> = HashMap::new();
+         for (line, fields) in content_lines(text) {
+-            if fields[0] == b"stop" && fields.len() >= 2 && is_stop_id(fields[1]) {
++            if fields[0] == b"stop" && fields.len() >= 2 && is_id(fields[1]) {
+                 declared_on.entry(fields[1]).or_insert(line);
+             }
+         }
+@@ -51,7 +84,17 @@ impl Network {
+             .collect();
+ 
+         let mut names = vec![String::new(); sorted_ids.len()];
+-        let mut all_links: Vec<(Stop, Stop, u64)> = Vec::new();
++        // As (from, label, to, minutes); labels are in order of appearance for now.
++        let mut all_links: Vec<(Stop, Label, Stop, u64)> = Vec::new();
++        let mut labels: HashMap<&'a [u8], Label> = HashMap::new();
++        let mut label_of = |line: Option<&'a [u8]>| match line {
++            None => WALKING,
++            Some(name) => {
++                let next = labels.len() + 1;
++                *labels.entry(name).or_insert(next)
++            }
++        };
++        let mut transfer: Option<(u64, usize)> = None;
+         let mut closed: HashSet<(Stop, Stop)> = HashSet::new();
+         for (line, fields) in content_lines(text) {
+             let error = |message| LineError { line, message };
+@@ -66,10 +109,21 @@ impl Network {
+                     }
+                     names[stop] = String::from_utf8_lossy(&fields[2..].join(&b' ')).into();
+                 }
+-                Directive::Link(from, to, minutes) => all_links.push((from, to, minutes)),
+-                Directive::Both(from, to, minutes) => {
+-                    all_links.push((from, to, minutes));
+-                    all_links.push((to, from, minutes));
++                Directive::Link(from, to, minutes, name) => {
++                    all_links.push((from, label_of(name), to, minutes));
++                }
++                Directive::Both(from, to, minutes, name) => {
++                    let label = label_of(name);
++                    all_links.push((from, label, to, minutes));
++                    all_links.push((to, label, from, minutes));
++                }
++                Directive::Transfer(minutes) => {
++                    if let Some((_, first)) = transfer {
++                        return Err(error(format!(
++                            "the transfer penalty is already set on line {first}"
++                        )));
++                    }
++                    transfer = Some((minutes, line));
+                 }
+                 Directive::Close(from, to) => {
+                     closed.insert((from, to));
+@@ -77,31 +131,68 @@ impl Network {
+             }
+         }
+         if !closed.is_empty() {
+-            all_links.retain(|&(from, to, _)| !closed.contains(&(from, to)));
++            all_links.retain(|&(from, _, to, _)| !closed.contains(&(from, to)));
+         }
+ 
+-        let mut starts = vec![0; sorted_ids.len() + 1];
+-        for &(from, _, _) in &all_links {
+-            starts[from + 1] += 1;
+-        }
+-        for s in 0..sorted_ids.len() {
+-            starts[s + 1] += starts[s];
++        // Renumber the labels by name.
++        let mut lines: Vec<(&[u8], Label)> = labels.into_iter().collect();
++        lines.sort_unstable();
++        let mut renumbered = vec![WALKING; lines.len() + 1];
++        for (i, &(_, old)) in lines.iter().enumerate() {
++            renumbered[old] = i + 1;
+         }
+-        let mut next = starts.clone();
+-        let mut links = vec![(0, 0); all_links.len()];
+-        for (from, to, minutes) in all_links {
+-            links[next[from]] = (to, minutes);
+-            next[from] += 1;
++        for link in &mut all_links {
++            link.1 = renumbered[link.1];
+         }
++
++        all_links.sort_unstable();
++        all_links.dedup_by_key(|&mut (from, label, to, _)| (from, label, to));
++        let starts = group_starts(sorted_ids.len(), all_links.iter().map(|link| link.0));
++
++        let mut ends: Vec<(Stop, Label)> = all_links.iter().map(|link| (link.2, link.1)).collect();
++        ends.sort_unstable();
++        ends.dedup();
++        let arrival_starts = group_starts(sorted_ids.len(), ends.iter().map(|end| end.0));
++        let links = all_links
++            .iter()
++            .map(|&(_, label, to, minutes)| {
++                let first = arrival_starts[to];
++                let here = &ends[first..arrival_starts[to + 1]];
++                let to = first + here.partition_point(|end| end.1 < label);
++                Link { to, minutes }
++            })
++            .collect();
++        let arrivals = ends
++            .iter()
++            .map(|&(stop, label)| {
++                let first = starts[stop];
++                let here = &all_links[first..starts[stop + 1]];
++                let start = first + here.partition_point(|link| link.1 < label);
++                let end = first + here.partition_point(|link| link.1 <= label);
++                ArrivalInfo {
++                    stop,
++                    label,
++                    onward: start..end,
++                }
++            })
++            .collect();
+         let ids = sorted_ids
+             .iter()
+             .map(|id| String::from_utf8_lossy(id).into())
+             .collect();
++        let lines = lines
++            .iter()
++            .map(|(name, _)| String::from_utf8_lossy(name).into())
++            .collect();
+         Ok(Network {
+             ids,
+             names,
++            lines,
++            transfer_minutes: transfer.map_or(0, |(minutes, _)| minutes),
+             starts,
+             links,
++            arrivals,
++            arrival_starts,
+         })
+     }
+ 
+@@ -122,39 +213,89 @@ impl Network {
+         &self.names[stop]
+     }
+ 
+-    /// The links leaving `stop`, as `(destination, minutes)`.
+-    pub fn links_from(&self, stop: Stop) -> &[(Stop, u64)] {
++    /// The line a label stands for, `None` for walking.
++    pub fn line(&self, label: Label) -> Option<&str> {
++        Some(&self.lines[label.checked_sub(1)?])
++    }
++
++    /// The transfer penalty.
++    pub fn transfer_minutes(&self) -> u64 {
++        self.transfer_minutes
++    }
++
++    /// The links leaving `stop`.
++    pub fn links_from(&self, stop: Stop) -> &[Link] {
+         &self.links[self.starts[stop]..self.starts[stop + 1]]
+     }
++
++    pub fn arrival_count(&self) -> usize {
++        self.arrivals.len()
++    }
++
++    pub fn arrivals_at(&self, stop: Stop) -> Range<Arrival> {
++        self.arrival_starts[stop]..self.arrival_starts[stop + 1]
++    }
++
++    pub fn arrival_stop(&self, arrival: Arrival) -> Stop {
++        self.arrivals[arrival].stop
++    }
++
++    pub fn arrival_label(&self, arrival: Arrival) -> Label {
++        self.arrivals[arrival].label
++    }
++
++    /// The links that continue from `arrival` without a transfer.
++    pub fn links_onward(&self, arrival: Arrival) -> &[Link] {
++        &self.links[self.arrivals[arrival].onward.clone()]
++    }
++}
++
++/// For items sorted by stop, the index where each stop's items start, plus the final end.
++fn group_starts(stop_count: usize, stops: impl Iterator<Item = Stop>) -> Vec<usize> {
++    let mut starts = vec![0; stop_count + 1];
++    for stop in stops {
++        starts[stop + 1] += 1;
++    }
++    for s in 0..stop_count {
++        starts[s + 1] += starts[s];
++    }
++    starts
+ }
+ 
+-enum Directive {
++enum Directive<'a> {
+     Stop(Stop),
+-    Link(Stop, Stop, u64),
+-    Both(Stop, Stop, u64),
++    Link(Stop, Stop, u64, Option<&'a [u8]>),
++    Both(Stop, Stop, u64, Option<&'a [u8]>),
++    Transfer(u64),
+     Close(Stop, Stop),
+ }
+ 
+ /// Checks one line, except for duplicate declarations.
+-fn parse_directive(fields: &[&[u8]], stops: &HashMap<&[u8], Stop>) -> Result<Directive, String> {
++fn parse_directive<'a>(
++    fields: &[&'a [u8]],
++    stops: &HashMap<&[u8], Stop>,
++) -> Result<Directive<'a>, String> {
+     match *fields {
+         [b"stop", id, ..] => match stops.get(id) {
+             Some(&stop) => Ok(Directive::Stop(stop)),
+             None => Err(format!("invalid stop ID {}", quote(id))),
+         },
+-        [b"link", from, to, minutes] => {
++        [b"link", from, to, minutes, ref line @ ..] if line.len() <= 1 => {
+             let (from, to) = parse_pair(from, to, stops)?;
+-            Ok(Directive::Link(from, to, parse_minutes(minutes)?))
++            let minutes = parse_minutes(minutes, 1)?;
++            Ok(Directive::Link(from, to, minutes, parse_line(line)?))
+         }
+-        [b"both", from, to, minutes] => {
++        [b"both", from, to, minutes, ref line @ ..] if line.len() <= 1 => {
+             let (from, to) = parse_pair(from, to, stops)?;
+-            Ok(Directive::Both(from, to, parse_minutes(minutes)?))
++            let minutes = parse_minutes(minutes, 1)?;
++            Ok(Directive::Both(from, to, minutes, parse_line(line)?))
+         }
+         [b"close", from, to] => {
+             let (from, to) = parse_pair(from, to, stops)?;
+             Ok(Directive::Close(from, to))
+         }
+-        [b"stop" | b"link" | b"both" | b"close", ..] => {
++        [b"transfer", minutes] => Ok(Directive::Transfer(parse_minutes(minutes, 0)?)),
++        [b"stop" | b"link" | b"both" | b"close" | b"transfer", ..] => {
+             Err(format!("wrong number of fields for {}", quote(fields[0])))
+         }
+         _ => Err(format!("unknown directive {}", quote(fields[0]))),
+@@ -179,16 +320,25 @@ fn parse_pair(
+     Ok(pair)
+ }
+ 
+-fn parse_minutes(text: &[u8]) -> Result<u64, String> {
+-    parse_number(text, MAX_LINK_MINUTES)
+-        .filter(|&minutes| minutes >= 1)
++/// Checks the optional LINE field.
++fn parse_line<'a>(field: &[&'a [u8]]) -> Result<Option<&'a [u8]>, String> {
++    match field.first() {
++        Some(name) if !is_id(name) => Err(format!("invalid line name {}", quote(name))),
++        name => Ok(name.copied()),
++    }
++}
++
++fn parse_minutes(text: &[u8], min: u64) -> Result<u64, String> {
++    parse_number(text, MAX_MINUTES)
++        .filter(|&minutes| minutes >= min)
+         .ok_or_else(|| {
+             let text = quote(text);
+-            format!("invalid minutes {text}, expected 1 to {MAX_LINK_MINUTES}")
++            format!("invalid minutes {text}, expected {min} to {MAX_MINUTES}")
+         })
+ }
+ 
+-fn is_stop_id(id: &[u8]) -> bool {
++/// Whether `id` is written as a stop ID or line name must be.
++fn is_id(id: &[u8]) -> bool {
+     !id.is_empty()
+         && id
+             .iter()
+@@ -218,6 +368,17 @@ mod tests {
+             (b"stop A\nstop B\nlink A B +1", Some(3)),
+             (b"stop A\nstop B\nlink A B", Some(3)),
+             (b"stop A\nstop B\nlink A B 1 # no", Some(3)),
++            (b"stop A\nstop B\nlink A B 1 #", Some(3)),
++            (b"stop A\nstop B\nlink A B 1 A\nboth A B 1 -_9", None),
++            (b"stop A\nstop B\nboth A B 1 red x", Some(3)),
++            ("stop A\nstop B\nboth A B 1 caf\u{e9}".as_bytes(), Some(3)),
++            (b"transfer 0\nbogus", Some(2)),
++            (b"transfer 0001000000000000", None),
++            (b"transfer 1000000000001", Some(1)),
++            (b"transfer", Some(1)),
++            (b"transfer 1 2", Some(1)),
++            (b"transfer -1", Some(1)),
++            (b"transfer 1\n\ntransfer 1", Some(3)),
+             (b"stop A\nstop B\nclose A B 1", Some(3)),
+             (b"stop A\nclose A A", Some(2)),
+             (b"stop A\nlink A A 1", Some(2)),
+@@ -241,10 +402,25 @@ mod tests {
+     #[test]
+     fn close_is_one_way_and_order_free() {
+         let net = Network::parse(
+-            b"close b a\nstop b  Bee \t # 1 \nstop a\nboth a b 3\nlink b a 1\nlink a b 4",
++            b"close b a\nstop b  Bee \t # 1 \nstop a\nboth a b 3\nlink b a 1\nlink a b 4\n\
++              both a b 9 L9\nlink a b 8 L10\nboth a b 7 blue",
+         )
+         .unwrap();
+-        assert_eq!(net.links_from(0), [(1, 3), (1, 4)]);
++        let links: Vec<_> = net
++            .links_from(0)
++            .iter()
++            .map(|link| {
++                let label = net.arrival_label(link.to);
++                (net.arrival_stop(link.to), net.line(label), link.minutes)
++            })
++            .collect();
++        let want = [
++            (1, None, 3),
++            (1, Some("L10"), 8),
++            (1, Some("L9"), 9),
++            (1, Some("blue"), 7),
++        ];
++        assert_eq!(links, want);
+         assert_eq!(net.links_from(1), []);
+         assert_eq!((net.name(0), net.name(1)), ("", "Bee # 1"));
+     }
+diff --git a/src/routing.rs b/src/routing.rs
+index d9a6a0c..4e48f48 100644
+--- a/src/routing.rs
++++ b/src/routing.rs
+@@ -1,27 +1,37 @@
+ //! Fastest-route search.
++//!
++//! What it costs to continue from a stop depends on the label the route arrived with, so the
++//! search works on arrivals (a stop and the label of the last link) rather than stops.
+ 
+-use crate::network::{Network, Stop};
++use crate::network::{Arrival, Label, Link, Network, Stop};
+ use std::cmp::Reverse;
+ use std::collections::BinaryHeap;
+ 
+ /// Minutes, then number of links: the order in which routes are preferred, before the
+-/// tie-break on stop sequences.
++/// tie-break on stop and label sequences.
+ pub type Cost = (u64, u32);
+ 
+ const UNREACHED: Cost = (u64::MAX, u32::MAX);
+ 
+ /// Dijkstra's algorithm from one stop at a time. Buffers are kept between runs, and only the
+ /// part touched by a run is reset, so many short searches on a big network stay cheap.
++///
++/// The start of the routes is an extra arrival, numbered after the network's own, from which
++/// every link continues without a transfer.
+ pub struct Search<'a> {
+     net: &'a Network,
+     /// Stops no route may pass through.
+     avoided: Vec<bool>,
+     from: Stop,
+     best: Vec<Cost>,
+-    touched: Vec<Stop>,
+-    /// Stops whose `best` is final, in increasing order of cost.
+-    settled: Vec<Stop>,
+-    heap: BinaryHeap<Reverse<(Cost, Stop)>>,
++    touched: Vec<Arrival>,
++    /// Arrivals whose `best` is final, in increasing order of cost.
++    settled: Vec<Arrival>,
++    /// The cost of the cheapest arrival at each stop, once that is settled.
++    stop_best: Vec<Cost>,
++    /// Stops whose `stop_best` is known, in increasing order of cost.
++    settled_stops: Vec<Stop>,
++    heap: BinaryHeap<Reverse<(Cost, Arrival)>>,
+ }
+ 
+ impl<'a> Search<'a> {
+@@ -34,50 +44,102 @@ impl<'a> Search<'a> {
+             net,
+             avoided,
+             from: 0,
+-            best: vec![UNREACHED; net.stop_count()],
++            best: vec![UNREACHED; net.arrival_count() + 1],
+             touched: Vec::new(),
+             settled: Vec::new(),
++            stop_best: vec![UNREACHED; net.stop_count()],
++            settled_stops: Vec::new(),
+             heap: BinaryHeap::new(),
+         }
+     }
+ 
+     /// Finds the best cost of the stops at most `budget` minutes from `from`, cheapest first,
+-    /// until `done` returns true for a stop just settled.
++    /// until `done` returns true for a stop just settled. `done` sees each stop once.
+     pub fn run(&mut self, from: Stop, budget: u64, mut done: impl FnMut(Stop) -> bool) {
+-        for stop in self.touched.drain(..) {
+-            self.best[stop] = UNREACHED;
++        for arrival in self.touched.drain(..) {
++            self.best[arrival] = UNREACHED;
++        }
++        for stop in self.settled_stops.drain(..) {
++            self.stop_best[stop] = UNREACHED;
+         }
+         self.settled.clear();
+         self.heap.clear();
+ 
+         self.from = from;
+-        self.best[from] = (0, 0);
+-        self.touched.push(from);
+-        self.heap.push(Reverse(((0, 0), from)));
+-        while let Some(Reverse((cost, stop))) = self.heap.pop() {
+-            if cost != self.best[stop] {
++        let start = self.start();
++        self.best[start] = (0, 0);
++        self.touched.push(start);
++        self.heap.push(Reverse(((0, 0), start)));
++        while let Some(Reverse((cost, arrival))) = self.heap.pop() {
++            if cost != self.best[arrival] {
+                 continue; // superseded by a cheaper entry
+             }
+-            self.settled.push(stop);
+-            if done(stop) {
+-                return;
++            self.settled.push(arrival);
++            let stop = self.stop_of(arrival);
++            let first = self.stop_best[stop] == UNREACHED;
++            if first {
++                self.stop_best[stop] = cost;
++                self.settled_stops.push(stop);
++                if done(stop) {
++                    return;
++                }
+             }
+             if !self.may_leave(stop) {
+                 continue;
+             }
+-            for &(to, minutes) in self.net.links_from(stop) {
+-                let next = (cost.0 + minutes, cost.1 + 1);
+-                if next.0 <= budget && next < self.best[to] {
+-                    if self.best[to] == UNREACHED {
+-                        self.touched.push(to);
+-                    }
+-                    self.best[to] = next;
+-                    self.heap.push(Reverse((next, to)));
++            self.relax(self.links_onward(arrival), cost, budget);
++            if first {
++                // Transferring is cheapest from the cheapest arrival, so each stop needs this
++                // only once. Links with the arrival's own label are charged a transfer they do
++                // not need here, which is harmless: they were just relaxed without it.
++                self.relax(self.net.links_from(stop), self.after_transfer(stop), budget);
++            }
++        }
++    }
++
++    fn relax(&mut self, links: &[Link], cost: Cost, budget: u64) {
++        for &Link { to, minutes } in links {
++            let next = (cost.0 + minutes, cost.1 + 1);
++            // Coming back to a stop never pays: every link takes time, and returning with another
++            // label needs at least the one transfer it could save. The start has no label of its
++            // own, so returning there is ruled out here; elsewhere it just loses.
++            if next.0 <= budget && next < self.best[to] && self.net.arrival_stop(to) != self.from {
++                if self.best[to] == UNREACHED {
++                    self.touched.push(to);
+                 }
++                self.best[to] = next;
++                self.heap.push(Reverse((next, to)));
+             }
+         }
+     }
+ 
++    fn start(&self) -> Arrival {
++        self.net.arrival_count()
++    }
++
++    fn stop_of(&self, arrival: Arrival) -> Stop {
++        if arrival == self.start() {
++            self.from
++        } else {
++            self.net.arrival_stop(arrival)
++        }
++    }
++
++    /// The links that continue from `arrival` without a transfer.
++    fn links_onward(&self, arrival: Arrival) -> &'a [Link] {
++        if arrival == self.start() {
++            self.net.links_from(self.from)
++        } else {
++            self.net.links_onward(arrival)
++        }
++    }
++
++    /// The least cost of being at a settled stop with a transfer already paid.
++    fn after_transfer(&self, stop: Stop) -> Cost {
++        let (minutes, links) = self.stop_best[stop];
++        (minutes + self.net.transfer_minutes(), links)
++    }
++
+     /// An avoided stop can only end a route, unless the route starts there.
+     fn may_leave(&self, stop: Stop) -> bool {
+         stop == self.from || !self.avoided[stop]
+@@ -85,39 +147,122 @@ impl<'a> Search<'a> {
+ 
+     /// The stops settled by the last run with their costs, cheapest first.
+     pub fn settled(&self) -> impl Iterator<Item = (Stop, Cost)> {
+-        self.settled.iter().map(|&stop| (stop, self.best[stop]))
+-    }
+-
+-    /// The stop sequence of the chosen route to `to`, which the last run must have settled.
+-    pub fn stop_sequence(&self, to: Stop) -> Vec<Stop> {
+-        // A link is tight if it extends a best route to its start into a best route to its end.
+-        // The best routes are exactly the paths of tight links, and tight links always lead to a
+-        // stop settled later. So one backward sweep finds, for each stop that has a best route
+-        // to `to` through it, the smallest stop that can follow.
+-        let mut follow: Vec<Option<Stop>> = vec![None; self.net.stop_count()];
+-        follow[to] = Some(to);
+-        for &stop in self.settled.iter().rev() {
+-            if stop == to || !self.may_leave(stop) {
+-                continue;
++        let stops = self.settled_stops.iter();
++        stops.map(|&stop| (stop, self.stop_best[stop]))
++    }
++
++    /// The chosen route to `to`, which the last run must have settled: the label and the end of
++    /// each of its links.
++    pub fn route_to(&self, to: Stop) -> Vec<(Label, Stop)> {
++        if to == self.from {
++            return Vec::new();
++        }
++        // A link is tight if it extends a best route to one arrival into a best route to another.
++        // The best routes to `to` are exactly the paths of tight links to its cheapest arrivals
++        // (which may not all be settled, but do have their final cost). Tight links always lead
++        // to a costlier arrival, so one backward sweep finds the arrivals on such paths.
++        let mut useful = vec![false; self.best.len()];
++        for arrival in self.net.arrivals_at(to) {
++            useful[arrival] = self.best[arrival] == self.stop_best[to];
++        }
++        let mut transfer_useful: Vec<Option<bool>> = vec![None; self.net.stop_count()];
++        for &arrival in self.settled.iter().rev() {
++            let stop = self.stop_of(arrival);
++            if stop != to && self.may_leave(stop) {
++                useful[arrival] = self.tight_onward(arrival).any(|next| useful[next])
++                    || self.is_cheapest(arrival)
++                        && *transfer_useful[stop].get_or_insert_with(|| {
++                            self.tight_transfers(stop).any(|next| useful[next])
++                        });
++            }
++        }
++
++        // Choose the stops first, keeping every arrival that fits the stops chosen so far:
++        // `layers[i]` holds those at the stop after `i` links. Arrivals are numbered by stop, so
++        // the smallest one that can follow gives the next stop.
++        let mut layers = vec![vec![self.start()]];
++        loop {
++            let layer = &layers[layers.len() - 1];
++            let stop = self.stop_of(layer[0]);
++            if stop == to {
++                break;
++            }
++            let mut next: Vec<Arrival> = layer
++                .iter()
++                .flat_map(|&arrival| self.tight_onward(arrival))
++                .filter(|&next| useful[next])
++                .collect();
++            if layer.iter().any(|&arrival| self.is_cheapest(arrival)) {
++                next.extend(self.tight_transfers(stop).filter(|&next| useful[next]));
+             }
+-            let cost = self.best[stop];
+-            follow[stop] = self
+-                .net
+-                .links_from(stop)
++            next.sort_unstable();
++            next.dedup();
++            let next_stop = self.stop_of(next[0]);
++            next.truncate(next.partition_point(|&next| self.stop_of(next) == next_stop));
++            layers.push(next);
++        }
++
++        // Then drop the arrivals that only lead on to other stops than the chosen ones.
++        for pair in layers.windows(2).rev() {
++            let (stop, next_stop) = (self.stop_of(pair[0][0]), self.stop_of(pair[1][0]));
++            let fits = |next: Arrival| self.stop_of(next) == next_stop && useful[next];
++            let transfer_fits = self.tight_transfers(stop).any(fits);
++            let kept: Vec<bool> = pair[0]
+                 .iter()
+-                .filter(|&&(next, minutes)| {
+-                    follow[next].is_some() && self.best[next] == (cost.0 + minutes, cost.1 + 1)
++                .map(|&arrival| {
++                    transfer_fits && self.is_cheapest(arrival)
++                        || self.tight_onward(arrival).any(fits)
+                 })
+-                .map(|&(next, _)| next)
+-                .min();
++                .collect();
++            for (&arrival, kept) in pair[0].iter().zip(kept) {
++                useful[arrival] = kept;
++            }
+         }
+-        let mut sequence = vec![self.from];
+-        let mut stop = self.from;
+-        while stop != to {
+-            stop = follow[stop].expect("the destination was settled");
+-            sequence.push(stop);
++
++        // Now the smallest label is right at every step. No smaller stop can follow than the
++        // chosen one, so again it belongs to the smallest arrival.
++        let mut arrival = self.start();
++        let mut route = Vec::with_capacity(layers.len() - 1);
++        for _ in 1..layers.len() {
++            let stop = self.stop_of(arrival);
++            let transfers = self
++                .is_cheapest(arrival)
++                .then(|| self.tight_transfers(stop))
++                .into_iter()
++                .flatten();
++            arrival = self
++                .tight_onward(arrival)
++                .chain(transfers)
++                .filter(|&next| useful[next])
++                .min()
++                .expect("a useful arrival leads to the destination");
++            route.push((self.net.arrival_label(arrival), self.stop_of(arrival)));
+         }
+-        sequence
++        route
++    }
++
++    /// Whether no arrival at the same stop is cheaper. Only then can a transfer be tight.
++    fn is_cheapest(&self, arrival: Arrival) -> bool {
++        self.best[arrival] == self.stop_best[self.stop_of(arrival)]
++    }
++
++    /// Where the tight links lead that continue from `arrival` without a transfer.
++    fn tight_onward(&self, arrival: Arrival) -> impl Iterator<Item = Arrival> {
++        self.tight(self.links_onward(arrival), self.best[arrival])
++    }
++
++    /// Where the tight links lead that follow a transfer at `stop`. They are the same for all its
++    /// cheapest arrivals: a link with the label of one of them is never tight with a penalty
++    /// added, and if the penalty is 0, there is no difference.
++    fn tight_transfers(&self, stop: Stop) -> impl Iterator<Item = Arrival> {
++        self.tight(self.net.links_from(stop), self.after_transfer(stop))
++    }
++
++    fn tight(&self, links: &'a [Link], cost: Cost) -> impl Iterator<Item = Arrival> {
++        links
++            .iter()
++            .filter(move |link| self.best[link.to] == (cost.0 + link.minutes, cost.1 + 1))
++            .map(|link| link.to)
+     }
+ }
+ 
+@@ -125,31 +270,43 @@ impl<'a> Search<'a> {
+ mod tests {
+     use super::*;
+ 
+-    /// Enumerates every simple path and keeps the smallest (minutes, links, sequence).
++    /// Minutes, links, stop sequence and label sequence, in order of preference.
++    type Route = (u64, usize, Vec<Stop>, Vec<Label>);
++
++    /// Enumerates every simple path and keeps the smallest.
+     fn brute_force(
+         net: &Network,
+         avoid: &[Stop],
+         to: Stop,
+-        minutes: u64,
+-        path: &mut Vec<Stop>,
+-        best: &mut Option<(u64, usize, Vec<Stop>)>,
++        path: &mut Route,
++        best: &mut Option<Route>,
+     ) {
+-        let last = path[path.len() - 1];
++        let last = path.2[path.1];
+         if last == to {
+-            let found = (minutes, path.len() - 1, path.clone());
+-            if best.as_ref().is_none_or(|b| found < *b) {
+-                *best = Some(found);
++            if best.as_ref().is_none_or(|b| *path < *b) {
++                *best = Some(path.clone());
+             }
+             return;
+         }
+-        if path.len() > 1 && avoid.contains(&last) {
++        if path.1 > 0 && avoid.contains(&last) {
+             return;
+         }
+-        for &(next, m) in net.links_from(last) {
+-            if !path.contains(&next) {
+-                path.push(next);
+-                brute_force(net, avoid, to, minutes + m, path, best);
+-                path.pop();
++        for link in net.links_from(last) {
++            let (next, label) = (net.arrival_stop(link.to), net.arrival_label(link.to));
++            if !path.2.contains(&next) {
++                let minutes = path.0;
++                path.0 += link.minutes;
++                if path.3.last().is_some_and(|&l| l != label) {
++                    path.0 += net.transfer_minutes();
++                }
++                path.1 += 1;
++                path.2.push(next);
++                path.3.push(label);
++                brute_force(net, avoid, to, path, best);
++                path.3.pop();
++                path.2.pop();
++                path.1 -= 1;
++                path.0 = minutes;
+             }
+         }
+     }
+@@ -163,13 +320,18 @@ mod tests {
+         };
+         const IDS: [&str; 7] = ["S10", "S9", "B", "a", "A", "AB", "-"];
+         let mut routes = 0;
+-        for _ in 0..500 {
++        for _ in 0..1500 {
+             let mut text: String = IDS.iter().map(|id| format!("stop {id}\n")).collect();
+-            for _ in 0..4 + random(16) {
++            text += &format!("transfer {}\n", random(4));
++            let max_minutes = 1 + random(4);
++            for _ in 0..4 + random(18) {
+                 let (from, to) = (random(7), random(7));
+                 if from != to {
+                     let kind = ["link", "both"][random(2)];
+-                    text += &format!("{kind} {} {} {}\n", IDS[from], IDS[to], 1 + random(4));
++                    let line = ["", "L9", "L10", "blue"][random(4)];
++                    let minutes = 1 + random(max_minutes);
++                    let (from, to) = (IDS[from], IDS[to]);
++                    text += &format!("{kind} {from} {to} {minutes} {line}\n");
+                 }
+             }
+             let net = Network::parse(text.as_bytes()).unwrap();
+@@ -178,18 +340,24 @@ mod tests {
+             for from in 0..7 {
+                 for to in 0..7 {
+                     let mut want = None;
+-                    brute_force(&net, &avoid, to, 0, &mut vec![from], &mut want);
++                    let mut path = (0, 0, vec![from], vec![]);
++                    brute_force(&net, &avoid, to, &mut path, &mut want);
+                     // Both with and without stopping early at the destination.
+                     for early in [true, false] {
+                         search.run(from, u64::MAX, |s| early && s == to);
+                         let cost = search.settled().find(|x| x.0 == to).map(|x| x.1);
+-                        let got = cost.map(|(m, l)| (m, l as usize, search.stop_sequence(to)));
++                        let got = cost.map(|(m, l)| {
++                            let (labels, mut stops): (Vec<_>, Vec<_>) =
++                                search.route_to(to).into_iter().unzip();
++                            stops.insert(0, from);
++                            (m, l as usize, stops, labels)
++                        });
+                         assert_eq!(got, want, "{from} {to} avoiding {avoid:?} in\n{text}");
+                     }
+                     routes += usize::from(want.is_some());
+                 }
+             }
+         }
+-        assert!(routes > 5_000);
++        assert!(routes > 15_000);
+     }
+ }
+diff --git a/tests/cli.rs b/tests/cli.rs
+index 42d523d..da5502f 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -109,3 +109,20 @@ fn errors_in_order() {
+     dir.check(&["batch", "n", "q1"], 1, "", "error: queries line 2: ");
+     dir.check(&["batch", "n", "q2"], 1, "", "error: queries line 1: ");
+ }
++
++#[test]
++fn segments() {
++    let net = "transfer 4\nstop H\nstop M\nstop U\nstop P\nstop Z\nstop red\n\
++               both H M 6 red\nboth M U 5 red\nboth M P 3 blue\nlink H P 12\nlink U Z 2\n\
++               link Z red 1\nlink H red 99 walk\nlink P red 1 blue\nclose P red\n";
++    let dir = Dir::new("segments", &[("n", net)]);
++    let want = "route: H -> M -> U -> Z -> red\nminutes: 18\nlinks: 4\ntransfers: 1\n\
++                ride red: H -> M -> U\nwalk: U -> Z -> red\n";
++    dir.check(&["route", "n", "H", "red"], 0, want, "");
++    let want = "route: H -> red\nminutes: 99\nlinks: 1\ntransfers: 0\nride walk: H -> red\n";
++    dir.check(&["route", "n", "H", "red", "--avoid", "M"], 0, want, "");
++    let want = "route: H -> P\nminutes: 12\nlinks: 1\n";
++    dir.check(&["route", "n", "H", "P"], 0, want, "");
++    let want = "0 H\n6 M\n11 U\n12 P\n17 Z\n";
++    dir.check(&["reach", "n", "H", "17"], 0, want, "");
++}

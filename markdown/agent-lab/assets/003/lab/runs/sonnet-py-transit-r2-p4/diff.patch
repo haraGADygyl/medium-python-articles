@@ -1,0 +1,1382 @@
+ main.py               | 247 +++++++++++++++++++----------
+ tests/test_transit.py | 238 ++++++++++++----------------
+ timetable.py          | 422 +++++++++++++++++++++++++++++++++++---------------
+ 3 files changed, 563 insertions(+), 344 deletions(-)
+
+diff --git a/main.py b/main.py
+index f460f3e..ce51e10 100644
+--- a/main.py
++++ b/main.py
+@@ -1,14 +1,16 @@
+ """transit: fastest routes through a network of timed, one-way links.
+ 
+-See README.md for the contract. Networks with timetables are searched by
+-timetable.py; what follows about searching applies to those without.
+-
+-A route is ranked by (minutes, links, stop sequence, label sequence). The first
+-two are packed into one integer, ``minutes << LINK_BITS | links``, so each link
+-has the additive cost ``minutes << LINK_BITS | 1`` and Dijkstra minimises both at
+-once. A transfer adds the penalty, shifted the same way, so the search runs over
+-states (stop, label of the last link). The two sequences are then settled along
+-optimal routes only.
++See README.md for the contract. Networks with timetables, and routes that a
++limit on transfers rules out of the search below, are handled by timetable.py;
++what follows about searching applies to the rest.
++
++A route is ranked by (minutes, transfers, links, stop sequence, label sequence).
++The first three are packed into one integer,
++``minutes << 2 * LINK_BITS | transfers << LINK_BITS | links``, so each link has
++an additive cost and Dijkstra minimises all three at once. A transfer adds the
++penalty of its stop, packed the same way, so the search runs over states (stop,
++label of the last link). The two sequences are then settled along optimal routes
++only.
+ 
+ A label is an integer: 0 is walking, and lines are numbered from 1 in the ASCII
+ order of their names, so that integer order is the tie-break order.
+@@ -23,13 +25,15 @@ from itertools import groupby
+ 
+ from timetable import Departures, Timetable
+ 
+-# A best route has fewer than 1,000,000 links, so links never carry into minutes.
+-LINK_BITS = 21
++# A best route never has this many links, so the packed fields never carry.
++LINK_BITS = 24
+ LINK_MASK = (1 << LINK_BITS) - 1
++MINUTE_SHIFT = 2 * LINK_BITS
+ 
+ MAX_MINUTES = 10**12
+ MAX_BUDGET = 2**63 - 1
+ MAX_TIME = 10**12
++MAX_TRANSFERS = 10**6
+ 
+ # Stop IDs and line names.
+ NAME = re.compile(r"[A-Za-z0-9_-]+")
+@@ -38,9 +42,9 @@ BLANKS = re.compile(r"[ \t]+")
+ SCHEDULE = re.compile(r"@([0-9]+)(?:\+([0-9]+))?")
+ 
+ USAGE = (
+-    "usage: transit route FILE FROM TO [--at TIME] [--avoid STOP]... | "
+-    "transit reach FILE FROM MINUTES [--at TIME] | "
+-    "transit batch FILE QUERIES [--at TIME] [--avoid STOP]..."
++    "usage: transit route FILE FROM TO [--at TIME] [--max-transfers N] [--avoid STOP]... | "
++    "transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N] | "
++    "transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]..."
+ )
+ 
+ # A link as seen from one of its ends: (other stop, cost, label).
+@@ -58,14 +62,26 @@ class Failure(Exception):
+ class Network:
+     def __init__(self, ids: list[str], names: list[str], index: dict[str, int],
+                  links: dict[tuple[int, int, int], int], labels: list[str],
+-                 penalty: int, timetable: Timetable | None) -> None:
++                 waits: list[int], timetable: Timetable | None) -> None:
+         self.ids = ids
+         self.names = names
+         self.index = index
+         self.links = links  # (from, to, label) -> cost of the fastest such link
+         self.labels = labels  # label -> line name; "" for walking
+-        self.penalty = penalty  # packed cost of one transfer
++        self.waits = waits  # stop -> minutes taken by a transfer there
++        # stop -> packed cost of a transfer there
++        self.penalty = [wait << MINUTE_SHIFT | 1 << LINK_BITS for wait in waits]
+         self.timetable = timetable  # set if any link line has a timetable
++        self._engine = timetable
++
++    def engine(self) -> Timetable:
++        """The general search over this network, built on first use."""
++        if self._engine is None:
++            groups = {key: ((cost >> MINUTE_SHIFT, 0, 0),)
++                      for key, cost in self.links.items()}
++            self._engine = Timetable(len(self.ids), len(self.labels), groups,
++                                     self.waits, static=True)
++        return self._engine
+ 
+     def adjacency(self, reverse: bool = False) -> list[list[Link]]:
+         adj: list[list[Link]] = [[] for _ in self.ids]
+@@ -132,6 +148,7 @@ def parse_network(lines: list[bytes]) -> Network:
+     timetabled = False
+     first_error: tuple[int, str] | None = None
+     penalty: int | None = None
++    interchanges: set[str] = set()
+ 
+     for number, raw in enumerate(lines, 1):
+         fields, valid = split_line(raw)
+@@ -167,7 +184,7 @@ def parse_network(lines: list[bytes]) -> Network:
+                         if not minutes:
+                             problem = problem or "invalid minutes"
+                         else:
+-                            cost = minutes << LINK_BITS | 1
++                            cost = minutes << MINUTE_SHIFT | 1
+                         if len(fields) == 5:
+                             line = fields[4]
+                             if not NAME.fullmatch(line):
+@@ -188,6 +205,19 @@ def parse_network(lines: list[bytes]) -> Network:
+                     penalty = parse_number(fields[1], MAX_MINUTES)
+                     if penalty is None:
+                         problem = problem or "invalid minutes"
++            elif directive == "interchange":
++                if len(fields) != 3:
++                    problem = problem or "wrong number of fields"
++                elif fields[1] in interchanges:
++                    problem = problem or "interchange declared twice"
++                else:
++                    interchanges.add(fields[1])
++                    wait = parse_number(fields[2], MAX_MINUTES)
++                    if wait is None:
++                        problem = problem or "invalid minutes"
++                    elif problem is None:
++                        pending.append((number, directive, fields[1], "",
++                                        wait, "", None))
+             else:
+                 problem = problem or "unknown directive"
+         if problem and first_error is None:
+@@ -197,10 +227,17 @@ def parse_network(lines: list[bytes]) -> Network:
+     # Timetabled links: (from, to, line) -> {(period, offset): fewest minutes}.
+     scheduled: dict[tuple[int, int, str], dict[tuple[int, int], int]] = {}
+     closed: set[tuple[int, int]] = set()
++    waits_at: dict[int, int] = {}
+     for number, directive, source, target, cost, line, schedule in pending:
+         if first_error is not None and number >= first_error[0]:
+             break
+         a = index.get(source)
++        if directive == "interchange":
++            if a is None:
++                first_error = (number, "undeclared stop")
++                break
++            waits_at[a] = cost
++            continue
+         b = index.get(target)
+         if a is None or b is None:
+             first_error = (number, "undeclared stop")
+@@ -213,7 +250,7 @@ def parse_network(lines: list[bytes]) -> Network:
+             key = (x, y, line)
+             if schedule is not None:
+                 times = scheduled.setdefault(key, {})
+-                minutes = cost >> LINK_BITS
++                minutes = cost >> MINUTE_SHIFT
+                 times[schedule] = min(minutes, times.get(schedule, minutes))
+                 continue
+             old = named.get(key)
+@@ -227,10 +264,13 @@ def parse_network(lines: list[bytes]) -> Network:
+     label_of = {line: label for label, line in enumerate(labels)}
+     links = {(a, b, label_of[line]): cost
+              for (a, b, line), cost in named.items() if (a, b) not in closed}
++    waits = [penalty or 0] * len(ids)
++    for stop, wait in waits_at.items():
++        waits[stop] = wait
+     timetable = None
+     if timetabled:
+         groups: dict[tuple[int, int, int], Departures] = {
+-            key: ((cost >> LINK_BITS, 0, 0),) for key, cost in links.items()}
++            key: ((cost >> MINUTE_SHIFT, 0, 0),) for key, cost in links.items()}
+         for (a, b, line), times in scheduled.items():
+             if (a, b) in closed:
+                 continue
+@@ -238,10 +278,9 @@ def parse_network(lines: list[bytes]) -> Network:
+             groups[key] = groups.get(key, ()) + tuple(
+                 (minutes, period, offset)
+                 for (period, offset), minutes in times.items())
+-        timetable = Timetable(len(ids), len(labels), groups, penalty or 0,
+-                              LINK_BITS)
+-    return Network(ids, names, index, links, labels, (penalty or 0) << LINK_BITS,
+-                   timetable)
++        timetable = Timetable(len(ids), len(labels), groups, waits,
++                              static=False)
++    return Network(ids, names, index, links, labels, waits, timetable)
+ 
+ 
+ def search(net: Network, adj: list[list[Link]], start: int, avoid: set[int],
+@@ -270,11 +309,13 @@ def search(net: Network, adj: list[list[Link]], start: int, avoid: set[int],
+     by_label: dict[int, dict[int, list[Link]]] = {}
+     remaining = None if wanted is None else wanted - {start}
+ 
+-    def relax(links: list[Link], cost: int, arrived: int | None) -> None:
++    def relax(links: list[Link], node: int, cost: int,
++              arrived: int | None) -> None:
++        extra = penalty[node]
+         for neighbour, step, label in links:
+             total = cost + step
+             if arrived is not None and label != arrived:
+-                total += penalty
++                total += extra
+             if limit is not None and total >= limit:
+                 continue
+             state = neighbour * width + label
+@@ -284,7 +325,7 @@ def search(net: Network, adj: list[list[Link]], start: int, avoid: set[int],
+                 heappush(heap, (total, state))
+ 
+     if remaining is None or remaining:
+-        relax(adj[start], 0, None)
++        relax(adj[start], start, 0, None)
+     while heap:
+         cost, state = heappop(heap)
+         if cost != states[state]:
+@@ -302,14 +343,14 @@ def search(net: Network, adj: list[list[Link]], start: int, avoid: set[int],
+         if node in avoid:
+             continue
+         if first:
+-            relax(adj[node], cost, label)
++            relax(adj[node], node, cost, label)
+         else:
+             groups = by_label.get(node)
+             if groups is None:
+                 groups = by_label[node] = {}
+                 for link in adj[node]:
+                     groups.setdefault(link[2], []).append(link)
+-            relax(groups.get(label, []), cost, label)
++            relax(groups.get(label, []), node, cost, label)
+     return reached, states
+ 
+ 
+@@ -335,7 +376,7 @@ def best_route(net: Network, source: int, target: int,
+         if stop == target:
+             return 0
+         return min(states.get(stop * width + label, unknown),
+-                   reached.get(stop, unknown) + penalty)
++                   reached.get(stop, unknown) + penalty[stop])
+ 
+     # First pass, forwards: fix the stops. A layer maps each label on which an
+     # optimal route can arrive at that stop to the cost still to go.
+@@ -361,8 +402,9 @@ def best_route(net: Network, source: int, target: int,
+             else:
+                 # Either stay on this label, or change to it from another one.
+                 same = layer.get(label)
++                changed = need + penalty[node]
+                 fits = same == need or (
+-                    counts[need + penalty] - (same == need + penalty) > 0)
++                    counts[changed] - (same == changed) > 0)
+             if not fits:
+                 continue
+             if neighbour != chosen:
+@@ -378,11 +420,12 @@ def best_route(net: Network, source: int, target: int,
+     for i in range(len(hops) - 1, 0, -1):
+         onward = {label: hops[i][label] + after
+                   for label, after in layers[i + 1].items()}
+-        counts = Counter(value + penalty for value in onward.values())
++        extra = penalty[stops[i]]
++        counts = Counter(value + extra for value in onward.values())
+         layers[i] = {
+             label: left for label, left in layers[i].items()
+             if onward.get(label) == left
+-            or counts[left] - (label in onward and onward[label] + penalty == left) > 0
++            or counts[left] - (label in onward and onward[label] + extra == left) > 0
+         }
+ 
+     # Third pass, forwards: take the smallest label each time.
+@@ -392,30 +435,47 @@ def best_route(net: Network, source: int, target: int,
+         previous = labels[-1] if labels else None
+         label = min(
+             m for m, after in layers[i + 1].items()
+-            if costs[m] + after + (penalty if previous not in (None, m) else 0) == left
++            if costs[m] + after
++            + (penalty[stops[i]] if previous not in (None, m) else 0) == left
+         )
+         labels.append(label)
+         left = layers[i + 1][label]
+     return total, stops, labels
+ 
+ 
++def transfers_of(cost: int) -> int:
++    return cost >> LINK_BITS & LINK_MASK
++
++
+ def command_route(net: Network, source: int, target: int, avoid: set[int],
+-                  at: int = 0) -> tuple[str, int]:
++                  at: int = 0,
++                  max_transfers: int | None = None) -> tuple[str, int]:
+     waiting = None
+-    if net.timetable is None:
++    found = None
++    general = net.timetable is not None
++    if not general:
+         route = best_route(net, source, target, avoid)
+-        if route is None:
+-            return "no route\n", 3
+-        total, stops, labels = route
+-        minutes = total >> LINK_BITS
+-    else:
+-        timed = net.timetable.route(net.ids, source, target, at, avoid)
+-        if timed is None:
+-            return "no route\n", 3
+-        arrival, stops, labels, riding = timed
+-        minutes = arrival - at
+-        transfers = sum(a != b for a, b in zip(labels, labels[1:]))
+-        waiting = minutes - riding - transfers * net.timetable.penalty
++        if route is not None:
++            total, stops, labels = route
++            if max_transfers is None or transfers_of(total) <= max_transfers:
++                found = total >> MINUTE_SHIFT, stops, labels
++            else:
++                general = True
++    if general:
++        timed = net.engine().route(source, target, at, avoid, net.ids,
++                                   max_transfers)
++        if timed is not None:
++            arrival, stops, labels, riding = timed
++            found = arrival - at, stops, labels
++            if net.timetable is not None:
++                changing = sum(
++                    net.waits[stop]
++                    for stop, a, b in zip(stops[1:], labels, labels[1:])
++                    if a != b)
++                waiting = arrival - at - riding - changing
++    if found is None:
++        return "no route\n", 3
++    minutes, stops, labels = found
+     path = [net.ids[stop] for stop in stops]
+     output = [f"route: {' -> '.join(path)}",
+               f"minutes: {minutes}",
+@@ -435,15 +495,22 @@ def command_route(net: Network, source: int, target: int, avoid: set[int],
+     return "".join(f"{line}\n" for line in output), 0
+ 
+ 
+-def command_reach(net: Network, source: int, budget: int, at: int = 0) -> str:
++def command_reach(net: Network, source: int, budget: int, at: int = 0,
++                  max_transfers: int | None = None) -> str:
++    minutes_to = None
+     if net.timetable is None:
+         found, _ = search(net, net.adjacency(), source, set(),
+-                          limit=(budget + 1) << LINK_BITS)
+-        minutes_to = {node: cost >> LINK_BITS for node, cost in found.items()}
+-    else:
+-        reached, _ = net.timetable.forward(source, at, set(), count=0,
+-                                           limit=at + budget)
+-        minutes_to = {node: time - at for node, (time, _) in reached.items()}
++                          limit=(budget + 1) << MINUTE_SHIFT)
++        # The limit matters only if some fastest route breaks it.
++        if max_transfers is None or all(
++                transfers_of(cost) <= max_transfers for cost in found.values()):
++            minutes_to = {node: cost >> MINUTE_SHIFT
++                          for node, cost in found.items()}
++    if minutes_to is None:
++        reached, _, _ = net.engine().forward(
++            source, at, set(), max_transfers=max_transfers, count_links=False,
++            limit=at + budget)
++        minutes_to = {node: best[0] - at for node, best in reached.items()}
+     rows = sorted((minutes, net.ids[node], net.names[node])
+                   for node, minutes in minutes_to.items())
+     return "".join(
+@@ -478,22 +545,36 @@ def parse_queries(lines: list[bytes], net: Network,
+     return queries
+ 
+ 
++# What batch reports of a route: (minutes, links, transfers), or no route.
++Answer = tuple[int, int, int] | None
++
++
+ def command_batch(net: Network, queries: list[tuple[int, int, int]],
+-                  avoid: set[int]) -> str:
++                  avoid: set[int], max_transfers: int | None = None) -> str:
+     if net.timetable is None:
+         answers = static_answers(net, queries, avoid)
++        if max_transfers is not None:
++            # Search again for the routes that break the limit.
++            over = [i for i, answer in enumerate(answers)
++                    if answer is not None and answer[2] > max_transfers]
++            if over:
++                again = general_answers(
++                    net.engine(), [(*queries[i][:2], 0) for i in over], avoid,
++                    max_transfers)
++                for i, answer in zip(over, again):
++                    answers[i] = answer
+     else:
+-        answers = timed_answers(net.timetable, queries, avoid)
++        answers = general_answers(net.timetable, queries, avoid, max_transfers)
+     output = []
+     for (a, b, _), answer in zip(queries, answers):
+-        result = "-" if answer is None else f"{answer[0]} {answer[1]}"
++        result = "-" if answer is None else " ".join(map(str, answer))
+         output.append(f"{net.ids[a]} {net.ids[b]} {result}\n")
+     return "".join(output)
+ 
+ 
+ def static_answers(net: Network, queries: list[tuple[int, int, int]],
+-                   avoid: set[int]) -> list[tuple[int, int] | None]:
+-    """(minutes, links) of each query on a network without timetables."""
++                   avoid: set[int]) -> list[Answer]:
++    """The answers on a network without timetables, ignoring any limit."""
+     # One search answers every query sharing an end, so group by whichever end
+     # takes fewer distinct values. A route costs the same searched either way.
+     reverse = len({b for _, b, _ in queries}) < len({a for a, _, _ in queries})
+@@ -503,41 +584,47 @@ def static_answers(net: Network, queries: list[tuple[int, int, int]],
+         groups.setdefault(start, set()).add(end)
+ 
+     adj = net.adjacency(reverse)
+-    answers: dict[tuple[int, int], tuple[int, int] | None] = {}
++    answers: dict[tuple[int, int], Answer] = {}
+     for start, ends in groups.items():
+         found, _ = search(net, adj, start, avoid, wanted=ends)
+         for end in ends:
+             total = found.get(end)
+             answers[(end, start) if reverse else (start, end)] = (
+-                None if total is None else (total >> LINK_BITS, total & LINK_MASK))
++                None if total is None else
++                (total >> MINUTE_SHIFT, total & LINK_MASK, transfers_of(total)))
+     return [answers[a, b] for a, b, _ in queries]
+ 
+ 
+-def timed_answers(timetable: Timetable, queries: list[tuple[int, int, int]],
+-                  avoid: set[int]) -> list[tuple[int, int] | None]:
+-    """(minutes, links) of each query on a network with timetables."""
++def general_answers(timetable: Timetable, queries: list[tuple[int, int, int]],
++                    avoid: set[int],
++                    max_transfers: int | None) -> list[Answer]:
++    """The answers by the general search."""
+     # One search answers every query with the same origin and start time.
+     groups: dict[tuple[int, int], set[int]] = {}
+     for a, b, time in queries:
+         groups.setdefault((a, time), set()).add(b)
+-    answers: dict[tuple[int, int, int], tuple[int, int] | None] = {}
++    answers: dict[tuple[int, int, int], Answer] = {}
+     for (a, time), ends in groups.items():
+-        reached, _ = timetable.forward(a, time, avoid, wanted=ends)
++        reached, _, _ = timetable.search(a, time, avoid, ends, max_transfers)
+         for b in ends:
+             found = reached.get(b)
+             answers[a, b, time] = (
+-                None if found is None else (found[0] - time, found[1]))
++                None if found is None else
++                (found[0] - time, found[2], found[1]))
+     return [answers[query] for query in queries]
+ 
+ 
+-def parse_arguments(argv: list[str]) -> tuple[str, list[str], list[str], int]:
+-    """Split the arguments into command, positionals, avoided IDs and start time."""
++def parse_arguments(
++        argv: list[str]) -> tuple[str, list[str], list[str], int, int | None]:
++    """Split the arguments into command, positionals, avoided IDs, start time
++    and transfer limit."""
+     if not argv or argv[0] not in ("route", "reach", "batch"):
+         raise Failure(USAGE, 2)
+     command = argv[0]
+     positional: list[str] = []
+     avoid: list[str] = []
+-    at: int | None = None
++    maxima = {"--at": MAX_TIME, "--max-transfers": MAX_TRANSFERS}
++    numbers: dict[str, int] = {}
+     rest = iter(argv[1:])
+     for argument in rest:
+         if argument == "--avoid":
+@@ -545,25 +632,27 @@ def parse_arguments(argv: list[str]) -> tuple[str, list[str], list[str], int]:
+             if value is None or command == "reach":
+                 raise Failure(USAGE, 2)
+             avoid.append(value)
+-        elif argument == "--at":
++        elif argument in maxima:
+             value = next(rest, None)
+-            if value is None or at is not None:
++            if value is None or argument in numbers:
+                 raise Failure(USAGE, 2)
+-            at = parse_number(value, MAX_TIME)
+-            if at is None:
++            number = parse_number(value, maxima[argument])
++            if number is None:
+                 raise Failure(USAGE, 2)
++            numbers[argument] = number
+         elif argument.startswith("--"):
+             raise Failure(USAGE, 2)
+         else:
+             positional.append(argument)
+     if len(positional) != (2 if command == "batch" else 3):
+         raise Failure(USAGE, 2)
+-    return command, positional, avoid, at or 0
++    return (command, positional, avoid, numbers.get("--at", 0),
++            numbers.get("--max-transfers"))
+ 
+ 
+ def run(argv: list[str]) -> tuple[str, int]:
+     """Carry out one command; returns the standard output and the exit code."""
+-    command, positional, avoid_ids, at = parse_arguments(argv)
++    command, positional, avoid_ids, at, most = parse_arguments(argv)
+     budget = 0
+     if command == "reach":
+         parsed = parse_number(positional[2], MAX_BUDGET)
+@@ -581,12 +670,12 @@ def run(argv: list[str]) -> tuple[str, int]:
+     if command == "route":
+         source, target = lookup(positional[1]), lookup(positional[2])
+         avoid = {lookup(s) for s in avoid_ids}
+-        return command_route(net, source, target, avoid, at)
++        return command_route(net, source, target, avoid, at, most)
+     if command == "reach":
+-        return command_reach(net, lookup(positional[1]), budget, at), 0
++        return command_reach(net, lookup(positional[1]), budget, at, most), 0
+     avoid = {lookup(s) for s in avoid_ids}
+     queries = parse_queries(read_lines(positional[1]), net, at)
+-    return command_batch(net, queries, avoid), 0
++    return command_batch(net, queries, avoid, most), 0
+ 
+ 
+ def main() -> None:
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+index bb2f857..52c55d7 100644
+--- a/tests/test_transit.py
++++ b/tests/test_transit.py
+@@ -104,34 +104,69 @@ class Formats(unittest.TestCase):
+                          "0 A x y z\n1000000000000 B #1\n2000000000000 C\n")
+ 
+ 
+-def brute_force(links, penalty, source, target, avoid):
+-    """Best (minutes, links, stops, labels) over all simple paths, or None.
++HORIZON = 90  # longest route, in minutes, that the oracle looks for
+ 
+-    ``links`` maps (from, to, line) to minutes; the line of a walk is "".
++
++def walks(links, waits, source, start, avoid, most):
++    """The best route to every stop, over all walks, revisits included.
++
++    ``links`` is a list of (from, to, line, minutes, period, offset); period 0
++    means no timetable, and the line of a walk is "". Returns stop ->
++    (minutes, transfers, links, stops, labels, waiting). Walks are extended one
++    link at a time; of those sharing stop, line, time and transfers only the
++    first in the tie-break order can matter.
+     """
+-    best = None
+-    stack = [(0, 0, [source], [])]
+-    while stack:
+-        minutes, count, path, labels = stack.pop()
+-        if path[-1] == target:
+-            candidate = (minutes, count, path, labels)
+-            best = candidate if best is None else min(best, candidate)
+-            continue
+-        if path[-1] in avoid and path[-1] != source:
+-            continue
+-        for (a, b, line), cost in links.items():
+-            if a == path[-1] and b not in path:
+-                change = penalty if labels and labels[-1] != line else 0
+-                stack.append((minutes + cost + change, count + 1,
+-                              path + [b], labels + [line]))
++    best = {source: (0, 0, 0, [source], [], 0)}
++    level = {(source, None, start, 0): ([source], [], 0)}
++    seen = set(level)
++    count = 0
++    while level:
++        count += 1
++        following = {}
++        for (node, last, time, transfers), (path, labels, spent) in level.items():
++            if node in avoid and count > 1:
++                continue
++            options = {}
++            for a, b, line, minutes, period, offset in links:
++                if a != node:
++                    continue
++                ready = time + (waits[a] if last not in (None, line) else 0)
++                departure = ready
++                if period:
++                    departure = offset
++                    if ready > offset:
++                        departure += -(-(ready - offset) // period) * period
++                option = (departure + minutes, minutes)
++                options[b, line] = min(option, options.get((b, line), option))
++            for (b, line), (arrival, minutes) in options.items():
++                used = transfers + (last not in (None, line))
++                if arrival - start > HORIZON or (most is not None and used > most):
++                    continue
++                key = b, line, arrival, used
++                if key in seen:
++                    continue
++                value = (path + [b], labels + [line], spent + minutes)
++                if key not in following or value < following[key]:
++                    following[key] = value
++        for (b, line, time, used), (path, labels, spent) in following.items():
++            changing = sum(waits[stop] for stop, x, y
++                           in zip(path[1:], labels, labels[1:]) if x != y)
++            candidate = (time - start, used, count, path, labels,
++                         time - start - spent - changing)
++            if b not in best or candidate < best[b]:
++                best[b] = candidate
++        seen.update(following)
++        level = following
+     return best
+ 
+ 
+-def expected_route(best):
++def expected_route(best, timed):
+     if best is None:
+         return "no route\n", 3
+-    minutes, count, path, labels = best
++    minutes, transfers, count, path, labels, waiting = best
+     text = f"route: {' -> '.join(path)}\nminutes: {minutes}\nlinks: {count}\n"
++    if timed:
++        text += f"waiting: {waiting}\n"
+     if any(labels):
+         segments = []
+         for i, line in enumerate(labels):
+@@ -140,57 +175,27 @@ def expected_route(best):
+             else:
+                 kind = f"ride {line}" if line else "walk"
+                 segments.append(f"{kind}: {path[i]} -> {path[i + 1]}")
+-        text += f"transfers: {len(segments) - 1}\n" + "".join(f"{s}\n" for s in segments)
++        text += f"transfers: {transfers}\n" + "".join(f"{s}\n" for s in segments)
+     return text, 0
+ 
+ 
+-def timed_brute_force(links, penalty, source, target, start, avoid):
+-    """Best (minutes, links, stops, labels, waiting) over all simple paths.
+-
+-    ``links`` is a list of (from, to, line, minutes, period, offset); period 0
+-    means no timetable.
+-    """
+-    best = None
+-    stack = [(start, [source], [], 0)]
+-    while stack:
+-        time, path, labels, spent = stack.pop()
+-        if path[-1] == target:
+-            changes = sum(a != b for a, b in zip(labels, labels[1:]))
+-            candidate = (time - start, len(labels), path, labels,
+-                         time - start - spent - changes * penalty)
+-            best = candidate if best is None else min(best, candidate)
+-            continue
+-        if path[-1] in avoid and path[-1] != source:
+-            continue
+-        options = {}
+-        for a, b, line, minutes, period, offset in links:
+-            if a != path[-1] or b in path:
+-                continue
+-            ready = time + (penalty if labels and labels[-1] != line else 0)
+-            departure = ready
+-            if period:
+-                departure = offset
+-                if ready > offset:
+-                    departure += -(-(ready - offset) // period) * period
+-            option = (departure + minutes, minutes)
+-            options[b, line] = min(option, options.get((b, line), option))
+-        for (b, line), (arrival, minutes) in options.items():
+-            stack.append((arrival, path + [b], labels + [line], spent + minutes))
+-    return best
+-
+-
+-class TimetableDifferential(unittest.TestCase):
+-    def test_against_brute_force(self):
+-        rng = random.Random(2)
++class Differential(unittest.TestCase):
++    def run_trials(self, seed, trials, timetables):
++        rng = random.Random(seed)
+         pool = ["A", "AB", "B", "a", "S10", "S9", "_", "-"]
+-        for trial in range(20000):
++        for trial in range(trials):
+             stops = rng.sample(pool, rng.randint(2, 7))
+             lines = [f"stop {s}" for s in stops]
+-            names = ["", "L10", "L9", "blue", "walk"][: rng.randint(1, 5)]
+-            penalty = rng.choice([0, 0, 1, 2, 5])
++            names = ["", "L10", "L9", "blue", "walk", "A"][: rng.randint(1, 6)]
++            penalty = rng.choice([0, 0, 1, 2, 5, 9])
+             lines.append(f"transfer {penalty}")
++            waits = dict.fromkeys(stops, penalty)
++            for stop in rng.sample(stops, rng.randint(0, len(stops))):
++                waits[stop] = rng.choice([0, 0, 1, 2, 5, 9])
++                lines.append(f"interchange {stop} {waits[stop]}")
+             links, closed = [], []
+-            for _ in range(rng.randint(1, 24)):
++            timed = False
++            for _ in range(rng.randint(0, 24)):
+                 a, b = rng.sample(stops, 2)
+                 kind = rng.choice(["link"] * 8 + ["both"] * 4 + ["close"])
+                 if kind == "close":
+@@ -199,104 +204,53 @@ class TimetableDifferential(unittest.TestCase):
+                     continue
+                 cost, line = rng.randint(1, 4), rng.choice(names)
+                 text, period, offset = f"{kind} {a} {b} {cost} {line}", 0, 0
+-                if rng.random() < 0.6:
++                if timetables and rng.random() < 0.5:
+                     period = rng.choice([1, 2, 3, 5, 10, 20])
+                     offset = rng.choice([0, 0, 1, 4, 13])
+                     text += f" @{period}+{offset}"
++                    timed = True
+                 lines.append(text)
+                 for x, y in [(a, b), (b, a)][: 2 if kind == "both" else 1]:
+                     links.append((x, y, line, cost, period, offset))
+             links = [k for k in links if k[:2] not in closed]
++            rng.shuffle(lines)
+             net = main.parse_network([line.encode() for line in lines])
+-            timed = any("@" in line for line in lines)
++            index = net.index
+             avoid = set(rng.sample(stops, rng.randint(0, 2)))
+-            avoid_index = {net.index[s] for s in avoid}
+-            note = (trial, lines, avoid)
++            avoid_index = {index[s] for s in avoid}
++            most = rng.choice([None, None, 0, 1, 2, 3])
++            note = (trial, lines, avoid, most)
+ 
+-            queries, expected_batch = [], []
++            queries, rows = [], []
+             for _ in range(rng.randint(1, 8)):
+                 a, b = rng.choice(stops), rng.choice(stops)
+                 start = rng.choice([0, 1, 3, rng.randint(0, 40)])
+-                best = timed_brute_force(links, penalty, a, b, start, avoid)
+-                queries.append((net.index[a], net.index[b], start))
+-                if best is None:
+-                    expected, row = ("no route\n", 3), "-"
+-                else:
+-                    text, code = expected_route(best[:4])
+-                    if timed:
+-                        text = text.replace(
+-                            f"links: {best[1]}\n",
+-                            f"links: {best[1]}\nwaiting: {best[4]}\n")
+-                    expected, row = (text, code), f"{best[0]} {best[1]}"
+-                expected_batch.append(f"{a} {b} {row}\n")
++                best = walks(links, waits, a, start, avoid - {b}, most).get(b)
++                queries.append((index[a], index[b], start))
++                rows.append(f"{a} {b} -\n" if best is None else
++                            f"{a} {b} {best[0]} {best[2]} {best[1]}\n")
+                 self.assertEqual(
+-                    main.command_route(net, net.index[a], net.index[b],
+-                                       avoid_index, start),
+-                    expected, (note, a, b, start))
+-            self.assertEqual(main.command_batch(net, queries, avoid_index),
+-                             "".join(expected_batch), note)
++                    main.command_route(net, index[a], index[b], avoid_index,
++                                       start, most),
++                    expected_route(best, timed), (note, a, b, start))
++            self.assertEqual(
++                main.command_batch(net, queries, avoid_index, most),
++                "".join(rows), note)
+ 
+-            source, budget = rng.choice(stops), rng.randint(0, 30)
++            source, budget = rng.choice(stops), rng.randint(0, 40)
+             start = rng.randint(0, 30)
+-            rows = []
+-            for stop in stops:
+-                best = timed_brute_force(links, penalty, source, stop, start, set())
+-                if best and best[0] <= budget:
+-                    rows.append((best[0], stop))
++            found = walks(links, waits, source, start, set(), most)
++            reach = sorted((best[0], stop) for stop, best in found.items()
++                           if best[0] <= budget)
+             self.assertEqual(
+-                main.command_reach(net, net.index[source], budget, start),
+-                "".join(f"{m} {s}\n" for m, s in sorted(rows)), note)
++                main.command_reach(net, index[source], budget, start, most),
++                "".join(f"{m} {s}\n" for m, s in reach), (note, source, start))
+ 
++    def test_static(self):
++        self.run_trials(1, 150, timetables=False)
+ 
+-class Differential(unittest.TestCase):
+-    def test_against_brute_force(self):
+-        rng = random.Random(1)
+-        pool = ["A", "AB", "B", "a", "S10", "S9", "_", "-"]
+-        for trial in range(6000):
+-            stops = rng.sample(pool, rng.randint(2, 7))
+-            lines = [f"stop {s}" for s in stops]
+-            names = ["", "L10", "L9", "blue", "walk", "A"][: rng.randint(1, 6)]
+-            penalty = rng.choice([0, 0, 1, 2, 5])
+-            if penalty or rng.random() < 0.5:
+-                lines.append(f"transfer {penalty}")
+-            links, closed = {}, []
+-            for _ in range(rng.randint(0, 24)):
+-                a, b = rng.sample(stops, 2)
+-                kind = rng.choice(["link"] * 6 + ["both"] * 3 + ["close"])
+-                if kind == "close":
+-                    lines.append(f"close {a} {b}")
+-                    closed.append((a, b))
+-                    continue
+-                cost, line = rng.randint(1, 3), rng.choice(names)
+-                lines.append(f"{kind} {a} {b} {cost} {line}")
+-                for x, y in [(a, b), (b, a)][: 2 if kind == "both" else 1]:
+-                    links[x, y, line] = min(cost, links.get((x, y, line), cost))
+-            links = {k: v for k, v in links.items() if k[:2] not in closed}
+-            rng.shuffle(lines)
+-            net = main.parse_network([line.encode() for line in lines])
+-            avoid = set(rng.sample(stops, rng.randint(0, 2)))
+-            avoid_index = {net.index[s] for s in avoid}
+-
+-            queries, expected_batch = [], []
+-            for _ in range(rng.randint(1, 8)):
+-                a, b = rng.choice(stops), rng.choice(stops)
+-                best = brute_force(links, penalty, a, b, avoid)
+-                queries.append((net.index[a], net.index[b], 0))
+-                expected_batch.append(
+-                    f"{a} {b} -\n" if best is None else f"{a} {b} {best[0]} {best[1]}\n")
+-                self.assertEqual(main.command_route(net, *queries[-1][:2], avoid_index),
+-                                 expected_route(best), (trial, lines, avoid))
+-            self.assertEqual(main.command_batch(net, queries, avoid_index),
+-                             "".join(expected_batch), (trial, lines, avoid))
+-
+-            source, budget = rng.choice(stops), rng.randint(0, 12)
+-            rows = []
+-            for stop in stops:
+-                best = brute_force(links, penalty, source, stop, set())
+-                if best and best[0] <= budget:
+-                    rows.append((best[0], stop))
+-            self.assertEqual(main.command_reach(net, net.index[source], budget),
+-                             "".join(f"{m} {s}\n" for m, s in sorted(rows)))
++    def test_timetables(self):
++        self.run_trials(2, 150, timetables=True)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/timetable.py b/timetable.py
+index b194b80..229b9d8 100644
+--- a/timetable.py
++++ b/timetable.py
+@@ -1,22 +1,37 @@
+-"""Searches for networks with timetables, where a link's cost depends on the time.
++"""The general search: timetabled networks, and limits on transfers.
+ 
+ Departing later never arrives earlier, so of two routes to the same state (stop,
+-label of the last link) one that is both no later and no longer in links is at
+-least as good. It is not enough to be earlier: a later route with fewer links may
+-catch the same departure and win the tie-break. So a search keeps, per state,
+-every trade-off between time and number of links.
+-
+-A route is chosen in three steps: a forward search finds the arrival time and the
+-number of links; a backward search finds how late each stop may be left; then the
+-stops and the labels are fixed from the start, smallest first.
++label of the last link) one that is no later, with no more transfers and no more
++links, is at least as good. It is not enough to be earlier: a later route with
++fewer transfers or links may catch the same departure and win the tie-break, or
++stay within the limit. So a search keeps, per state, every trade-off between
++time, transfers and links.
++
++Without timetables nothing waits, so an earlier route stays strictly earlier
++and links never need to be traded against time (``static``).
++
++Keeping every trade-off is costly on a large network, so it is done only where it
++can matter: a search on times alone finds the arrival time, and a backward one
++from the target how late each state can still make it.
++
++A route is then chosen in three steps: a forward search finds the arrival time
++and the numbers of transfers and links; a backward search finds how late each
++stop may be left; then the stops and the labels are fixed from the start,
++smallest first.
+ """
+ 
+ from heapq import heappop, heappush
+ 
++# Fields of a packed search key; a chosen route never has this many links.
++BITS = 24
++MASK = (1 << BITS) - 1
++
+ # One scheduled link: (minutes, period, offset); period 0 departs at any time.
+ Departures = tuple[tuple[int, int, int], ...]
+ # A link as seen from one of its ends: (other stop, label, departures).
+ Edge = tuple[int, int, Departures]
++# (transfers, latest time) pairs, neither worse than another, fewest first.
++Front = list[tuple[int, int]]
+ 
+ NEVER = float("inf")
+ 
+@@ -51,182 +66,321 @@ def latest(group: Departures, deadline: int) -> int:
+     return best
+ 
+ 
++def dominated(front: list[tuple[int, int]] | None, transfers: int,
++              links: int) -> bool:
++    """Whether a settled (transfers, links) pair is at least as good."""
++    if front:
++        for other_transfers, other_links in front:
++            if other_transfers <= transfers and other_links <= links:
++                return True
++    return False
++
++
++def earliest_front(options: list[tuple[int, int]]) -> list[tuple[int, int]]:
++    """The (time, transfers) pairs that no earlier one beats on transfers."""
++    front: list[tuple[int, int]] = []
++    for time, transfers in sorted(options):
++        if not front or transfers < front[-1][1]:
++            front.append((time, transfers))
++    return front
++
++
++def latest_front(options: list[tuple[int, int]]) -> Front:
++    """The (transfers, time) pairs that none with fewer beats on lateness."""
++    front: Front = []
++    for transfers, time in sorted(options, key=lambda o: (o[0], -o[1])):
++        if not front or time > front[-1][1]:
++            front.append((transfers, time))
++    return front
++
++
++def latest_within(front: Front, transfers: int) -> int:
++    """Latest time using at most ``transfers``; -1 if there is none."""
++    best = -1
++    for used, time in front:
++        if used > transfers:
++            break
++        best = time
++    return best
++
++
+ class Timetable:
+     def __init__(self, stops: int, width: int,
+                  groups: dict[tuple[int, int, int], Departures],
+-                 penalty: int, link_bits: int) -> None:
++                 penalty: list[int], static: bool) -> None:
+         self.width = width  # number of labels
+-        self.penalty = penalty  # minutes taken by one transfer
+-        self.link_bits = link_bits
++        self.penalty = penalty  # stop -> minutes taken by a transfer there
++        self.static = static  # no link has a timetable
+         self.out: list[list[Edge]] = [[] for _ in range(stops)]
+         self.into: list[list[Edge]] = [[] for _ in range(stops)]
+         for (a, b, label), group in groups.items():
+             self.out[a].append((b, label, group))
+             self.into[b].append((a, label, group))
+ 
++    def settle(self, done: dict, key: int, transfers: int,
++               links: int) -> None:
++        if self.static:
++            # Settled later means fewer transfers, so one entry is enough.
++            done[key] = [(transfers, 0)]
++        else:
++            done.setdefault(key, []).append((transfers, links))
++
+     def forward(self, source: int, start: int, avoid: set[int],
+-                wanted: set[int] | None = None, count: int = 1,
+-                limit: int | None = None) -> tuple[dict, dict]:
++                wanted: set[int] | None = None, max_transfers: int | None = None,
++                count_links: bool = True, limit: int | None = None,
++                useful: tuple[dict, dict, dict] | None = None,
++                ) -> tuple[dict, dict, dict]:
+         """Search from ``source``, leaving at time ``start``.
+ 
+-        Returns, for each stop reached, (earliest arrival, fewest links arriving
+-        then) and the fewest links of any arrival seen. With ``count`` 0, links
+-        are not counted and only the times matter. With ``wanted``, stops once
+-        those are all reached; with ``limit``, ignores later arrivals.
++        Returns, for each stop reached, its best (arrival, transfers, links),
++        and the fewest transfers and fewest links of any arrival seen. Without
++        ``count_links`` links are all taken as 0, and then transfers too unless
++        there is a ``max_transfers``. With ``wanted``, stops once those are all
++        reached; with ``limit``, ignores later arrivals; with ``useful``, from
++        ``deadlines``, those too late to matter.
+         """
+-        width, penalty, bits = self.width, self.penalty, self.link_bits
+-        mask = (1 << bits) - 1
+-        reached = {source: (start, 0)}
+-        fewest = {source: 0}
+-        done: dict[int, int] = {}  # state -> fewest links settled
+-        queued: dict[int, int] = {}  # state -> smallest key pushed
+-        full: dict[int, int] = {}  # stop -> fewest links that took all its links
++        width, penalty, static = self.width, self.penalty, self.static
++        change = 1 if count_links or max_transfers is not None else 0
++        step = 1 if count_links else 0
++        most = NEVER if max_transfers is None else max_transfers
++        reached = {source: (start, 0, 0)}
++        least_transfers = {source: 0}
++        least_links = {source: 0}
++        done: dict[int, list] = {}  # state -> (transfers, links) settled
++        queued: dict[int, tuple] = {}  # state -> smallest key pushed
++        full: dict[int, list] = {}  # stop -> those that took all its links
+         by_label: dict[int, dict[int, list[Edge]]] = {}
+         heap: list[tuple[int, int]] = []
+         remaining = None if wanted is None else wanted - {source}
+ 
+-        def relax(edges: list[Edge], time: int, links: int,
+-                  arrived: int | None) -> None:
++        def relax(edges: list[Edge], node: int, time: int, transfers: int,
++                  links: int, arrived: int | None) -> None:
+             for neighbour, label, group in edges:
+-                ready = time
++                ready, used = time, transfers
+                 if arrived is not None and label != arrived:
+-                    ready += penalty
++                    ready += penalty[node]
++                    used += change
++                    if used > most:
++                        continue
+                 arrival = ride(group, ready)[0]
+                 if limit is not None and arrival > limit:
+                     continue
+                 state = neighbour * width + label
+-                if links >= done.get(state, NEVER):
++                if useful is not None:
++                    goals, same, other = useful
++                    if (arrival > goals.get(neighbour, -1)
++                            and arrival > same.get(state, -1)
++                            and arrival + penalty[neighbour]
++                            > other.get(neighbour, -1)):
++                        continue
++                if dominated(done.get(state), used, links):
+                     continue
+-                key = arrival << bits | links
++                key = (arrival << BITS | used) << BITS | links
+                 old = queued.get(state)
+-                if old is None or key < old:
+-                    queued[state] = key
+-                elif links >= old & mask:
++                if old is None or key < old[0]:
++                    queued[state] = key, used, links
++                elif old[1] <= used and (static or old[2] <= links):
+                     continue
+                 heappush(heap, (key, state))
+ 
+         if remaining is None or remaining:
+-            relax(self.out[source], start, count, None)
++            relax(self.out[source], source, start, 0, step, None)
+         while heap:
+             key, state = heappop(heap)
+-            time, links = key >> bits, key & mask
+-            if links >= done.get(state, NEVER):
++            links = key & MASK
++            transfers = key >> BITS & MASK
++            time = key >> 2 * BITS
++            if dominated(done.get(state), transfers, links):
+                 continue
+-            done[state] = links
++            self.settle(done, state, transfers, links)
+             node, label = divmod(state, width)
+             if node == source:
+                 continue
+             if node not in reached:
+-                reached[node] = time, links
++                reached[node] = time, transfers, links
+                 if remaining is not None:
+                     remaining.discard(node)
+                     if not remaining:
+                         break
+-            if links < fewest.get(node, NEVER):
+-                fewest[node] = links
++            if transfers < least_transfers.get(node, NEVER):
++                least_transfers[node] = transfers
++            if links < least_links.get(node, NEVER):
++                least_links[node] = links
+             if node in avoid:
+                 continue
+-            # Once all links of a stop have been taken no later and with no more
+-            # links, only those with the arriving label can gain anything.
+-            if links < full.get(node, NEVER):
+-                full[node] = links
+-                relax(self.out[node], time, links + count, label)
++            # Once all links of a stop have been taken no later, with no more
++            # transfers or links, only those with the arriving label can gain.
++            if not dominated(full.get(node), transfers, links):
++                self.settle(full, node, transfers, links)
++                relax(self.out[node], node, time, transfers, links + step, label)
+             else:
+                 groups = by_label.get(node)
+                 if groups is None:
+                     groups = by_label[node] = {}
+                     for edge in self.out[node]:
+                         groups.setdefault(edge[1], []).append(edge)
+-                relax(groups.get(label, []), time, links + count, label)
+-        return reached, fewest
++                relax(groups.get(label, []), node, time, transfers,
++                      links + step, label)
++        return reached, least_transfers, least_links
+ 
+-    def backward(self, source: int, target: int, start: int, arrival: int,
+-                 total: int, avoid: set[int], reached: dict,
+-                 fewest: dict) -> dict[int, dict[int, list[tuple[int, int]]]]:
+-        """How late each stop may be left to reach ``target`` by ``arrival``.
++    def deadlines(self, source: int, goals: dict[int, int], start: int,
++                  avoid: set[int]) -> tuple[dict, dict, dict]:
++        """How late each stop may be left to reach some goal in its time.
+ 
+-        The result maps stop -> label -> [(links to go, latest ready time)] for
+-        continuing on a link with that label, latest first. ``total`` is the
+-        number of links of the route; ``reached`` and ``fewest``, from the
+-        forward search, rule out what no such route can use.
++        ``goals`` maps stop -> arrival time. Returns the goals, the latest ready
++        time of each state (stop, label of the next link), and the latest of
++        each stop over its labels. Transfers and links are not counted.
+         """
+         width, penalty = self.width, self.penalty
+-        fronts: dict[int, dict[int, list[tuple[int, int]]]] = {}
+-        done: dict[int, int] = {}
+-        full: dict[int, int] = {}
++        same: dict[int, int] = {}
++        other: dict[int, int] = {}
+         by_label: dict[int, dict[int, list[Edge]]] = {}
+-        heap: list[tuple[int, int, int]] = []
++        heap: list[tuple[int, int]] = []
+ 
+-        def relax(edges: list[Edge], deadline: int, links: int,
++        def relax(edges: list[Edge], at: int, deadline: int,
+                   onward: int | None) -> None:
+             for node, label, group in edges:
+                 by = deadline
+                 if onward is not None and label != onward:
+-                    by -= penalty
++                    by -= penalty[at]
++                departure = latest(group, by)
++                if departure < start or (node != source and node in avoid):
++                    continue
++                state = node * width + label
++                if state not in same:
++                    heappush(heap, (-departure, state))
++
++        for node, arrival in goals.items():
++            relax(self.into[node], node, arrival, None)
++        while heap:
++            negated, state = heappop(heap)
++            if state in same:
++                continue
++            same[state] = -negated
++            node, label = divmod(state, width)
++            if node == source:
++                continue
++            if node not in other:
++                other[node] = -negated
++                relax(self.into[node], node, -negated, label)
++            else:
++                groups = by_label.get(node)
++                if groups is None:
++                    groups = by_label[node] = {}
++                    for edge in self.into[node]:
++                        groups.setdefault(edge[1], []).append(edge)
++                relax(groups.get(label, []), node, -negated, label)
++        return goals, same, other
++
++    def search(self, source: int, start: int, avoid: set[int],
++               targets: set[int],
++               max_transfers: int | None) -> tuple[dict, dict, dict]:
++        """``forward`` to the targets, keeping to what can matter to them."""
++        first, _, _ = self.forward(source, start, avoid, wanted=targets,
++                                   max_transfers=max_transfers,
++                                   count_links=False)
++        goals = {node: first[node][0] for node in targets
++                 if node in first and node != source}
++        return self.forward(
++            source, start, avoid, wanted=set(goals),
++            max_transfers=max_transfers,
++            useful=self.deadlines(source, goals, start, avoid))
++
++    def backward(self, source: int, target: int, start: int, arrival: int,
++                 transfers: int, total: int, avoid: set[int],
++                 seen: tuple[dict, dict, dict]) -> dict:
++        """How late each stop may be left to reach ``target`` by ``arrival``.
++
++        The result maps stop -> label -> [(transfers to go, links to go, latest
++        ready time)] for continuing on a link with that label. ``transfers`` and
++        ``total`` are those of the route; ``seen``, from the forward search,
++        rules out what no such route can use.
++        """
++        width, penalty = self.width, self.penalty
++        reached, least_transfers, least_links = seen
++        fronts: dict[int, dict[int, list[tuple[int, int, int]]]] = {}
++        done: dict[int, list] = {}
++        full: dict[int, list] = {}
++        by_label: dict[int, dict[int, list[Edge]]] = {}
++        heap: list[tuple[int, int, int, int]] = []
++
++        def relax(edges: list[Edge], at: int, deadline: int, used: int,
++                  links: int, onward: int | None) -> None:
++            for node, label, group in edges:
++                by, needed = deadline, used
++                if onward is not None and label != onward:
++                    by -= penalty[at]
++                    needed += 1
++                    if needed > transfers:
++                        continue
+                 departure = latest(group, by)
+                 if departure < start or node == target:
+                     continue
+                 if node != source and (
+                         node in avoid or node not in reached
+                         or reached[node][0] > departure
+-                        or fewest[node] + links > total):
++                        or least_transfers[node] + needed > transfers
++                        or least_links[node] + links > total):
+                     continue
+                 state = node * width + label
+-                if links < done.get(state, NEVER):
+-                    heappush(heap, (-departure, links, state))
++                if not dominated(done.get(state), needed, links):
++                    heappush(heap, (-departure, needed, links, state))
+ 
+-        relax(self.into[target], arrival, 1, None)
++        relax(self.into[target], target, arrival, 0, 1, None)
+         while heap:
+-            negated, links, state = heappop(heap)
+-            if links >= done.get(state, NEVER):
++            negated, used, links, state = heappop(heap)
++            if dominated(done.get(state), used, links):
+                 continue
+-            done[state] = links
++            self.settle(done, state, used, links)
+             node, label = divmod(state, width)
+             fronts.setdefault(node, {}).setdefault(label, []).append(
+-                (links, -negated))
++                (used, links, -negated))
+             if node == source or links == total:
+                 continue
+-            if links < full.get(node, NEVER):
+-                full[node] = links
+-                relax(self.into[node], -negated, links + 1, label)
++            if not dominated(full.get(node), used, links):
++                self.settle(full, node, used, links)
++                relax(self.into[node], node, -negated, used, links + 1, label)
+             else:
+                 groups = by_label.get(node)
+                 if groups is None:
+                     groups = by_label[node] = {}
+                     for edge in self.into[node]:
+                         groups.setdefault(edge[1], []).append(edge)
+-                relax(groups.get(label, []), -negated, links + 1, label)
++                relax(groups.get(label, []), node, -negated, used, links + 1,
++                      label)
+         return fronts
+ 
+-    def route(self, ids: list[str], source: int, target: int, start: int,
+-              avoid: set[int]) -> tuple[int, list[int], list[int], int] | None:
++    def route(self, source: int, target: int, start: int, avoid: set[int],
++              ids: list[str], max_transfers: int | None = None,
++              ) -> tuple[int, list[int], list[int], int] | None:
+         """The chosen route as (arrival, stops, labels, link minutes), or None."""
+         if source == target:
+             return start, [source], [], 0
+-        reached, fewest = self.forward(source, start, avoid, wanted={target})
+-        if target not in reached:
++        seen = self.search(source, start, avoid, {target}, max_transfers)
++        if target not in seen[0]:
+             return None
+-        arrival, total = reached[target]
+-        fronts = self.backward(source, target, start, arrival, total, avoid,
+-                               reached, fewest)
++        arrival, transfers, total = seen[0][target]
++        fronts = self.backward(source, target, start, arrival, transfers,
++                               total, avoid, seen)
+         stops = self.choose_stops(ids, fronts, source, target, start, arrival,
+-                                  total, avoid)
+-        labels, minutes = self.choose_labels(stops, start, arrival)
++                                  transfers, total, avoid)
++        labels, minutes = self.choose_labels(stops, start, arrival, transfers)
+         return arrival, stops, labels, minutes
+ 
+     def choose_stops(self, ids: list[str], fronts: dict, source: int,
+-                     target: int, start: int, arrival: int, total: int,
+-                     avoid: set[int]) -> list[int]:
+-        """The smallest stop sequence of the routes with this arrival and length."""
++                     target: int, start: int, arrival: int, transfers: int,
++                     total: int, avoid: set[int]) -> list[int]:
++        """The smallest stop sequence of the routes that rank first."""
+         penalty = self.penalty
+         stops = [source]
+-        arrivals: dict[int, int] = {}  # label -> earliest arrival at the last stop
++        # label -> [(arrival, transfers)] at the last stop, and over all labels.
++        arrivals: dict[int, list[tuple[int, int]]] = {}
++        overall: list[tuple[int, int]] = []
+         for togo in range(total - 1, -1, -1):
+             node = stops[-1]
+-            soonest = min(arrivals.values(), default=0)
+-            limits: dict[int, tuple[dict[int, int], int]] = {}
++            limits: dict[int, tuple[dict[int, Front], Front]] = {}
+             chosen = None
+-            found: dict[int, int] = {}
++            found: dict[int, list[tuple[int, int]]] = {}
+             for neighbour, label, group in self.out[node]:
+                 if chosen is not None and ids[neighbour] > ids[chosen]:
+                     continue
+@@ -235,65 +389,87 @@ class Timetable:
+                 if togo and (neighbour == source or neighbour in avoid
+                              or neighbour not in fronts):
+                     continue
++                if togo and neighbour not in limits:
++                    # Latest ready times with this many links to go.
++                    best = {
++                        onward: latest_front(
++                            [(used, departure)
++                             for used, links, departure in entries
++                             if links <= togo])
++                        for onward, entries in fronts[neighbour].items()
++                    }
++                    limits[neighbour] = best, latest_front(
++                        [entry for front in best.values() for entry in front])
+                 if node == source:
+-                    ready = start
++                    options = [(start, 0)]
+                 else:
+-                    ready = min(arrivals.get(label, NEVER), soonest + penalty)
+-                time = ride(group, ready)[0]
+-                if togo:
+-                    if neighbour not in limits:
+-                        # Latest ready time per label with this many links to go.
+-                        best = {}
+-                        for onward, front in fronts[neighbour].items():
+-                            for links, departure in front:
+-                                if links <= togo:
+-                                    best[onward] = departure
+-                                    break
+-                        limits[neighbour] = best, max(best.values(), default=-1)
+-                    best, any_label = limits[neighbour]
+-                    if time > best.get(label, -1) and time + penalty > any_label:
++                    options = arrivals.get(label, []) + [
++                        (time + penalty[node], used + 1)
++                        for time, used in overall]
++                for ready, used in options:
++                    if used > transfers:
+                         continue
+-                elif time > arrival:
+-                    continue
+-                if neighbour != chosen:
+-                    chosen, found = neighbour, {}
+-                found[label] = time
++                    time = ride(group, ready)[0]
++                    if togo:
++                        same, any_label = limits[neighbour]
++                        left = transfers - used
++                        fits = (
++                            time <= latest_within(same.get(label, []), left)
++                            or time + penalty[neighbour]
++                            <= latest_within(any_label, left - 1))
++                    else:
++                        fits = time <= arrival
++                    if not fits:
++                        continue
++                    if neighbour != chosen:
++                        chosen, found = neighbour, {}
++                    found.setdefault(label, []).append((time, used))
+             stops.append(chosen)
+-            arrivals = found
++            arrivals = {label: earliest_front(options)
++                        for label, options in found.items()}
++            overall = earliest_front(
++                [option for front in arrivals.values() for option in front])
+         return stops
+ 
+-    def choose_labels(self, stops: list[int], start: int,
+-                      arrival: int) -> tuple[list[int], int]:
++    def choose_labels(self, stops: list[int], start: int, arrival: int,
++                      transfers: int) -> tuple[list[int], int]:
+         """The smallest label sequence along ``stops``, and its links' minutes."""
+         penalty = self.penalty
+         hops: list[dict[int, Departures]] = []
+         for a, b in zip(stops, stops[1:]):
+             hops.append({label: group for node, label, group in self.out[a]
+                          if node == b})
+-        # needs[i][label]: latest ready time for hop i on that label.
+-        needs: list[dict[int, int]] = [{}] * len(hops)
+-        needs[-1] = {label: latest(group, arrival)
++        # needs[i][label]: latest ready times for hop i on that label.
++        needs: list[dict[int, Front]] = [{}] * len(hops)
++        needs[-1] = {label: [(0, latest(group, arrival))]
+                      for label, group in hops[-1].items()}
+         for i in range(len(hops) - 2, -1, -1):
+             onward = needs[i + 1]
+-            any_label = max(onward.values()) - penalty
++            wait = penalty[stops[i + 1]]
++            changed = [(used + 1, time - wait) for used, time in latest_front(
++                [entry for front in onward.values() for entry in front])]
+             needs[i] = {
+-                label: latest(group, max(onward.get(label, -1), any_label))
++                label: latest_front(
++                    [(used, latest(group, by))
++                     for used, by in onward.get(label, []) + changed
++                     if used <= transfers])
+                 for label, group in hops[i].items()
+             }
+ 
+         labels: list[int] = []
+-        time, minutes = start, 0
+-        for hop, need in zip(hops, needs):
++        time, minutes, used = start, 0, 0
++        for i, (hop, need) in enumerate(zip(hops, needs)):
+             for label in sorted(hop):
+-                ready = time
++                ready, count = time, used
+                 if labels and label != labels[-1]:
+-                    ready += penalty
+-                if ready <= need[label]:
++                    ready += penalty[stops[i]]
++                    count += 1
++                if ready <= latest_within(need[label], transfers - count):
+                     break
+             else:
+                 raise AssertionError("no label continues the chosen route")
+             time, taken = ride(hop[label], ready)
++            used = count
+             minutes += taken
+             labels.append(label)
+         return labels, minutes

@@ -1,0 +1,1389 @@
+ src/alternatives.rs | 445 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/main.rs         | 238 +++++++++++++++++-----------
+ src/network.rs      | 107 +++++++++++++
+ src/route.rs        |  45 ++++--
+ src/search.rs       |  98 +++++++++---
+ tests/cli.rs        |  49 ++++++
+ 6 files changed, 857 insertions(+), 125 deletions(-)
+
+diff --git a/src/alternatives.rs b/src/alternatives.rs
+new file mode 100644
+index 0000000..ddcdae8
+--- /dev/null
++++ b/src/alternatives.rs
+@@ -0,0 +1,445 @@
++//! The best routes that never visit a stop twice.
++//!
++//! Partial routes are extended best first. Each is ordered by a lower bound on
++//! the cost of any route that starts with it, then by its stops and labels, so
++//! complete routes leave the queue in the order of the tie-break.
++//!
++//! A first bound comes from the cost of going on to the destination through
++//! the whole network without waiting, found once. The closer bound of a partial
++//! route is its best completion that stays off the stops already visited. If
++//! following the first bound's own route gives that cost, no more is needed;
++//! otherwise there is a search for it. That completion may itself visit a
++//! stop twice, so it is only a bound; when it does not, the partial routes along
++//! it have the same bound and need no search of their own. A new partial route
++//! is completed only if it gets to the front of the queue.
++
++use std::cmp::{Ordering, Reverse};
++use std::collections::{BinaryHeap, HashMap, HashSet};
++use std::rc::Rc;
++
++use crate::network::{Label, Network, Stop, View, WALK};
++use crate::route::Route;
++use crate::search::{Cost, Direction, Rules, Search};
++
++/// The last link of a partial route, and through `previous` all the others.
++struct Node {
++    stop: Stop,
++    /// The position of the stop's ID among all IDs in order.
++    rank: usize,
++    label: Label,
++    /// When it arrives.
++    time: u64,
++    transfers: u64,
++    links: u64,
++    /// The minutes spent on links and transfers, which is all but the waiting.
++    busy: u64,
++    previous: Option<Rc<Node>>,
++}
++
++impl Drop for Node {
++    /// Frees a long chain without recursing once per link.
++    fn drop(&mut self) {
++        let mut previous = self.previous.take();
++        while let Some(mut node) = previous.and_then(Rc::into_inner) {
++            previous = node.previous.take();
++        }
++    }
++}
++
++/// The rest of a route that visits no stop twice.
++#[derive(Clone)]
++struct Completion {
++    steps: Rc<[(Stop, Label)]>,
++    next: usize,
++}
++
++struct Entry {
++    bound: Cost,
++    node: Rc<Node>,
++    /// Whether `bound` came from this partial route's own completion.
++    searched: bool,
++    completion: Option<Completion>,
++}
++
++/// Compares the stop sequences of two partial routes, then their labels.
++fn compare_paths(a: &Rc<Node>, b: &Rc<Node>) -> Ordering {
++    let (mut a, mut b) = (a, b);
++    let lengths = a.links.cmp(&b.links);
++    while a.links > b.links {
++        let Some(previous) = &a.previous else { break };
++        a = previous;
++    }
++    while b.links > a.links {
++        let Some(previous) = &b.previous else { break };
++        b = previous;
++    }
++    // Walking back, so the last difference seen is the first of the route.
++    let mut stops = Ordering::Equal;
++    let mut labels = Ordering::Equal;
++    while !Rc::ptr_eq(a, b) {
++        stops = a.rank.cmp(&b.rank).then(stops);
++        labels = a.label.cmp(&b.label).then(labels);
++        match (&a.previous, &b.previous) {
++            (Some(x), Some(y)) => (a, b) = (x, y),
++            _ => break,
++        }
++    }
++    // `stops` has the earliest differing stop; a prefix comes before what
++    // extends it.
++    stops.then(lengths).then(labels)
++}
++
++impl Ord for Entry {
++    fn cmp(&self, other: &Self) -> Ordering {
++        self.bound
++            .cmp(&other.bound)
++            .then_with(|| compare_paths(&self.node, &other.node))
++    }
++}
++
++impl PartialOrd for Entry {
++    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
++impl PartialEq for Entry {
++    fn eq(&self, other: &Self) -> bool {
++        self.cmp(other) == Ordering::Equal
++    }
++}
++
++impl Eq for Entry {}
++
++/// For every stop, the least cost of going on to the destination when waiting,
++/// and visiting a stop twice, are not considered.
++struct Estimate<'a> {
++    view: View<'a>,
++    to: Stop,
++    search: Search<'a>,
++    /// The best cost over all the first labels from each stop.
++    best: Vec<Option<Cost>>,
++    /// Whether minutes are counted, or only transfers and links.
++    minutes: bool,
++}
++
++impl<'a> Estimate<'a> {
++    fn new(net: &'a Network, to: Stop, blocked: &[bool], minutes: bool) -> Self {
++        let rules = Rules {
++            direction: Direction::Static { minutes },
++            keep_fewer_transfers: false,
++            keep_fewer_links: false,
++            max_transfers: u64::MAX,
++            max_links: u64::MAX,
++        };
++        let backward = net.backward_view(&[]);
++        let mut search = Search::new(backward, rules);
++        search.run(to, 0, blocked, |_, _| true);
++        let mut best: Vec<Option<Cost>> = vec![None; net.stop_count()];
++        for state in 0..backward.state_count() {
++            let stop = backward.state(state).0;
++            if let Some(cost) = search.state_cost(state) {
++                best[stop] = Some(best[stop].map_or(cost, |other| other.min(cost)));
++            }
++        }
++        Estimate {
++            view: net.forward_view(&[]),
++            to,
++            search,
++            best,
++            minutes,
++        }
++    }
++
++    /// The cost from `stop` for a route that arrived there on `arrived`.
++    fn from(&self, stop: Stop, arrived: Option<Label>) -> Option<Cost> {
++        if stop == self.to {
++            return Some(Cost {
++                minutes: 0,
++                transfers: 0,
++                links: 0,
++            });
++        }
++        let best = self.best[stop]?;
++        let Some(label) = arrived else {
++            return Some(best);
++        };
++        let penalty = if self.minutes {
++            self.view.transfer(stop)
++        } else {
++            0
++        };
++        let changing = Cost {
++            minutes: best.minutes + penalty,
++            transfers: best.transfers + 1,
++            links: best.links,
++        };
++        let staying = self
++            .search
++            .graph()
++            .find_state(stop, label)
++            .and_then(|state| self.search.state_cost(state));
++        Some(staying.map_or(changing, |cost| cost.min(changing)))
++    }
++
++    /// A completion of the partial route ending with `node` that costs no more
++    /// than the estimate, waiting included, and stays off the blocked stops.
++    fn follow(&self, node: &Node, blocked: &[bool]) -> Option<Vec<(Stop, Label)>> {
++        let mut stop = node.stop;
++        let mut arrived = node.previous.is_some().then_some(node.label);
++        let mut time = node.time;
++        let mut left = self.from(stop, arrived)?;
++        let arrival = time.saturating_add(left.minutes);
++        let mut steps: Vec<(Stop, Label)> = Vec::new();
++        let mut seen = HashSet::new();
++        while stop != self.to {
++            // The first link to arrive among those that keep to the estimate.
++            let mut next: Option<(u64, Stop, Label, Cost)> = None;
++            for edge in self.view.from(stop, None) {
++                if blocked[edge.to] || seen.contains(&edge.to) {
++                    continue;
++                }
++                let Some(rest) = self.from(edge.to, Some(edge.label)) else {
++                    continue;
++                };
++                let change = arrived.is_some_and(|label| label != edge.label);
++                let penalty = if change { self.view.transfer(stop) } else { 0 };
++                let keeps = rest.minutes + edge.minutes + penalty == left.minutes
++                    && rest.transfers + u64::from(change) == left.transfers
++                    && rest.links + 1 == left.links;
++                let reached = edge
++                    .timetable
++                    .next(time.saturating_add(penalty))
++                    .saturating_add(edge.minutes);
++                if keeps && next.is_none_or(|best| reached < best.0) {
++                    next = Some((reached, edge.to, edge.label, rest));
++                }
++            }
++            let (reached, to, label, rest) = next?;
++            // Waiting that later departures absorb does no harm.
++            if reached.saturating_add(rest.minutes) > arrival {
++                return None;
++            }
++            (time, stop, arrived, left) = (reached, to, Some(label), rest);
++            seen.insert(to);
++            steps.push((to, label));
++        }
++        Some(steps)
++    }
++}
++
++/// The first `count` routes from `from` to `to` in the order of the tie-break,
++/// among those that visit no stop twice.
++pub fn alternatives(
++    net: &Network,
++    from: Stop,
++    to: Stop,
++    start: u64,
++    max_transfers: Option<u64>,
++    avoided: &[bool],
++    count: usize,
++) -> Vec<Route> {
++    let mut order: Vec<Stop> = (0..net.stop_count()).collect();
++    order.sort_unstable_by_key(|&stop| net.id(stop));
++    let mut rank = vec![0; order.len()];
++    for (position, &stop) in order.iter().enumerate() {
++        rank[stop] = position;
++    }
++
++    let limit = max_transfers.unwrap_or(u64::MAX);
++    let view = net.forward_view(&[]);
++    let mut search = Search::new(view, Rules::forward(net.timetabled, max_transfers));
++    // The avoided stops, and during a step those of the partial route in hand.
++    let mut blocked = avoided.to_vec();
++    blocked[to] = false;
++
++    // No route comes back to its start.
++    let was_blocked = std::mem::replace(&mut blocked[from], true);
++    let estimate = Estimate::new(net, to, &blocked, true);
++    let fewest = max_transfers.map(|_| Estimate::new(net, to, &blocked, false));
++    blocked[from] = was_blocked;
++
++    let none = Cost {
++        minutes: 0,
++        transfers: 0,
++        links: 0,
++    };
++    let mut queue = BinaryHeap::new();
++    queue.push(Reverse(Entry {
++        bound: none,
++        node: Rc::new(Node {
++            stop: from,
++            rank: rank[from],
++            label: WALK,
++            time: start,
++            transfers: 0,
++            links: 0,
++            busy: 0,
++            previous: None,
++        }),
++        searched: false,
++        completion: None,
++    }));
++
++    let mut routes = Vec::new();
++    while routes.len() < count {
++        let Some(Reverse(mut entry)) = queue.pop() else {
++            break;
++        };
++        let node = entry.node.clone();
++        if node.stop == to {
++            routes.push(route(&node, start));
++            continue;
++        }
++
++        // The visited stops are off limits from here on.
++        let path: Vec<(Stop, bool)> = std::iter::successors(Some(&node), |n| n.previous.as_ref())
++            .map(|n| (n.stop, std::mem::replace(&mut blocked[n.stop], true)))
++            .collect();
++        let arrived = node.previous.is_some().then_some(node.label);
++
++        let followed = if entry.searched {
++            None
++        } else {
++            // Its bound, if following the estimate is enough to find it.
++            estimate.follow(&node, &blocked).and_then(|steps| {
++                let rest = estimate.from(node.stop, arrived)?;
++                let bound = Cost {
++                    minutes: node.time - start + rest.minutes,
++                    transfers: node.transfers + rest.transfers,
++                    links: node.links + rest.links,
++                };
++                (bound.transfers <= limit).then_some((bound, steps))
++            })
++        };
++        if let Some((bound, steps)) = followed {
++            queue.push(Reverse(Entry {
++                bound: bound.max(entry.bound),
++                node: node.clone(),
++                searched: true,
++                completion: Some(Completion {
++                    steps: steps.into(),
++                    next: 0,
++                }),
++            }));
++        } else if !entry.searched {
++            search.rules.max_transfers = limit - node.transfers;
++            // The search passes through no blocked stop.
++            search.run_on(node.stop, node.time, arrived, &blocked, |stop, _| {
++                stop != to
++            });
++            if let Some(rest) = search.cost(to) {
++                let bound = Cost {
++                    minutes: node.time - start + rest.minutes,
++                    transfers: node.transfers + rest.transfers,
++                    links: node.links + rest.links,
++                };
++                // It may end at a blocked stop or pass one twice.
++                let steps = search.path();
++                let mut seen = HashSet::new();
++                let simple = steps
++                    .iter()
++                    .all(|&(stop, _)| !blocked[stop] && seen.insert(stop));
++                queue.push(Reverse(Entry {
++                    bound: bound.max(entry.bound),
++                    node: node.clone(),
++                    searched: true,
++                    completion: simple.then(|| Completion {
++                        steps: steps.into(),
++                        next: 0,
++                    }),
++                }));
++            }
++        } else {
++            // One link for each next stop and label: the first to arrive, and
++            // then the one with the fewest minutes.
++            let mut links: HashMap<(Stop, Label), (u64, u64)> = HashMap::new();
++            for edge in view.from(node.stop, None) {
++                let change = arrived.is_some_and(|label| label != edge.label);
++                if blocked[edge.to] || node.transfers + u64::from(change) > limit {
++                    continue;
++                }
++                let penalty = if change { view.transfer(node.stop) } else { 0 };
++                let ready = node.time.saturating_add(penalty);
++                let link = (
++                    edge.timetable.next(ready).saturating_add(edge.minutes),
++                    edge.minutes,
++                );
++                let best = links.entry((edge.to, edge.label)).or_insert(link);
++                *best = link.min(*best);
++            }
++            let completion = entry.completion.take();
++            for ((stop, label), (time, minutes)) in links {
++                let change = arrived.is_some_and(|previous| previous != label);
++                let penalty = if change { view.transfer(node.stop) } else { 0 };
++                let child = Node {
++                    stop,
++                    rank: rank[stop],
++                    label,
++                    time,
++                    transfers: node.transfers + u64::from(change),
++                    links: node.links + 1,
++                    busy: node.busy + penalty + minutes,
++                    previous: Some(node.clone()),
++                };
++                // A lower bound on every route that goes on from here.
++                let Some(rest) = estimate.from(stop, Some(label)) else {
++                    continue;
++                };
++                let more = fewest
++                    .as_ref()
++                    .and_then(|f| f.from(stop, Some(label)))
++                    .map_or(0, |cost| cost.transfers);
++                if child.transfers + more > limit {
++                    continue;
++                }
++                let least = Cost {
++                    minutes: time - start + rest.minutes,
++                    transfers: child.transfers + rest.transfers.min(limit - child.transfers),
++                    links: child.links + rest.links,
++                };
++                let follows = completion
++                    .as_ref()
++                    .filter(|c| c.steps.get(c.next) == Some(&(stop, label)))
++                    .map(|c| Completion {
++                        steps: c.steps.clone(),
++                        next: c.next + 1,
++                    });
++                let complete = stop == to;
++                queue.push(Reverse(Entry {
++                    bound: if complete {
++                        least
++                    } else {
++                        least.max(entry.bound)
++                    },
++                    node: Rc::new(child),
++                    searched: complete || follows.is_some(),
++                    completion: follows,
++                }));
++            }
++        }
++
++        // In reverse, so that the `--avoid` flags come back as they were.
++        for &(stop, was) in path.iter().rev() {
++            blocked[stop] = was;
++        }
++    }
++    routes
++}
++
++/// The complete route that ends with `node`.
++fn route(node: &Rc<Node>, start: u64) -> Route {
++    let nodes: Vec<&Rc<Node>> =
++        std::iter::successors(Some(node), |n| n.previous.as_ref()).collect();
++    let minutes = node.time - start;
++    Route {
++        cost: Cost {
++            minutes,
++            transfers: node.transfers,
++            links: node.links,
++        },
++        stops: nodes.iter().rev().map(|n| n.stop).collect(),
++        labels: nodes.iter().rev().skip(1).map(|n| n.label).collect(),
++        waiting: minutes - node.busy,
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 8073794..b49eb93 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,4 @@
++mod alternatives;
+ mod network;
+ mod route;
+ mod search;
+@@ -14,11 +15,12 @@ use search::{Cost, Rules, Search};
+ use text::{fields, significant_lines};
+ 
+ const USAGE: &str = "usage: \
+-transit route FILE FROM TO [--at TIME] [--max-transfers N] [--avoid STOP]... | \
++transit route FILE FROM TO [--at TIME] [--max-transfers N] [--avoid STOP]... [--via STOP]... [--alternatives K] | \
+ transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N] | \
+-transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]...";
++transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]... [--via STOP]...";
+ 
+ const MAX_TRANSFER_LIMIT: u64 = 1_000_000;
++const MAX_ALTERNATIVES: u64 = 100;
+ 
+ /// Why the program stops without producing its normal output.
+ enum Failure {
+@@ -26,6 +28,8 @@ enum Failure {
+     /// A network or queries file problem (exit code 1).
+     Input(String),
+     UnknownStop(String),
++    /// A stop that is both a via stop and avoided.
++    ViaAvoided(String),
+ }
+ 
+ enum Command {
+@@ -38,6 +42,9 @@ struct Args {
+     command: Command,
+     file: OsString,
+     avoid: Vec<OsString>,
++    via: Vec<OsString>,
++    /// The `--alternatives` count.
++    alternatives: Option<u64>,
+     /// The `--at` start time.
+     at: Option<u64>,
+     /// The `--max-transfers` limit.
+@@ -56,6 +63,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Failure>
+     let name = args.next().ok_or(Failure::Usage)?;
+     let mut positional = Vec::new();
+     let mut avoid = Vec::new();
++    let mut via = Vec::new();
++    let mut alternatives = None;
+     let mut at = None;
+     let mut max_transfers = None;
+     while let Some(arg) = args.next() {
+@@ -79,6 +88,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Failure>
+         } else if arg == "--avoid" {
+             // The value is taken as it is: a stop ID may itself start with "--".
+             avoid.push(args.next().ok_or(Failure::Usage)?);
++        } else if arg == "--via" {
++            via.push(args.next().ok_or(Failure::Usage)?);
++        } else if arg == "--alternatives" {
++            let count = args
++                .next()
++                .and_then(|value| parse_digits(value.as_encoded_bytes()))
++                .filter(|n| (1..=MAX_ALTERNATIVES).contains(n))
++                .ok_or(Failure::Usage)?;
++            if alternatives.replace(count).is_some() {
++                return Err(Failure::Usage);
++            }
+         } else if arg.as_encoded_bytes().starts_with(b"--") {
+             return Err(Failure::Usage);
+         } else {
+@@ -95,7 +115,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Failure>
+             let to = next()?;
+             (file, Command::Route { from, to })
+         }
+-        Some("reach") if avoid.is_empty() => {
++        Some("reach") if avoid.is_empty() && via.is_empty() => {
+             let file = next()?;
+             let from = next()?;
+             let budget = parse_digits(next()?.as_encoded_bytes())
+@@ -110,13 +130,16 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Failure>
+         }
+         _ => return Err(Failure::Usage),
+     };
+-    if positional.next().is_some() {
++    let route_only = matches!(command, Command::Route { .. });
++    if positional.next().is_some() || alternatives.is_some() && !(route_only && via.is_empty()) {
+         return Err(Failure::Usage);
+     }
+     Ok(Args {
+         command,
+         file,
+         avoid,
++        via,
++        alternatives,
+         at,
+         max_transfers,
+     })
+@@ -132,12 +155,21 @@ fn stop_argument(net: &Network, id: &OsStr) -> Result<Stop, Failure> {
+         .ok_or_else(|| Failure::UnknownStop(format!("{id:?}")))
+ }
+ 
+-fn avoided_stops(net: &Network, ids: &[OsString]) -> Result<Vec<bool>, Failure> {
+-    let mut avoided = vec![false; net.forward.len()];
+-    for id in ids {
++/// The `--avoid` stops, as one flag for each stop, and the `--via` stops.
++fn restrictions(net: &Network, args: &Args) -> Result<(Vec<bool>, Vec<Stop>), Failure> {
++    let mut avoided = vec![false; net.stop_count()];
++    for id in &args.avoid {
+         avoided[stop_argument(net, id)?] = true;
+     }
+-    Ok(avoided)
++    let vias = args
++        .via
++        .iter()
++        .map(|id| stop_argument(net, id))
++        .collect::<Result<Vec<_>, _>>()?;
++    match vias.iter().find(|&&stop| avoided[stop]) {
++        Some(&stop) => Err(Failure::ViaAvoided(net.id(stop).to_string())),
++        None => Ok((avoided, vias)),
++    }
+ }
+ 
+ /// Runs the command, writing its results to `out`, and returns the exit code.
+@@ -151,32 +183,46 @@ fn run(args: Args, out: &mut impl Write) -> Result<io::Result<u8>, Failure> {
+ 
+     let at = args.at.unwrap_or(0);
+     let limit = args.max_transfers;
+-    match args.command {
++    match &args.command {
+         Command::Route { from, to } => {
+-            let from = stop_argument(&net, &from)?;
+-            let to = stop_argument(&net, &to)?;
+-            let avoided = avoided_stops(&net, &args.avoid)?;
+-            let route = route::route(&net, from, to, at, limit, &avoided);
+-            Ok(write_route(&net, route, out))
++            let from = stop_argument(&net, from)?;
++            let to = stop_argument(&net, to)?;
++            let (avoided, vias) = restrictions(&net, &args)?;
++            if let Some(count) = args.alternatives {
++                let count = count as usize;
++                let routes = alternatives::alternatives(&net, from, to, at, limit, &avoided, count);
++                return Ok(write_alternatives(&net, &routes, out));
++            }
++            let route = route::route(&net, from, to, at, limit, &avoided, &vias);
++            Ok(write_route(&net, route.as_ref(), out))
+         }
+-        Command::Reach { from, budget } => {
+-            let from = stop_argument(&net, &from)?;
++        &Command::Reach { ref from, budget } => {
++            let from = stop_argument(&net, from)?;
+             Ok(write_reach(&net, from, at, budget, limit, out))
+         }
+         Command::Batch { queries } => {
+-            let avoided = avoided_stops(&net, &args.avoid)?;
+-            let queries = parse_queries(&net, &read(&queries)?, at)?;
+-            let answers = if net.timetabled {
+-                answer_timed_queries(&net, &queries, limit, &avoided)
+-            } else {
+-                answer_queries(&net, &queries, limit, &avoided)
+-            };
++            let (mut avoided, vias) = restrictions(&net, &args)?;
++            let queries = parse_queries(&net, &read(queries)?, at)?;
++            let answers = answer_queries(&net, &queries, limit, &mut avoided, &vias);
+             Ok(write_batch(&net, &queries, &answers, out))
+         }
+     }
+ }
+ 
+-fn write_route(net: &Network, route: Option<Route>, out: &mut impl Write) -> io::Result<u8> {
++fn write_alternatives(net: &Network, routes: &[Route], out: &mut impl Write) -> io::Result<u8> {
++    if routes.is_empty() {
++        return write_route(net, None, out);
++    }
++    for (i, route) in routes.iter().enumerate() {
++        if i > 0 {
++            writeln!(out)?;
++        }
++        write_route(net, Some(route), out)?;
++    }
++    Ok(0)
++}
++
++fn write_route(net: &Network, route: Option<&Route>, out: &mut impl Write) -> io::Result<u8> {
+     let Some(Route {
+         cost,
+         stops,
+@@ -188,7 +234,7 @@ fn write_route(net: &Network, route: Option<Route>, out: &mut impl Write) -> io:
+         return Ok(3);
+     };
+     write!(out, "route: ")?;
+-    write_stops(net, &stops, out)?;
++    write_stops(net, stops, out)?;
+     writeln!(out, "minutes: {}", cost.minutes)?;
+     writeln!(out, "links: {}", cost.links)?;
+     if net.timetabled {
+@@ -228,7 +274,7 @@ fn write_reach(
+     max_transfers: Option<u64>,
+     out: &mut impl Write,
+ ) -> io::Result<u8> {
+-    let stops = net.forward.len();
++    let stops = net.stop_count();
+     let avoided = vec![false; stops];
+     let mut reached = Vec::new();
+     // Only the minutes are reported, so links never matter.
+@@ -237,7 +283,7 @@ fn write_reach(
+         keep_fewer_transfers: max_transfers.is_some(),
+         ..Rules::forward(net.timetabled, max_transfers)
+     };
+-    let mut search = Search::new(&net.forward, &net.transfer, rules);
++    let mut search = Search::new(net.forward_view(&[]), rules);
+     search.run(from, start, &avoided, |stop, cost: Cost| {
+         let within = cost.minutes <= budget;
+         if within {
+@@ -280,90 +326,103 @@ fn parse_queries(net: &Network, data: &[u8], at: u64) -> Result<Vec<Query>, Fail
+         .collect()
+ }
+ 
+-/// Answers queries on a network with timetables, with one search for each
+-/// distinct pair of origin and start time.
+-fn answer_timed_queries(
+-    net: &Network,
+-    queries: &[Query],
+-    max_transfers: Option<u64>,
+-    avoided: &[bool],
+-) -> Vec<Option<Cost>> {
+-    let mut groups: HashMap<(Stop, u64), Vec<(Stop, usize)>> = HashMap::new();
+-    for (i, q) in queries.iter().enumerate() {
+-        groups.entry((q.from, q.start)).or_default().push((q.to, i));
+-    }
+-
+-    let mut answers = vec![None; queries.len()];
+-    let rules = Rules::forward(true, max_transfers);
+-    let mut search = Search::new(&net.forward, &net.transfer, rules);
+-    let mut wanted = vec![false; net.forward.len()];
+-    for ((from, start), group) in groups {
+-        let mut left = 0;
+-        for &(to, _) in &group {
+-            if !wanted[to] {
+-                wanted[to] = true;
+-                left += 1;
+-            }
+-        }
+-        search.run(from, start, avoided, |stop, _| {
+-            if wanted[stop] {
+-                wanted[stop] = false;
+-                left -= 1;
+-            }
+-            left > 0
+-        });
+-        for (to, i) in group {
+-            wanted[to] = false;
+-            answers[i] = search.cost(to);
+-        }
+-    }
+-    answers
++/// One search of a batch: where and when it starts, and the far end of the
++/// route if that stop is avoided, which changes what may be passed through.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct Group {
++    origin: Stop,
++    start: u64,
++    exempt: Option<Stop>,
+ }
+ 
+-/// Finds the cost of every query with one search per distinct origin, searching
+-/// backwards from the destinations instead when there are fewer of those.
++/// Finds the cost of every query with one search per distinct origin and start
++/// time. Without timetables a route costs the same in either direction, so the
++/// search goes backwards from the destinations when there are fewer of those.
+ fn answer_queries(
+     net: &Network,
+     queries: &[Query],
+     max_transfers: Option<u64>,
+-    avoided: &[bool],
++    avoided: &mut [bool],
++    vias: &[Stop],
+ ) -> Vec<Option<Cost>> {
+-    // For each search origin: the far end and position of each of its queries.
+-    let mut by_from: HashMap<Stop, Vec<(Stop, usize)>> = HashMap::new();
+-    let mut by_to: HashMap<Stop, Vec<(Stop, usize)>> = HashMap::new();
+-    for (i, &Query { from, to, .. }) in queries.iter().enumerate() {
+-        by_from.entry(from).or_default().push((to, i));
+-        by_to.entry(to).or_default().push((from, i));
++    // For each search: the far end and position of each of its queries. Only a
++    // route through via stops can usefully pass through its own ends.
++    let group = |backwards: bool| {
++        let mut groups: HashMap<Group, Vec<(Stop, usize)>> = HashMap::new();
++        for (i, q) in queries.iter().enumerate() {
++            let (origin, end) = if backwards {
++                (q.to, q.from)
++            } else {
++                (q.from, q.to)
++            };
++            let key = Group {
++                origin,
++                start: if net.timetabled { q.start } else { 0 },
++                exempt: (!vias.is_empty() && avoided[end]).then_some(end),
++            };
++            groups.entry(key).or_default().push((end, i));
++        }
++        groups
++    };
++    let mut groups = group(false);
++    let mut backwards = false;
++    if !net.timetabled {
++        let reversed = group(true);
++        if reversed.len() < groups.len() {
++            (groups, backwards) = (reversed, true);
++        }
+     }
+-    let (groups, graph) = if by_from.len() <= by_to.len() {
+-        (by_from, &net.forward)
++
++    let view = if backwards {
++        net.backward_view(vias)
+     } else {
+-        (by_to, &net.backward)
++        net.forward_view(vias)
++    };
++    let origin_node = |stop| {
++        if backwards {
++            view.last(stop)
++        } else {
++            view.first(stop)
++        }
++    };
++    let end_node = |stop| {
++        if backwards {
++            view.first(stop)
++        } else {
++            view.last(stop)
++        }
+     };
+ 
+     let mut answers = vec![None; queries.len()];
+-    // Without timetables a route costs the same in either direction.
+-    let rules = Rules::forward(false, max_transfers);
+-    let mut search = Search::new(graph, &net.transfer, rules);
+-    let mut wanted = vec![false; graph.len()];
+-    for (origin, group) in groups {
++    let rules = Rules::forward(net.timetabled, max_transfers);
++    let mut search = Search::new(view, rules);
++    let mut wanted = vec![false; view.len()];
++    for (key, group) in groups {
+         let mut left = 0;
+         for &(end, _) in &group {
+-            if !wanted[end] {
+-                wanted[end] = true;
++            let node = end_node(end);
++            if !wanted[node] {
++                wanted[node] = true;
+                 left += 1;
+             }
+         }
+-        search.run(origin, 0, avoided, |stop, _| {
+-            if wanted[stop] {
+-                wanted[stop] = false;
++        // Passing through the ends of a route is allowed.
++        let exempted = [Some(key.origin), key.exempt]
++            .map(|stop| stop.map(|s| (s, std::mem::replace(&mut avoided[s], false))));
++        search.run(origin_node(key.origin), key.start, avoided, |node, _| {
++            if wanted[node] {
++                wanted[node] = false;
+                 left -= 1;
+             }
+             left > 0
+         });
++        // In reverse, in case both are the same stop.
++        for (stop, was) in exempted.into_iter().rev().flatten() {
++            avoided[stop] = was;
++        }
+         for (end, i) in group {
+-            wanted[end] = false;
+-            answers[i] = search.cost(end);
++            wanted[end_node(end)] = false;
++            answers[i] = search.cost(end_node(end));
+         }
+     }
+     answers
+@@ -396,6 +455,7 @@ fn main() -> ExitCode {
+         Err(Failure::Usage) => (2, USAGE.to_string()),
+         Err(Failure::Input(message)) => (1, format!("error: {message}")),
+         Err(Failure::UnknownStop(id)) => (2, format!("error: unknown stop {id}")),
++        Err(Failure::ViaAvoided(id)) => (2, format!("error: via stop {id} is also avoided")),
+     };
+     // Nothing useful can be done if standard error is closed too.
+     let _ = writeln!(io::stderr(), "{message}");
+diff --git a/src/network.rs b/src/network.rs
+index 44b43e0..c4d6d61 100644
+--- a/src/network.rs
++++ b/src/network.rs
+@@ -147,6 +147,91 @@ impl Graph {
+     }
+ }
+ 
++/// A graph as a search sees it when the route has to pass through the via stops
++/// in order. It has one copy of every stop and state for each number of via
++/// stops already passed; a node is `stop + stops * passed`. Edges are made as
++/// they are asked for. Without via stops it is the graph itself.
++#[derive(Clone, Copy)]
++pub struct View<'a> {
++    graph: &'a Graph,
++    /// The transfer time of each stop.
++    transfer: &'a [u64],
++    vias: &'a [Stop],
++    /// Whether `graph` is the backward graph.
++    reversed: bool,
++}
++
++impl<'a> View<'a> {
++    pub fn len(&self) -> usize {
++        self.graph.len() * (self.vias.len() + 1)
++    }
++
++    pub fn state_count(&self) -> usize {
++        self.graph.state_count() * (self.vias.len() + 1)
++    }
++
++    /// The stop that a node is a copy of.
++    pub fn base(&self, node: usize) -> Stop {
++        node % self.graph.len()
++    }
++
++    pub fn transfer(&self, node: usize) -> u64 {
++        self.transfer[self.base(node)]
++    }
++
++    /// The node where a route starting at `stop` begins.
++    pub fn first(&self, stop: Stop) -> usize {
++        stop + self.graph.len() * usize::from(self.vias.first() == Some(&stop))
++    }
++
++    /// The node where a route ending at `stop` has to finish.
++    pub fn last(&self, stop: Stop) -> usize {
++        stop + self.graph.len() * self.vias.len()
++    }
++
++    pub fn state(&self, state: usize) -> (usize, Label) {
++        let states = self.graph.state_count();
++        let (stop, label) = self.graph.state(state % states);
++        (stop + self.graph.len() * (state / states), label)
++    }
++
++    pub fn find_state(&self, node: usize, label: Label) -> Option<usize> {
++        let passed = node / self.graph.len();
++        let state = self.graph.find_state(self.base(node), label)?;
++        Some(state + self.graph.state_count() * passed)
++    }
++
++    /// The edges from a node, only those with the label if one is given.
++    pub fn from(self, node: usize, label: Option<Label>) -> impl Iterator<Item = Edge> + 'a {
++        let stop = self.base(node);
++        let passed = node / self.graph.len();
++        let edges = match label {
++            Some(label) => self.graph.labelled_from(stop, label),
++            None => self.graph.from(stop),
++        };
++        edges.iter().flat_map(move |&edge| {
++            // The numbers of via stops passed that the far end of the edge can
++            // have. Going backwards there can be two, or none.
++            let (first, second) = if self.reversed {
++                let same = (self.vias.get(passed) != Some(&stop)).then_some(passed);
++                let fewer = passed.checked_sub(1).filter(|&i| self.vias[i] == stop);
++                (same, fewer)
++            } else {
++                let on = self.vias.get(passed) == Some(&edge.to);
++                (Some(passed + usize::from(on)), None)
++            };
++            [first, second]
++                .into_iter()
++                .flatten()
++                .map(move |passed| Edge {
++                    to: edge.to + self.graph.len() * passed,
++                    state: edge.state + self.graph.state_count() * passed,
++                    ..edge
++                })
++        })
++    }
++}
++
+ pub struct ParseError {
+     pub line: usize,
+     pub message: &'static str,
+@@ -369,6 +454,28 @@ impl Network {
+         })
+     }
+ 
++    pub fn forward_view<'a>(&'a self, vias: &'a [Stop]) -> View<'a> {
++        View {
++            graph: &self.forward,
++            transfer: &self.transfer,
++            vias,
++            reversed: false,
++        }
++    }
++
++    pub fn backward_view<'a>(&'a self, vias: &'a [Stop]) -> View<'a> {
++        View {
++            graph: &self.backward,
++            transfer: &self.transfer,
++            vias,
++            reversed: true,
++        }
++    }
++
++    pub fn stop_count(&self) -> usize {
++        self.ids.len()
++    }
++
+     pub fn find(&self, id: &[u8]) -> Option<Stop> {
+         self.by_id.get(std::str::from_utf8(id).ok()?).copied()
+     }
+diff --git a/src/route.rs b/src/route.rs
+index 15daa4f..30cb5db 100644
+--- a/src/route.rs
++++ b/src/route.rs
+@@ -7,7 +7,7 @@
+ 
+ use std::collections::{BTreeMap, HashMap};
+ 
+-use crate::network::{Edge, Label, Network, Stop};
++use crate::network::{Edge, Label, Network, Stop, View};
+ use crate::search::{Cost, Direction, Rules, Search};
+ 
+ pub struct Route {
+@@ -35,7 +35,9 @@ struct Partial {
+ /// What the walk has to achieve.
+ struct Target<'a> {
+     net: &'a Network,
+-    to: Stop,
++    view: View<'a>,
++    /// The node where the route ends.
++    to: usize,
+     start: u64,
+     arrival: u64,
+     transfers: u64,
+@@ -43,7 +45,8 @@ struct Target<'a> {
+     backward: Search<'a>,
+ }
+ 
+-/// The chosen route from `from` to `to`, starting at time `start`.
++/// The chosen route from `from` to `to` through the `vias` in order, starting at
++/// time `start`.
+ pub fn route(
+     net: &Network,
+     from: Stop,
+@@ -51,10 +54,19 @@ pub fn route(
+     start: u64,
+     max_transfers: Option<u64>,
+     avoided: &[bool],
++    vias: &[Stop],
+ ) -> Option<Route> {
++    // Avoiding FROM or TO has no effect, even in the middle of a route.
++    let mut avoided = avoided.to_vec();
++    avoided[from] = false;
++    avoided[to] = false;
++    let avoided = &avoided[..];
++
++    let view = net.forward_view(vias);
++    let (origin, to) = (view.first(from), view.last(to));
+     let rules = Rules::forward(net.timetabled, max_transfers);
+-    let mut forward = Search::new(&net.forward, &net.transfer, rules);
+-    forward.run(from, start, avoided, |stop, _| stop != to);
++    let mut forward = Search::new(view, rules);
++    forward.run(origin, start, avoided, |node, _| node != to);
+     let total = forward.cost(to)?;
+     let arrival = start + total.minutes;
+ 
+@@ -67,12 +79,13 @@ pub fn route(
+         max_links: total.links.saturating_sub(1),
+         ..rules
+     };
+-    let mut backward = Search::new(&net.backward, &net.transfer, rules);
++    let mut backward = Search::new(net.backward_view(vias), rules);
+     if total.links > 1 {
+         backward.run(to, 0, avoided, |_, _| true);
+     }
+     let target = Target {
+         net,
++        view,
+         to,
+         start,
+         arrival,
+@@ -81,9 +94,9 @@ pub fn route(
+         backward,
+     };
+ 
+-    let mut stops = vec![from];
++    let mut stops = vec![origin];
+     let mut steps: Vec<Vec<Partial>> = Vec::new();
+-    let mut here = from;
++    let mut here = origin;
+     for rest in (0..total.links).rev() {
+         let previous = steps.last().map(Vec::as_slice);
+         let (next, partials) = target.step(previous, rest, here)?;
+@@ -105,12 +118,12 @@ pub fn route(
+         .windows(2)
+         .zip(stops.iter().skip(1))
+         .filter(|(pair, _)| pair[0] != pair[1])
+-        .map(|(_, &stop)| net.transfer[stop])
++        .map(|(_, &node)| view.transfer(node))
+         .sum();
+     Some(Route {
+         cost: total,
+         waiting: total.minutes - riding - changing,
+-        stops,
++        stops: stops.into_iter().map(|node| view.base(node)).collect(),
+         labels,
+     })
+ }
+@@ -125,7 +138,8 @@ impl Target<'_> {
+         rest: u64,
+         here: Stop,
+     ) -> Option<(Stop, Vec<Partial>)> {
+-        let net = self.net;
++        let (net, view) = (self.net, self.view);
++        let id = |node| net.id(view.base(node));
+ 
+         // Lookups that avoid comparing every link with every labelling. A link
+         // with the same label as a labelling continues it. For a change of
+@@ -150,8 +164,7 @@ impl Target<'_> {
+         let mut next: Option<Stop> = None;
+         let mut found: BTreeMap<(usize, Label), (u64, u64, u64)> = BTreeMap::new();
+         let mut extend = |edge: &Edge, index: usize, ready: u64, transfers: u64| {
+-            if transfers > self.transfers || next.is_some_and(|stop| net.id(stop) < net.id(edge.to))
+-            {
++            if transfers > self.transfers || next.is_some_and(|node| id(node) < id(edge.to)) {
+                 return;
+             }
+             let time = edge.timetable.next(ready).saturating_add(edge.minutes);
+@@ -174,8 +187,8 @@ impl Target<'_> {
+             *best = link.min(*best);
+         };
+ 
+-        for edge in net.forward.from(here) {
+-            if edge.to != self.to && self.avoided[edge.to] {
++        for edge in &view.from(here, None).collect::<Vec<_>>() {
++            if self.avoided[view.base(edge.to)] {
+                 continue;
+             }
+             let Some(previous) = previous else {
+@@ -188,7 +201,7 @@ impl Target<'_> {
+             for &i in &changers {
+                 let p = &previous[i];
+                 if p.label != edge.label {
+-                    let ready = p.time.saturating_add(net.transfer[here]);
++                    let ready = p.time.saturating_add(view.transfer(here));
+                     extend(edge, i, ready, p.transfers + 1);
+                 }
+             }
+diff --git a/src/search.rs b/src/search.rs
+index eb9515b..7ad5f8c 100644
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -18,7 +18,7 @@
+ use std::cmp::Reverse;
+ use std::collections::BinaryHeap;
+ 
+-use crate::network::{Edge, Graph, Label, Stop};
++use crate::network::{Label, Stop, View};
+ 
+ /// Time, then transfers, then links: the derived ordering is the tie-break.
+ #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+@@ -41,6 +41,9 @@ pub enum Direction {
+     /// Over the backward graph. The time counts back from `deadline`, and no
+     /// link is left before `start`.
+     Backward { deadline: u64, start: u64 },
++    /// Over the backward graph, ignoring timetables: the cost from a stop to
++    /// the origin. Without `minutes`, only transfers and links are counted.
++    Static { minutes: bool },
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -70,10 +73,8 @@ impl Rules {
+ /// Working storage, reused between searches so that a search which visits few
+ /// stops costs little even in a large network.
+ pub struct Search<'a> {
+-    graph: &'a Graph,
+-    /// The transfer time of each stop.
+-    transfer: &'a [u64],
+-    rules: Rules,
++    graph: View<'a>,
++    pub rules: Rules,
+     /// The settled arrivals of each state, in the order they were settled.
+     settled: Vec<Vec<Cost>>,
+     /// The smallest arrival queued for each state.
+@@ -84,16 +85,21 @@ pub struct Search<'a> {
+     stop_cost: Vec<Cost>,
+     touched_states: Vec<usize>,
+     touched_stops: Vec<Stop>,
+-    heap: BinaryHeap<Reverse<(Cost, usize)>>,
++    /// Every settled arrival: its node, the label it came on, and the index
++    /// here of the arrival before it.
++    trail: Vec<(Stop, Label, usize)>,
++    heap: BinaryHeap<Reverse<(Cost, usize, usize)>>,
+ }
+ 
++/// The `trail` index standing for the origin.
++const ORIGIN: usize = usize::MAX;
++
+ impl<'a> Search<'a> {
+-    pub fn new(graph: &'a Graph, transfer: &'a [u64], rules: Rules) -> Self {
++    pub fn new(graph: View<'a>, rules: Rules) -> Self {
+         let states = graph.state_count();
+         let stops = graph.len();
+         Search {
+             graph,
+-            transfer,
+             rules,
+             settled: vec![Vec::new(); states],
+             queued: vec![UNREACHED; states],
+@@ -101,6 +107,7 @@ impl<'a> Search<'a> {
+             stop_cost: vec![UNREACHED; stops],
+             touched_states: Vec::new(),
+             touched_stops: Vec::new(),
++            trail: Vec::new(),
+             heap: BinaryHeap::new(),
+         }
+     }
+@@ -110,6 +117,29 @@ impl<'a> Search<'a> {
+         Some(self.stop_cost[stop]).filter(|&c| c != UNREACHED)
+     }
+ 
++    pub fn graph(&self) -> View<'a> {
++        self.graph
++    }
++
++    /// The best cost of a state found by the last run.
++    pub fn state_cost(&self, state: usize) -> Option<Cost> {
++        self.settled[state].first().copied()
++    }
++
++    /// After a run that `settled` ended: the node and label at the end of each
++    /// link of the best route to the node it was last called with.
++    pub fn path(&self) -> Vec<(Stop, Label)> {
++        let mut path = Vec::new();
++        let mut at = self.trail.len().checked_sub(1).unwrap_or(ORIGIN);
++        while at != ORIGIN {
++            let (node, label, previous) = self.trail[at];
++            path.push((node, label));
++            at = previous;
++        }
++        path.reverse();
++        path
++    }
++
+     /// Searches from `origin` at time `start`, never passing through an avoided
+     /// stop.
+     ///
+@@ -121,6 +151,19 @@ impl<'a> Search<'a> {
+         origin: Stop,
+         start: u64,
+         avoided: &[bool],
++        settled: impl FnMut(Stop, Cost) -> bool,
++    ) {
++        self.run_on(origin, start, None, avoided, settled);
++    }
++
++    /// Like `run`, for a route that has arrived at `origin` on `arrived`, so
++    /// that a different first label is a transfer.
++    pub fn run_on(
++        &mut self,
++        origin: Stop,
++        start: u64,
++        arrived: Option<Label>,
++        avoided: &[bool],
+         mut settled: impl FnMut(Stop, Cost) -> bool,
+     ) {
+         for state in self.touched_states.drain(..) {
+@@ -132,6 +175,7 @@ impl<'a> Search<'a> {
+             self.stop_cost[stop] = UNREACHED;
+         }
+         self.heap.clear();
++        self.trail.clear();
+ 
+         let graph = self.graph;
+         let none = Cost {
+@@ -148,14 +192,16 @@ impl<'a> Search<'a> {
+             minutes: start,
+             ..none
+         };
+-        self.relax(origin, begin, None, graph.from(origin));
++        self.relax(origin, begin, arrived, None, ORIGIN);
+ 
+-        while let Some(Reverse((cost, state))) = self.heap.pop() {
++        while let Some(Reverse((cost, state, previous))) = self.heap.pop() {
+             if self.covered(&self.settled[state], cost) {
+                 continue;
+             }
+             self.settled[state].push(cost);
+             let (stop, label) = graph.state(state);
++            let here = self.trail.len();
++            self.trail.push((stop, label, previous));
+             // The origin is already settled, and no best route returns to it.
+             if stop == origin {
+                 continue;
+@@ -171,20 +217,20 @@ impl<'a> Search<'a> {
+                     return;
+                 }
+             }
+-            if avoided[stop] {
++            if avoided[graph.base(stop)] {
+                 continue;
+             }
+             // Changing label is only worth it again if no earlier arrival that
+             // did so covers this one. A covered arrival is only useful for
+             // carrying on with its own label. This keeps the work near-linear
+             // in the number of links, however many lines meet at a stop.
+-            let edges = if self.covered(&self.changers[stop], cost) {
+-                graph.labelled_from(stop, label)
++            let only = if self.covered(&self.changers[stop], cost) {
++                Some(label)
+             } else {
+                 self.changers[stop].push(cost);
+-                graph.from(stop)
++                None
+             };
+-            self.relax(stop, cost, Some(label), edges);
++            self.relax(stop, cost, Some(label), only, here);
+         }
+     }
+ 
+@@ -199,10 +245,17 @@ impl<'a> Search<'a> {
+             && (!self.rules.keep_fewer_links || earlier.links <= cost.links)
+     }
+ 
+-    fn relax(&mut self, stop: Stop, cost: Cost, arrived: Option<Label>, edges: &[Edge]) {
+-        for edge in edges {
++    fn relax(
++        &mut self,
++        stop: Stop,
++        cost: Cost,
++        arrived: Option<Label>,
++        only: Option<Label>,
++        previous: usize,
++    ) {
++        for edge in self.graph.from(stop, only) {
+             let change = arrived.is_some_and(|label| label != edge.label);
+-            let penalty = if change { self.transfer[stop] } else { 0 };
++            let penalty = if change { self.graph.transfer(stop) } else { 0 };
+             let transfers = cost.transfers + u64::from(change);
+             let links = cost.links + 1;
+             if transfers > self.rules.max_transfers || links > self.rules.max_links {
+@@ -224,6 +277,11 @@ impl<'a> Search<'a> {
+                     };
+                     deadline - departure
+                 }
++                Direction::Static { minutes: true } => cost
++                    .minutes
++                    .saturating_add(penalty)
++                    .saturating_add(edge.minutes),
++                Direction::Static { minutes: false } => 0,
+             };
+             let next = Cost {
+                 minutes: time,
+@@ -240,7 +298,7 @@ impl<'a> Search<'a> {
+                 self.touched_states.push(edge.state);
+             }
+             self.queued[edge.state] = queued.min(next);
+-            self.heap.push(Reverse((next, edge.state)));
++            self.heap.push(Reverse((next, edge.state, previous)));
+         }
+     }
+ 
+@@ -266,7 +324,7 @@ impl<'a> Search<'a> {
+         let change = self.changers[stop]
+             .iter()
+             .find(|c| c.links <= links && c.transfers < transfers)
+-            .and_then(|c| (deadline - c.minutes).checked_sub(self.transfer[stop]));
++            .and_then(|c| (deadline - c.minutes).checked_sub(self.graph.transfer(stop)));
+         stay.max(change)
+     }
+ }
+diff --git a/tests/cli.rs b/tests/cli.rs
+index 4013e39..9b804a0 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -271,3 +271,52 @@ fn a_route_may_return_to_a_stop_to_change_there() {
+     ];
+     assert_eq!(result.1.lines().collect::<Vec<_>>(), expected);
+ }
++
++#[test]
++fn via_counts_one_position_per_option() {
++    let network = b"stop a\nstop b\nboth a b 1\n";
++    let args = ["route", "n", "a", "a", "--via", "a", "--via", "a"];
++    let (code, out, _) = run("via-twice", network, "", &args);
++    assert_eq!(code, 0);
++    assert_eq!(out, "route: a -> b -> a\nminutes: 2\nlinks: 2\n");
++}
++
++#[test]
++fn via_routes_may_pass_through_their_avoided_ends() {
++    let network = b"stop a\nstop b\nstop c\nboth a b 1\nboth a c 1\n";
++    let args = ["batch", "n", "q", "--via", "c", "--avoid", "a"];
++    let (code, out, _) = run("via-ends", network, "a b\nb a\n", &args);
++    assert_eq!((code, out.as_str()), (0, "a b 3 3 0\nb a 3 3 0\n"));
++}
++
++#[test]
++fn alternatives_keep_to_the_transfer_limit() {
++    let network = b"transfer 4\nstop a\nstop b\nstop c\nlink a c 9 y\nlink a b 1 x\nlink b c 1 z\n";
++    let args = [
++        "route",
++        "n",
++        "a",
++        "c",
++        "--alternatives",
++        "5",
++        "--max-transfers",
++        "1",
++    ];
++    let (code, out, _) = run("alt-limit", network, "", &args);
++    assert_eq!(code, 0);
++    assert_eq!(out.matches("route: ").count(), 2, "{out}");
++}
++
++#[test]
++fn via_and_alternatives_argument_errors() {
++    let cases: [&[&str]; 5] = [
++        &["route", "n", "a", "a", "--alternatives", "0"],
++        &["route", "n", "a", "a", "--alternatives", "101"],
++        &["batch", "n", "q", "--alternatives", "1"],
++        &["reach", "n", "a", "1", "--via", "a"],
++        &["route", "n", "a", "a", "--via"],
++    ];
++    for args in cases {
++        fails(run("new-usage", b"stop a\n", "", args), 2, "usage: ");
++    }
++}

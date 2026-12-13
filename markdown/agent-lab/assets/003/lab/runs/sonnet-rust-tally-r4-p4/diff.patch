@@ -1,0 +1,645 @@
+ src/journal.rs    | 180 +++++++++++++++++++++++++++++++++++++++++++++---------
+ src/main.rs       |  24 ++++++--
+ src/report.rs     |  11 +++-
+ src/source.rs     | 115 ++++++++++++++++++++++++++++++++++
+ tests/examples.py |   4 +-
+ tests/includes.py | 118 +++++++++++++++++++++++++++++++++++
+ 6 files changed, 417 insertions(+), 35 deletions(-)
+
+diff --git a/src/journal.rs b/src/journal.rs
+index ccbb1b8..2e15967 100644
+--- a/src/journal.rs
++++ b/src/journal.rs
+@@ -1,6 +1,10 @@
+ //! Parsing and validation of a journal.
+ 
+ use std::collections::{BTreeMap, HashMap, HashSet};
++use std::path::{Path, PathBuf};
++use std::str::SplitInclusive;
++
++use crate::source::{self, FileId, Location};
+ 
+ /// The largest magnitude, in minor units, that the limits allow.
+ const LIMIT: i128 = i64::MAX as i128;
+@@ -14,6 +18,8 @@ pub type Metadata<'a> = HashMap<&'a str, &'a str>;
+ 
+ #[derive(Debug)]
+ pub struct Error {
++    /// The included file holding the line, or `None` for FILE itself.
++    pub path: Option<PathBuf>,
+     pub line: usize,
+     pub message: &'static str,
+ }
+@@ -34,7 +40,18 @@ pub struct Transaction<'a> {
+     pub metadata: Metadata<'a>,
+ }
+ 
++/// A file that was read, once however often it was included.
++pub struct Source<'a> {
++    /// Its path as shown, the one it was first read under.
++    pub path: PathBuf,
++    /// The number of transactions read from it, over all the times it was read.
++    pub transactions: usize,
++    text: &'a str,
++}
++
+ pub struct Journal<'a> {
++    /// In the order each was first read, FILE first.
++    pub files: Vec<Source<'a>>,
+     pub transactions: Vec<Transaction<'a>>,
+     declared: HashMap<Code<'a>, u32>,
+ }
+@@ -135,40 +152,130 @@ struct Parser<'a> {
+     transactions: Vec<Transaction<'a>>,
+ }
+ 
+-/// Splits into lines at LF, dropping a CR only when it directly precedes the LF.
+-fn lines(text: &str) -> impl Iterator<Item = &str> {
+-    text.split_inclusive('\n')
+-        .map(|line| match line.strip_suffix('\n') {
+-            Some(body) => body.strip_suffix('\r').unwrap_or(body),
+-            None => line,
+-        })
++/// A file whose lines are being read.
++struct Reading<'a> {
++    /// Its index in the journal's files.
++    file: usize,
++    id: Option<FileId>,
++    location: Location,
++    lines: SplitInclusive<'a, char>,
++    number: usize,
++}
++
++impl<'a> Reading<'a> {
++    fn new(file: usize, id: Option<FileId>, location: Location, text: &'a str) -> Self {
++        Reading {
++            file,
++            id,
++            location,
++            lines: text.split_inclusive('\n'),
++            number: 0,
++        }
++    }
++
++    /// The next line and its number.
++    fn next_line(&mut self) -> Option<(usize, &'a str)> {
++        let line = self.lines.next()?;
++        self.number += 1;
++        Some((self.number, without_ending(line)))
++    }
++}
++
++/// Drops the LF that ends a line, and a CR only when it directly precedes it.
++fn without_ending(line: &str) -> &str {
++    match line.strip_suffix('\n') {
++        Some(body) => body.strip_suffix('\r').unwrap_or(body),
++        None => line,
++    }
+ }
+ 
+ fn words(text: &str) -> impl Iterator<Item = &str> {
+     text.split(' ').filter(|word| !word.is_empty())
+ }
+ 
+-pub fn parse(text: &str) -> Result<Journal<'_>, Error> {
++/// Parses `text`, the content of the file at `path`, and all that it includes.
++pub fn parse<'a>(path: &Path, text: &'a str) -> Result<Journal<'a>, Error> {
+     let mut parser = Parser::default();
+-    for (index, line) in lines(text).enumerate() {
+-        parser.line(index + 1, line)?;
++    let location = Location::of_main(path);
++    let mut files = vec![Source {
++        path: location.shown().to_path_buf(),
++        transactions: 0,
++        text,
++    }];
++    let id = source::identify(path).ok();
++    // The index in `files` of each file read so far.
++    let mut known: HashMap<FileId, usize> = id.into_iter().map(|id| (id, 0)).collect();
++    let root = source::root_of(path);
++    // FILE, then each file included by the one before it. Kept here rather than
++    // on the call stack, so that no depth of inclusion can overflow it.
++    let mut stack = vec![Reading::new(0, id, location, text)];
++
++    while let Some(reading) = stack.last_mut() {
++        let file = reading.file;
++        let next = reading.next_line();
++        let fail_here = |files: &[Source], line, message| Error {
++            path: (file != 0).then(|| files[file].path.clone()),
++            line,
++            message,
++        };
++        let before = parser.transactions.len();
++        // A transaction never spans files, so one that ends here began here.
++        let step = match next {
++            Some((number, line)) => parser.line(number, line),
++            None => parser.finish().map(|()| None),
++        };
++        let include = step.map_err(|e| fail_here(&files, e.line, e.message))?;
++        files[file].transactions += parser.transactions.len() - before;
++
++        let Some((number, _)) = next else {
++            stack.pop();
++            continue;
++        };
++        let Some(included) = include else {
++            continue;
++        };
++        let (target, location) = reading.location.include(included, &root);
++        let unreadable = || fail_here(&files, number, "cannot read the included file");
++        let id = source::identify(&target).map_err(|_| unreadable())?;
++        if stack.iter().any(|reading| reading.id == Some(id)) {
++            let message = "the included file is already being read";
++            return Err(fail_here(&files, number, message));
++        }
++        let index = match known.get(&id) {
++            Some(&index) => index,
++            None => {
++                let text = std::fs::read_to_string(&target).map_err(|_| unreadable())?;
++                files.push(Source {
++                    path: location.shown().to_path_buf(),
++                    transactions: 0,
++                    // Lasts as long as the program; each file is kept only once.
++                    text: text.leak(),
++                });
++                known.insert(id, files.len() - 1);
++                files.len() - 1
++            }
++        };
++        stack.push(Reading::new(index, Some(id), location, files[index].text));
+     }
+-    parser.finish()?;
++
+     Ok(Journal {
++        files,
+         transactions: parser.transactions,
+         declared: parser.declared,
+     })
+ }
+ 
+ impl<'a> Parser<'a> {
+-    fn line(&mut self, number: usize, line: &'a str) -> Result<(), Error> {
++    /// Reads one line. For an `include` directive, returns its PATH.
++    fn line(&mut self, number: usize, line: &'a str) -> Result<Option<&'a str>, Error> {
+         let fail = |message| Error {
++            path: None,
+             line: number,
+             message,
+         };
+         let content = line.trim_start_matches(' ');
+         if content.is_empty() || content.starts_with(['#', ';']) {
+-            return Ok(());
++            return Ok(None);
+         }
+         if line.starts_with(' ') {
+             if line.len() - content.len() < 2 {
+@@ -187,23 +294,32 @@ impl<'a> Parser<'a> {
+                 open.postings.push(posting);
+             }
+             self.open = Some(open);
+-            return Ok(());
++            return Ok(None);
+         }
+         // A directive or a header ends the transaction before being checked itself.
+         self.finish()?;
+-        if line == "currency" || line.starts_with("currency ") {
+-            self.directive(line).map_err(fail)
+-        } else {
+-            let (date, description) = header(line).map_err(fail)?;
+-            self.open = Some(Open {
+-                line: number,
+-                date,
+-                description,
+-                postings: Vec::new(),
+-                metadata: Metadata::new(),
+-            });
+-            Ok(())
++        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
++        match word {
++            "currency" => self.directive(line).map_err(fail)?,
++            "include" => {
++                let path = rest.trim_matches(' ');
++                if path.is_empty() {
++                    return Err(fail("expected `include PATH`"));
++                }
++                return Ok(Some(path));
++            }
++            _ => {
++                let (date, description) = header(line).map_err(fail)?;
++                self.open = Some(Open {
++                    line: number,
++                    date,
++                    description,
++                    postings: Vec::new(),
++                    metadata: Metadata::new(),
++                });
++            }
+         }
++        Ok(None)
+     }
+ 
+     fn directive(&mut self, line: &'a str) -> Result<(), &'static str> {
+@@ -321,6 +437,7 @@ impl<'a> Parser<'a> {
+             return Ok(());
+         };
+         let fail = |message| Error {
++            path: None,
+             line: open.line,
+             message,
+         };
+@@ -368,6 +485,7 @@ impl<'a> Parser<'a> {
+                 None => inferred.unwrap_or_default(),
+             };
+             let fail = |message| Error {
++                path: None,
+                 line: pending.line,
+                 message,
+             };
+@@ -411,6 +529,7 @@ impl<'a> Parser<'a> {
+                     let before = self.own_balance(pending.account, target.code)
+                         + earlier.get(&key).copied().unwrap_or(0);
+                     let amount = in_range(target.amount - before).map_err(|message| Error {
++                        path: None,
+                         line: pending.line,
+                         message,
+                     })?;
+@@ -576,8 +695,13 @@ fn is_date(text: &str) -> bool {
+ mod tests {
+     use super::*;
+ 
++    fn parse_text(text: &str) -> Result<Journal<'_>, Error> {
++        // No such file: these journals include nothing.
++        parse(Path::new("no-such-journal"), text)
++    }
++
+     fn error_line(text: &str) -> Option<usize> {
+-        parse(text).err().map(|e| e.line)
++        parse_text(text).err().map(|e| e.line)
+     }
+ 
+     #[test]
+@@ -646,7 +770,7 @@ mod tests {
+     #[test]
+     fn metadata() {
+         let text = "2026-01-01 a\n  k: t \n# c\n  a  1 EUR\n\n      k:  p  q  \n  b\n";
+-        let journal = parse(text).ok().unwrap();
++        let journal = parse_text(text).ok().unwrap();
+         let transaction = &journal.transactions[0];
+         assert_eq!(transaction.metadata.get("k"), Some(&"t"));
+         assert_eq!(transaction.postings[0].metadata.get("k"), Some(&"p  q"));
+diff --git a/src/main.rs b/src/main.rs
+index 6a71e1f..8db1cc8 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,8 +1,10 @@
+ mod journal;
+ mod report;
++mod source;
+ 
+ use std::ffi::OsString;
+ use std::io::{self, Write};
++use std::path::Path;
+ use std::process::ExitCode;
+ 
+ use report::Filter;
+@@ -10,10 +12,12 @@ use report::Filter;
+ const USAGE: &str = "usage: tally check FILE
+        tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT]
+        tally register FILE ACCOUNT [--where FILTER]...
+-       tally meta FILE KEY [--where FILTER]... [ACCOUNT]";
++       tally meta FILE KEY [--where FILTER]... [ACCOUNT]
++       tally files FILE";
+ 
+ enum Command {
+     Check,
++    Files,
+     Balance {
+         account: Option<String>,
+         filters: Vec<Filter>,
+@@ -44,8 +48,14 @@ fn command_line(args: &[OsString]) -> Option<(Command, &OsString)> {
+         return None;
+     };
+     let name = name.to_str()?;
+-    if name == "check" {
+-        return rest.is_empty().then_some((Command::Check, file));
++    // These two take nothing after FILE.
++    let bare = match name {
++        "check" => Some(Command::Check),
++        "files" => Some(Command::Files),
++        _ => None,
++    };
++    if let Some(command) = bare {
++        return rest.is_empty().then_some((command, file));
+     }
+     let Arguments {
+         depth,
+@@ -116,10 +126,13 @@ fn main() -> ExitCode {
+             return ExitCode::from(2);
+         }
+     };
+-    let journal = match journal::parse(&text) {
++    let journal = match journal::parse(Path::new(file), &text) {
+         Ok(journal) => journal,
+         Err(error) => {
+-            eprintln!("error: line {}: {}", error.line, error.message);
++            let path = error
++                .path
++                .map_or(String::new(), |path| format!("{}: ", path.display()));
++            eprintln!("error: {path}line {}: {}", error.line, error.message);
+             return ExitCode::from(1);
+         }
+     };
+@@ -127,6 +140,7 @@ fn main() -> ExitCode {
+     let mut out = io::BufWriter::new(io::stdout().lock());
+     let written = match command {
+         Command::Check => report::check(&mut out, &journal),
++        Command::Files => report::files(&mut out, &journal),
+         Command::Balance {
+             account,
+             filters,
+diff --git a/src/report.rs b/src/report.rs
+index 80dfddd..d9ab371 100644
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -1,4 +1,4 @@
+-//! The `check`, `balance`, `register` and `meta` reports.
++//! The `check`, `balance`, `register`, `meta` and `files` reports.
+ 
+ use std::collections::BTreeMap;
+ use std::io::{self, Write};
+@@ -12,6 +12,15 @@ pub fn check(out: &mut impl Write, journal: &Journal) -> io::Result<()> {
+     }
+ }
+ 
++pub fn files(out: &mut impl Write, journal: &Journal) -> io::Result<()> {
++    for file in &journal.files {
++        // The bytes as they are, in case the name of FILE is not UTF-8.
++        out.write_all(file.path.as_os_str().as_encoded_bytes())?;
++        writeln!(out, "  {}", file.transactions)?;
++    }
++    Ok(())
++}
++
+ fn matches(account: &str, filter: &str) -> bool {
+     account
+         .strip_prefix(filter)
+diff --git a/src/source.rs b/src/source.rs
+new file mode 100644
+index 0000000..0538b0d
+--- /dev/null
++++ b/src/source.rs
+@@ -0,0 +1,115 @@
++//! The files of a journal: how an `include` PATH is found, shown and identified.
++
++use std::fs;
++use std::io;
++use std::os::unix::fs::MetadataExt;
++use std::path::{Component, Path, PathBuf};
++
++/// What makes two paths name the same file: its device and inode.
++pub type FileId = (u64, u64);
++
++pub fn identify(path: &Path) -> io::Result<FileId> {
++    let metadata = fs::metadata(path)?;
++    Ok((metadata.dev(), metadata.ino()))
++}
++
++/// Where a file being read is, as far as the `include` lines in it care.
++pub struct Location {
++    /// The directory to open its relative paths from.
++    directory: PathBuf,
++    /// Its path as shown: relative to the directory of FILE.
++    shown: PathBuf,
++}
++
++impl Location {
++    /// The location of FILE itself, shown as its bare file name.
++    pub fn of_main(path: &Path) -> Location {
++        Location {
++            directory: directory_of(path),
++            shown: path.file_name().map_or(path, Path::new).to_path_buf(),
++        }
++    }
++
++    pub fn shown(&self) -> &Path {
++        &self.shown
++    }
++
++    /// The path to open for `include PATH` in this file, and the location of
++    /// what it names. `root` is the absolute directory of FILE.
++    pub fn include(&self, path: &str, root: &Path) -> (PathBuf, Location) {
++        let target = self.directory.join(path);
++        let parent = self.shown.parent().unwrap_or(Path::new(""));
++        let mut shown = normalize(&parent.join(path));
++        if shown.is_absolute() && root.is_absolute() {
++            shown = relative(&shown, root);
++        }
++        let location = Location {
++            directory: directory_of(&target),
++            shown,
++        };
++        (target, location)
++    }
++}
++
++/// The absolute directory of FILE, which absolute include paths are shown from.
++pub fn root_of(path: &Path) -> PathBuf {
++    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
++    normalize(absolute.parent().unwrap_or(&absolute))
++}
++
++/// The directory holding `path`. It is resolved where possible, so that the
++/// paths built on it do not grow with every level of inclusion.
++fn directory_of(path: &Path) -> PathBuf {
++    let parent = match path.parent() {
++        Some(parent) if !parent.as_os_str().is_empty() => parent,
++        _ => Path::new("."),
++    };
++    fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
++}
++
++/// Removes `.` segments and every `NAME/..` pair, going by the text alone.
++fn normalize(path: &Path) -> PathBuf {
++    let mut kept: Vec<Component> = Vec::new();
++    for component in path.components() {
++        match (component, kept.last()) {
++            (Component::CurDir, _) => {}
++            (Component::ParentDir, Some(Component::Normal(_))) => {
++                kept.pop();
++            }
++            // The root is its own parent.
++            (Component::ParentDir, Some(Component::RootDir)) => {}
++            _ => kept.push(component),
++        }
++    }
++    kept.iter().collect()
++}
++
++/// The way from the directory `base` to `path`, both absolute and normalized.
++fn relative(path: &Path, base: &Path) -> PathBuf {
++    let shared = path
++        .components()
++        .zip(base.components())
++        .take_while(|(a, b)| a == b)
++        .count();
++    let up = base.components().skip(shared).map(|_| Component::ParentDir);
++    up.chain(path.components().skip(shared)).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn shown_paths() {
++        let normal = |path: &str| normalize(Path::new(path));
++        assert_eq!(normal("sub/../x.journal"), Path::new("x.journal"));
++        assert_eq!(normal("./a//./b"), Path::new("a/b"));
++        assert_eq!(normal("a/b/../../../c"), Path::new("../c"));
++        assert_eq!(normal("../../c"), Path::new("../../c"));
++        assert_eq!(normal("/../c"), Path::new("/c"));
++        let from = |path: &str| relative(Path::new(path), Path::new("/a/b"));
++        assert_eq!(from("/a/b/c/d"), Path::new("c/d"));
++        assert_eq!(from("/a/x"), Path::new("../x"));
++        assert_eq!(from("/x"), Path::new("../../x"));
++    }
++}
+diff --git a/tests/examples.py b/tests/examples.py
+index 54f9a9d..3e96862 100644
+--- a/tests/examples.py
++++ b/tests/examples.py
+@@ -15,7 +15,9 @@ for path in cases:
+     case = json.loads(path.read_text(encoding="utf-8"))
+     with tempfile.TemporaryDirectory() as directory:
+         for name, content in case["files"].items():
+-            pathlib.Path(directory, name).write_bytes(content.encode())
++            target = pathlib.Path(directory, name)
++            target.parent.mkdir(parents=True, exist_ok=True)
++            target.write_bytes(content.encode())
+         run = subprocess.run(
+             [binary, *case["args"]],
+             cwd=directory,
+diff --git a/tests/includes.py b/tests/includes.py
+new file mode 100644
+index 0000000..766155a
+--- /dev/null
++++ b/tests/includes.py
+@@ -0,0 +1,118 @@
++#!/usr/bin/env python3
++"""End-to-end cases for `include` and `files` against target/release/tally."""
++
++import os
++import pathlib
++import subprocess
++import sys
++import tempfile
++
++binary = pathlib.Path(__file__).resolve().parent.parent / "target/release/tally"
++TX = "2026-01-01 t\n  a  1 EUR\n  b\n"
++
++failed = 0
++count = 0
++
++
++def check(label, files, args, code, stdout="", stderr="", links=(), cwd="."):
++    """`{dir}` in a file or argument stands for the temporary directory."""
++    global failed, count
++    count += 1
++    with tempfile.TemporaryDirectory() as directory:
++        directory = os.path.realpath(directory)
++        for name, content in files.items():
++            target = pathlib.Path(directory, name)
++            target.parent.mkdir(parents=True, exist_ok=True)
++            target.write_text(content.replace("{dir}", directory))
++        for name, to in links:
++            os.symlink(to, pathlib.Path(directory, name))
++        run = subprocess.run(
++            [binary, *(a.replace("{dir}", directory) for a in args)],
++            cwd=pathlib.Path(directory, cwd),
++            capture_output=True,
++            timeout=30,
++        )
++    ok = (
++        run.returncode == code
++        and run.stdout.decode() == stdout
++        and run.stderr.decode().startswith(stderr)
++        and (stderr != "" or run.stderr == b"")
++    )
++    if not ok:
++        failed += 1
++        print("FAIL", label, run.returncode, run.stdout, run.stderr)
++
++
++main = lambda text, **more: {"m": text, **more}
++
++# The directive itself.
++for text in ["include\n", "include    \n", "include nothere\n", "include .\n"]:
++    check(text, main(text), ["check", "m"], 1, stderr="error: line 1: ")
++check("spaces", {"m": "include    a b   \n", "a b": TX}, ["files", "m"], 0, "m  0\na b  1\n")
++check("tab is not a space", {"m": "include\ta\n", "a": TX}, ["check", "m"], 1, stderr="error: line 1: ")
++check("indented", main("  include m\n"), ["check", "m"], 1, stderr="error: line 1: ")
++check("not utf-8", {"m": "include a\n"}, ["check", "m"], 1, stderr="error: line 1: ",
++      links=[("a", "/bin/true")])
++
++# Transactions and lines.
++check("ends transaction", {"m": TX + "include a\n  c\n", "a": ""}, ["check", "m"], 1,
++      stderr="error: line 5: ")
++check("previous checked first", main("2026-01-01 t\n  a  1 EUR\ninclude nothere\n"),
++      ["check", "m"], 1, stderr="error: line 1: ")
++check("no spanning in", {"m": "2026-01-01 t\n  a  1 EUR\n  b\ninclude a\n", "a": "  c\n"},
++      ["check", "m"], 1, stderr="error: a: line 1: ")
++check("end of file ends it", {"m": "include a\n", "a": "\n2026-01-01 t\n  a  1 EUR"},
++      ["check", "m"], 1, stderr="error: a: line 2: ")
++check("assertion in include", {"m": TX + "include a\n", "a": TX.replace("1 EUR", "1 EUR = 1 EUR")},
++      ["check", "m"], 1, stderr="error: a: line 2: ")
++check("main after include", {"m": "include a\nbad\n", "a": TX}, ["check", "m"], 1,
++      stderr="error: line 2: ")
++
++# Currencies count across files.
++check("declared late", {"m": TX + "include a\n", "a": "currency EUR 3\n"}, ["check", "m"], 1,
++      stderr="error: a: line 1: ")
++check("declared twice", {"m": "include a\ninclude a\n", "a": "currency JPY 0\n"}, ["check", "m"], 1,
++      stderr="error: a: line 1: ")
++
++# Identity and cycles.
++check("self", main("include ./m\n"), ["check", "m"], 1, stderr="error: line 1: ")
++check("self by symlink", main("include l\n"), ["check", "m"], 1, stderr="error: line 1: ",
++      links=[("l", "m")])
++check("indirect", {"m": "include a\n", "a": "\ninclude b\n", "b": "include a\n"},
++      ["check", "m"], 1, stderr="error: b: line 1: ")
++check("twice", {"m": "include d/a\ninclude ./d/../d/a\ninclude l\n", "d/a": TX},
++      ["files", "m"], 0, "m  0\nd/a  3\n", links=[("l", "d/a")])
++check("first path kept in errors",
++      {"m": "include a\ninclude l\n", "a": "currency JPY 0\n"}, ["check", "m"], 1,
++      stderr="error: a: line 1: ", links=[("l", "a")])
++check("order", {"m": "include a\ninclude c\n" + TX, "a": "include b\n" + TX, "b": TX, "c": ""},
++      ["files", "m"], 0, "m  1\na  1\nb  1\nc  0\n")
++
++# Shown paths.
++check("relative to holder", {"p/m": "include s/a\n", "p/s/a": "include ../../r/x\n",
++                             "r/x": TX + "include y\n", "r/y": ""},
++      ["files", "p/m"], 0, "m  0\ns/a  0\n../r/x  1\n../r/y  0\n")
++check("from inside", {"p/m": "include ./s/../x\n", "p/x": TX, "p/s/keep": ""}, ["files", "m"], 0,
++      "m  0\nx  1\n", cwd="p")
++check("absolute", {"p/m": "include {dir}/p/s/a\ninclude {dir}/r\n", "p/s/a": "include b\n",
++                   "p/s/b": "", "r": "bad\n"},
++      ["check", "p/m"], 1, stderr="error: ../r: line 1: ")
++check("absolute listed", {"p/m": "include {dir}/p/s/a\n", "p/s/a": "include b\n", "p/s/b": ""},
++      ["files", "{dir}/p/m"], 0, "m  0\ns/a  0\ns/b  0\n")
++check("symlinked directory", {"m": "include l/a\n", "d/e/a": "include ../x\n", "d/x": TX},
++      ["files", "m"], 0, "m  0\nl/a  0\nx  1\n", links=[("l", "d/e")])
++
++# Depth of inclusion.
++chain = {f"d/{i}": f"include ../d/{i + 1}\n" for i in range(3000)}
++chain["d/3000"] = TX
++check("deep", {"m": "include d/0\n", **chain}, ["check", "m"], 0, "ok: 1 transaction\n")
++
++# Command line.
++for args in [["files"], ["files", "m", "x"], ["files", "m", "--where", "k"],
++             ["files", "m", "--depth", "1"]]:
++    check(" ".join(args), main(""), args, 2, stderr="usage:")
++check("no FILE", {}, ["files", "m"], 2, stderr="error: cannot read ")
++check("empty", main(""), ["files", "m"], 0, "m  0\n")
++
++print(f"{count - failed}/{count} include cases passed")
++sys.exit(1 if failed else 0)

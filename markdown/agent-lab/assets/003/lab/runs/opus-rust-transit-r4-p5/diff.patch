@@ -1,0 +1,1627 @@
+ src/alternatives.rs | 312 +++++++++++++++++++++++++++++
+ src/cli.rs          |  47 ++++-
+ src/main.rs         |  99 ++++++---
+ src/routing.rs      | 566 ++++++++++++++++++++++++++++++++++++++++------------
+ tests/cli.rs        | 121 +++++++++++
+ 5 files changed, 990 insertions(+), 155 deletions(-)
+
+diff --git a/src/alternatives.rs b/src/alternatives.rs
+new file mode 100644
+index 0000000..2fddf37
+--- /dev/null
++++ b/src/alternatives.rs
+@@ -0,0 +1,312 @@
++//! The best routes that visit no stop twice.
++//!
++//! All such routes form a space, which is split again and again. The best route of a space is
++//! found with `Search`, which may visit stops twice: then it is not a candidate, but still comes
++//! before all candidates in the space. Either way, the rest of the space is split by where the
++//! routes leave that one: a space is all routes that share its first links, and then take none of
++//! some excluded ones.
++//!
++//! Searching every space would take long. So a space first waits in the queue with a lower bound,
++//! which is cheap to find, and most are never searched.
++
++use std::cmp::{Ordering, Reverse};
++use std::collections::{BinaryHeap, HashMap, HashSet};
++use std::rc::Rc;
++
++use crate::network::{Label, Network, StopId};
++use crate::routing::{Ahead, Cost, Hop, Search, Start};
++
++/// How many stops `is_cut_off` looks at before giving up.
++const CUT_OFF_STOPS: usize = 256;
++
++/// A route from the first stop to the last.
++#[derive(Debug)]
++struct Route<'a> {
++    /// One more than there are hops.
++    stops: Vec<StopId>,
++    ids: Vec<&'a [u8]>,
++    hops: Vec<Hop>,
++    start: Cost,
++}
++
++impl Route<'_> {
++    /// The cost and the last label after the first `count` links.
++    fn after(&self, count: usize) -> (Cost, Option<Label>) {
++        match self.hops[..count].last() {
++            Some(hop) => (hop.cost, Some(hop.label)),
++            None => (self.start, None),
++        }
++    }
++}
++
++/// A space of routes in the queue: those that share the first `shared` links of `route` and then
++/// take none of the `excluded` ones.
++#[derive(Debug)]
++struct Space<'a> {
++    /// A lower bound on the cost; if the space has been searched, that of the best route.
++    cost: Cost,
++    route: Rc<Route<'a>>,
++    shared: usize,
++    excluded: Vec<(StopId, Label)>,
++    /// If the space has not been searched, the smallest next stop with which a route can have
++    /// `cost`. Otherwise `route` is its best route.
++    next: Option<&'a [u8]>,
++}
++
++impl<'a> Space<'a> {
++    /// How many links of `route` are known to be in the best route.
++    fn known_links(&self) -> usize {
++        match self.next {
++            Some(_) => self.shared,
++            None => self.route.hops.len(),
++        }
++    }
++
++    fn known_ids(&self) -> impl Iterator<Item = &'a [u8]> {
++        let ids = &self.route.ids[..=self.known_links()];
++        ids.iter().copied().chain(self.next)
++    }
++
++    fn known_labels(&self) -> impl Iterator<Item = Label> {
++        let hops = &self.route.hops[..self.known_links()];
++        hops.iter().map(|hop| hop.label)
++    }
++}
++
++/// The tie-break order of the best routes, as far as known. What is not known yet comes first, so
++/// a space that has been searched is the smallest only if no other one can have a better route.
++impl Ord for Space<'_> {
++    fn cmp(&self, other: &Self) -> Ordering {
++        self.cost
++            .cmp(&other.cost)
++            .then_with(|| self.known_ids().cmp(other.known_ids()))
++            .then_with(|| self.known_labels().cmp(other.known_labels()))
++            .then_with(|| self.next.is_none().cmp(&other.next.is_none()))
++    }
++}
++
++impl PartialOrd for Space<'_> {
++    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
++impl PartialEq for Space<'_> {
++    fn eq(&self, other: &Self) -> bool {
++        self.cmp(other).is_eq()
++    }
++}
++
++impl Eq for Space<'_> {}
++
++/// Up to `count` routes that visit no stop twice, best first. The search must have no via stops.
++pub fn find(
++    search: &mut Search,
++    from: StopId,
++    to: StopId,
++    start: u64,
++    count: usize,
++) -> Vec<Vec<Hop>> {
++    let network = search.network();
++    search.direct(from, to);
++    let nothing = Rc::new(Route {
++        stops: vec![from],
++        ids: vec![network.id(from)],
++        hops: Vec::new(),
++        start: Cost::at(start),
++    });
++    let mut queue = BinaryHeap::from([Reverse(Space {
++        cost: Cost::at(start),
++        route: nothing,
++        shared: 0,
++        excluded: Vec::new(),
++        next: Some(b""),
++    })]);
++    let mut found = Vec::new();
++    // The arrival times of the best candidates known so far, at most `count`. No later ones are
++    // needed once there are enough.
++    let mut times: BinaryHeap<u64> = BinaryHeap::new();
++    let latest = |times: &BinaryHeap<u64>| match times.peek() {
++        Some(&time) if times.len() == count => time,
++        _ => u64::MAX,
++    };
++    while let Some(Reverse(space)) = queue.pop() {
++        if space.next.is_some() {
++            let Some(space) = search_space(search, space, to, latest(&times)) else {
++                continue;
++            };
++            if first_repeat(&space.route.stops).is_none() {
++                times.push(space.cost.time);
++                if times.len() > count {
++                    times.pop();
++                }
++            }
++            queue.push(Reverse(space));
++            continue;
++        }
++        let repeat = first_repeat(&space.route.stops);
++        if repeat.is_none() {
++            found.push(space.route.hops.clone());
++            if found.len() == count {
++                break;
++            }
++        }
++        // Routes that share the links up to the first repeated stop are not candidates.
++        let until = repeat.unwrap_or(space.route.hops.len());
++        let ahead = search.ahead().expect("the search is directed");
++        split(network, ahead, &space, until, |part| {
++            if part.cost.time <= latest(&times) {
++                queue.push(Reverse(part));
++            }
++        });
++    }
++    found
++}
++
++/// The index of the first stop that is also earlier in the list.
++fn first_repeat(stops: &[StopId]) -> Option<usize> {
++    let mut seen = HashSet::new();
++    stops.iter().position(|&stop| !seen.insert(stop))
++}
++
++/// Finds the best route in the space that arrives by `until`, if there is one.
++fn search_space<'a>(
++    search: &mut Search<'a>,
++    space: Space<'a>,
++    to: StopId,
++    until: u64,
++) -> Option<Space<'a>> {
++    let Space {
++        route,
++        shared,
++        excluded,
++        ..
++    } = space;
++    let (cost, label) = route.after(shared);
++    let start = Start {
++        stop: route.stops[shared],
++        cost,
++        label,
++        excluded,
++    };
++    // Routes may not return to the stops before the start. None of these is avoided otherwise,
++    // except perhaps the first one, which no search may return to anyway.
++    let closed = &route.stops[..shared];
++    for &stop in closed {
++        search.set_avoided(stop, true);
++    }
++    let mut rest = None;
++    if !is_cut_off(search, &start, to) {
++        search.best_costs_until(start.clone(), &[to], until);
++        rest = search.best_route(to);
++    }
++    for &stop in closed {
++        search.set_avoided(stop, false);
++    }
++
++    let rest = rest?;
++    let network = search.network();
++    let mut stops = route.stops[..=shared].to_vec();
++    stops.extend(rest.iter().map(|hop| hop.to));
++    let mut hops = route.hops[..shared].to_vec();
++    hops.extend(rest);
++    let route = Route {
++        ids: stops.iter().map(|&stop| network.id(stop)).collect(),
++        stops,
++        hops,
++        start: route.start,
++    };
++    Some(Space {
++        cost: route.after(route.hops.len()).0,
++        route: Rc::new(route),
++        shared,
++        excluded: start.excluded,
++        next: None,
++    })
++}
++
++/// Whether the target can only be reached from a few stops, none of them the start. Without this
++/// check, the search would go through the whole network to find out.
++fn is_cut_off(search: &Search, start: &Start, to: StopId) -> bool {
++    let network = search.network();
++    let mut seen = HashSet::from([to]);
++    let mut left = vec![to];
++    while let Some(stop) = left.pop() {
++        for link in network
++            .arrivals_at(stop)
++            .flat_map(|arrival| network.links_into(arrival))
++        {
++            if link.from == start.stop {
++                if !start.excludes(link) {
++                    return false;
++                }
++            } else if !search.is_avoided(link.from) && seen.insert(link.from) {
++                left.push(link.from);
++            }
++        }
++        if seen.len() > CUT_OFF_STOPS {
++            return false;
++        }
++    }
++    to != start.stop
++}
++
++/// Splits what remains of a searched space without its best route: for each of the route's links
++/// before the one numbered `until`, a space that does not take it. Those without routes may be
++/// left out.
++fn split<'a>(
++    network: &'a Network<'a>,
++    ahead: &Ahead,
++    space: &Space<'a>,
++    until: usize,
++    mut add: impl FnMut(Space<'a>),
++) {
++    let route = &space.route;
++    let mut position: HashMap<StopId, usize> = HashMap::new();
++    for (index, &stop) in route.stops.iter().enumerate() {
++        position.entry(stop).or_insert(index);
++    }
++    for shared in space.shared..until {
++        let hop = &route.hops[shared];
++        let (cost, label) = route.after(shared);
++        let mut excluded = Vec::new();
++        if shared == space.shared {
++            excluded.clone_from(&space.excluded);
++        }
++        excluded.push((hop.to, hop.label));
++        let start = Start {
++            stop: route.stops[shared],
++            cost,
++            label,
++            excluded,
++        };
++
++        let bounds = network
++            .links_from(start.stop)
++            .iter()
++            .filter(|link| !start.excludes(link))
++            .filter(|link| position.get(&link.to).is_none_or(|&index| index > shared))
++            .filter_map(|link| {
++                let is_transfer = start.label.is_some_and(|label| label != link.label);
++                let transfer = is_transfer.then(|| network.transfer(link.from));
++                let mut cost = ahead.bound(link, start.cost.plus(link, transfer))?;
++                // Every route that remains comes after the best one: with the same cost, it
++                // cannot turn off to a smaller stop.
++                let next = network.id(link.to);
++                if cost <= space.cost {
++                    cost = space.cost;
++                    cost.links += u32::from(next < route.ids[shared + 1]);
++                }
++                Some((cost, next))
++            });
++        if let Some((cost, next)) = bounds.min() {
++            add(Space {
++                cost,
++                route: Rc::clone(route),
++                shared,
++                excluded: start.excluded,
++                next: Some(next),
++            });
++        }
++    }
++}
+diff --git a/src/cli.rs b/src/cli.rs
+index e80690f..0c6b7dc 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -7,12 +7,15 @@ use crate::text::{parse_number, parse_time, printable};
+ 
+ pub const SYNOPSIS: &str = concat!(
+     "transit route FILE FROM TO [--at TIME] [--max-transfers N] [--avoid STOP]...",
++    " [--via STOP]... [--alternatives K]",
+     " | transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N]",
+     " | transit batch FILE QUERIES [--at TIME] [--max-transfers N] [--avoid STOP]...",
++    " [--via STOP]...",
+ );
+ 
+ const MAX_BUDGET: u64 = i64::MAX as u64;
+ const MAX_TRANSFERS: u32 = 1_000_000;
++const MAX_ALTERNATIVES: u64 = 100;
+ 
+ #[derive(Debug)]
+ pub struct Invocation<'a> {
+@@ -31,6 +34,9 @@ pub enum Command<'a> {
+         from: &'a [u8],
+         to: &'a [u8],
+         avoid: Vec<&'a [u8]>,
++        via: Vec<&'a [u8]>,
++        /// How many routes to list, if not just the best one.
++        alternatives: Option<usize>,
+     },
+     Reach {
+         from: &'a [u8],
+@@ -39,6 +45,7 @@ pub enum Command<'a> {
+     Batch {
+         queries: &'a Path,
+         avoid: Vec<&'a [u8]>,
++        via: Vec<&'a [u8]>,
+     },
+ }
+ 
+@@ -52,6 +59,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
+ 
+     let mut positional = Vec::new();
+     let mut avoid = Vec::new();
++    let mut via = Vec::new();
++    let mut alternatives = None;
+     let mut at = None;
+     let mut max_transfers = None;
+     let mut rest = rest.iter();
+@@ -61,6 +70,18 @@ pub fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
+             // The next argument is the value whatever it looks like: `--x` is a valid stop ID.
+             let value = rest.next().ok_or("--avoid needs a value")?;
+             avoid.push(value.as_encoded_bytes());
++        } else if bytes == b"--via" {
++            let value = rest.next().ok_or("--via needs a value")?;
++            via.push(value.as_encoded_bytes());
++        } else if bytes == b"--alternatives" {
++            let value = rest.next().ok_or("--alternatives needs a value")?;
++            let count = parse_number(value.as_encoded_bytes(), MAX_ALTERNATIVES)
++                .filter(|&count| count > 0)
++                .and_then(|count| usize::try_from(count).ok())
++                .ok_or_else(|| format!("K must be digits, from 1 to {MAX_ALTERNATIVES}"))?;
++            if alternatives.replace(count).is_some() {
++                return Err("--alternatives given more than once".to_string());
++            }
+         } else if bytes == b"--at" {
+             let value = rest.next().ok_or("--at needs a value")?;
+             let time = parse_time(value.as_encoded_bytes())?;
+@@ -82,14 +103,31 @@ pub fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
+         }
+     }
+ 
++    if alternatives.is_some() && name != b"route" {
++        return Err("only route accepts --alternatives".to_string());
++    }
++    if alternatives.is_some() && !via.is_empty() {
++        return Err("--alternatives cannot be combined with --via".to_string());
++    }
++
+     let (file, command) = match (name, &positional[..]) {
+         (b"route", &[file, from, to]) => {
+             let (from, to) = (from.as_encoded_bytes(), to.as_encoded_bytes());
+-            (file, Command::Route { from, to, avoid })
++            let command = Command::Route {
++                from,
++                to,
++                avoid,
++                via,
++                alternatives,
++            };
++            (file, command)
+         }
+         (b"reach", _) if !avoid.is_empty() => {
+             return Err("reach does not accept --avoid".to_string());
+         }
++        (b"reach", _) if !via.is_empty() => {
++            return Err("reach does not accept --via".to_string());
++        }
+         (b"reach", &[file, from, minutes]) => {
+             let budget = parse_number(minutes.as_encoded_bytes(), MAX_BUDGET)
+                 .ok_or_else(|| format!("MINUTES must be digits, from 0 to {MAX_BUDGET}"))?;
+@@ -98,7 +136,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
+         }
+         (b"batch", &[file, queries]) => {
+             let queries = Path::new(queries);
+-            (file, Command::Batch { queries, avoid })
++            let command = Command::Batch {
++                queries,
++                avoid,
++                via,
++            };
++            (file, command)
+         }
+         _ => return Err("wrong number of arguments".to_string()),
+     };
+diff --git a/src/main.rs b/src/main.rs
+index 6cfc7a6..9702187 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,6 @@
+ //! `transit`: fastest routes through a network of timed, one-way links.
+ 
++mod alternatives;
+ mod cli;
+ mod network;
+ mod routing;
+@@ -30,9 +31,14 @@ const EXIT_NO_ROUTE: u8 = 3;
+ #[derive(Debug)]
+ enum Failure {
+     Usage(String),
+-    Read { path: String, source: io::Error },
++    Read {
++        path: String,
++        source: io::Error,
++    },
+     Network(text::LineError),
+     UnknownStop(String),
++    /// This stop is given both with `--via` and with `--avoid`.
++    AvoidedVia(String),
+     Queries(text::LineError),
+     Output(io::Error),
+ }
+@@ -40,7 +46,7 @@ enum Failure {
+ impl Failure {
+     fn exit_code(&self) -> u8 {
+         match self {
+-            Failure::Usage(_) | Failure::UnknownStop(_) => 2,
++            Failure::Usage(_) | Failure::UnknownStop(_) | Failure::AvoidedVia(_) => 2,
+             Failure::Read { .. }
+             | Failure::Network(_)
+             | Failure::Queries(_)
+@@ -56,6 +62,7 @@ impl fmt::Display for Failure {
+             Failure::Read { path, source } => write!(f, "error: cannot read '{path}': {source}"),
+             Failure::Network(e) => write!(f, "error: line {}: {}", e.line, e.message),
+             Failure::UnknownStop(id) => write!(f, "error: unknown stop '{id}'"),
++            Failure::AvoidedVia(id) => write!(f, "error: via stop '{id}' is also avoided"),
+             Failure::Queries(e) => write!(f, "error: queries line {}: {}", e.line, e.message),
+             Failure::Output(e) => write!(f, "error: cannot write output: {e}"),
+         }
+@@ -93,25 +100,43 @@ fn run(args: &[OsString], out: &mut Vec<u8>) -> Result<u8, Failure> {
+     };
+ 
+     match invocation.command {
+-        Command::Route { from, to, avoid } => {
++        Command::Route {
++            from,
++            to,
++            avoid,
++            via,
++            alternatives,
++        } => {
+             let (from, to) = (find(from)?, find(to)?);
+-            let avoided = avoided_stops(&network, &avoid, find)?;
+-            let mut search = Search::new(&network, &avoided, invocation.max_transfers);
+-            Ok(route(&network, &mut search, from, to, invocation.at, out))
++            let (avoided, vias) = find_stops(&network, &avoid, &via, find)?;
++            let mut search = Search::new(&network, avoided, vias, invocation.max_transfers);
++            let start = invocation.at;
++            let routes = match alternatives {
++                Some(count) => alternatives::find(&mut search, from, to, start, count),
++                None => {
++                    search.best_costs(from, start, &[to]);
++                    search.best_route(to).into_iter().collect()
++                }
++            };
++            Ok(write_routes(&network, from, start, &routes, out))
+         }
+         Command::Reach { from, budget } => {
+             let from = find(from)?;
+             let avoided = vec![false; network.stop_count()];
+-            let mut search = Search::new(&network, &avoided, invocation.max_transfers);
++            let mut search = Search::new(&network, avoided, Vec::new(), invocation.max_transfers);
+             reach(&network, &mut search, from, invocation.at, budget, out);
+             Ok(0)
+         }
+-        Command::Batch { queries, avoid } => {
+-            let avoided = avoided_stops(&network, &avoid, find)?;
++        Command::Batch {
++            queries,
++            avoid,
++            via,
++        } => {
++            let (avoided, vias) = find_stops(&network, &avoid, &via, find)?;
+             let data = read_file(queries)?;
+             let queries =
+                 parse_queries(&network, &data, invocation.at).map_err(Failure::Queries)?;
+-            let mut search = Search::new(&network, &avoided, invocation.max_transfers);
++            let mut search = Search::new(&network, avoided, vias, invocation.max_transfers);
+             batch(&network, &mut search, &queries, out);
+             Ok(0)
+         }
+@@ -125,17 +150,22 @@ fn read_file(path: &Path) -> Result<Vec<u8>, Failure> {
+     })
+ }
+ 
+-/// Turns the `--avoid` values into one flag per stop.
+-fn avoided_stops(
++/// Finds the `--avoid` values, giving one flag per stop, and the `--via` values.
++fn find_stops(
+     network: &Network,
+     avoid: &[&[u8]],
++    via: &[&[u8]],
+     find: impl Fn(&[u8]) -> Result<StopId, Failure>,
+-) -> Result<Vec<bool>, Failure> {
++) -> Result<(Vec<bool>, Vec<StopId>), Failure> {
+     let mut avoided = vec![false; network.stop_count()];
+     for id in avoid {
+         avoided[find(id)?] = true;
+     }
+-    Ok(avoided)
++    let vias: Vec<StopId> = via.iter().map(|id| find(id)).collect::<Result<_, _>>()?;
++    if let Some(&stop) = vias.iter().find(|&&stop| avoided[stop]) {
++        return Err(Failure::AvoidedVia(text::printable(network.id(stop))));
++    }
++    Ok((avoided, vias))
+ }
+ 
+ /// Parses the queries; those without a time of their own start at `at`.
+@@ -161,22 +191,34 @@ fn parse_queries(network: &Network, data: &[u8], at: u64) -> Result<Vec<Query>,
+         .collect()
+ }
+ 
+-fn route(
++/// Writes these routes, best first, and returns the exit code.
++fn write_routes(
+     network: &Network,
+-    search: &mut Search,
+     from: StopId,
+-    to: StopId,
+     start: u64,
++    routes: &[Vec<Hop>],
+     out: &mut Vec<u8>,
+ ) -> u8 {
+-    let cost = search.best_costs(from, start, &[to])[0];
+-    let Some((cost, hops)) = cost.zip(search.best_route(to)) else {
++    if routes.is_empty() {
+         out.extend_from_slice(b"no route\n");
+         return EXIT_NO_ROUTE;
++    }
++    for (index, hops) in routes.iter().enumerate() {
++        if index > 0 {
++            out.push(b'\n');
++        }
++        write_route(network, from, start, hops, out);
++    }
++    0
++}
++
++fn write_route(network: &Network, from: StopId, start: u64, hops: &[Hop], out: &mut Vec<u8>) {
++    let (minutes, transfers) = match hops.last() {
++        Some(Hop { cost, .. }) => (cost.time - start, cost.transfers),
++        None => (0, 0),
+     };
+-    let minutes = cost.time - start;
+     out.extend_from_slice(b"route: ");
+-    write_stops(network, from, &hops, out);
++    write_stops(network, from, hops, out);
+     out.extend_from_slice(format!("minutes: {minutes}\nlinks: {}\n", hops.len()).as_bytes());
+     if network.has_timetables() {
+         let moving: u64 = hops.iter().map(|hop| hop.minutes).sum();
+@@ -189,10 +231,9 @@ fn route(
+         out.extend_from_slice(format!("waiting: {waiting}\n").as_bytes());
+     }
+     if hops.iter().any(|hop| hop.label != WALKING) {
+-        out.extend_from_slice(format!("transfers: {}\n", cost.transfers).as_bytes());
+-        write_segments(network, from, &hops, out);
++        out.extend_from_slice(format!("transfers: {transfers}\n").as_bytes());
++        write_segments(network, from, hops, out);
+     }
+-    0
+ }
+ 
+ /// Writes `first` and the end of each hop, finishing the output line.
+@@ -249,18 +290,20 @@ fn reach(
+ 
+ fn batch(network: &Network, search: &mut Search, queries: &[Query], out: &mut Vec<u8>) {
+     // One search answers every query that shares its starting stop and time. Without timetables
+-    // the time makes no difference.
+-    let mut by_start: HashMap<(StopId, u64), Vec<usize>> = HashMap::new();
++    // the time makes no difference. Some stops need a search of their own.
++    let mut by_start: HashMap<(StopId, u64, Option<StopId>), Vec<usize>> = HashMap::new();
+     for (index, query) in queries.iter().enumerate() {
+         let start = if network.has_timetables() {
+             query.start
+         } else {
+             0
+         };
+-        by_start.entry((query.from, start)).or_default().push(index);
++        let own = Some(query.to).filter(|&to| search.needs_own_search(to));
++        let key = (query.from, start, own);
++        by_start.entry(key).or_default().push(index);
+     }
+     let mut answers = vec![None; queries.len()];
+-    for ((from, start), indexes) in by_start {
++    for ((from, start, _), indexes) in by_start {
+         let mut targets: Vec<StopId> = indexes.iter().map(|&i| queries[i].to).collect();
+         targets.sort_unstable();
+         targets.dedup();
+diff --git a/src/routing.rs b/src/routing.rs
+index 74608f4..00eb819 100644
+--- a/src/routing.rs
++++ b/src/routing.rs
+@@ -20,6 +20,14 @@
+ //!
+ //! A best route never returns to its start (it could have left at once), nor makes the same
+ //! arrival twice, but it may visit a stop twice with different labels, to transfer elsewhere.
++//!
++//! Via stops put the network in layers, one for each number of via stops passed: entering the
++//! next via stop leads to the next layer. A stop in a layer is a *place*, and everything above
++//! holds for places instead of stops. The layer depends only on the stops so far, so the
++//! tie-break is not affected.
++//!
++//! A search can also go on from the end of a partial route (see `Start`), and be directed at its
++//! target (see `Ahead`), which the module `alternatives` uses.
+ 
+ use std::cmp::Reverse;
+ use std::collections::BinaryHeap;
+@@ -39,7 +47,7 @@ pub struct Cost {
+ 
+ impl Cost {
+     /// A route with no links at this time, or nothing left to do for 0.
+-    fn at(time: u64) -> Cost {
++    pub fn at(time: u64) -> Cost {
+         Cost {
+             time,
+             transfers: 0,
+@@ -48,7 +56,7 @@ impl Cost {
+     }
+ 
+     /// The cost after one more link, after a transfer if `transfer` gives its minutes.
+-    fn plus(self, link: &Link, transfer: Option<u64>) -> Cost {
++    pub fn plus(self, link: &Link, transfer: Option<u64>) -> Cost {
+         Cost {
+             time: link.arrival_time(self.time + transfer.unwrap_or(0)),
+             transfers: self.transfers + u32::from(transfer.is_some()),
+@@ -76,8 +84,11 @@ enum Keep {
+     All,
+ }
+ 
+-/// Lists of settled costs, one per node, each in increasing order. A node is an arrival or, after
+-/// those, a stop.
++/// A stop in a layer: the number of the layer times the number of stops, plus the stop.
++type Place = usize;
++
++/// Lists of settled costs, one per node, each in increasing order. A node is an arrival in a
++/// layer, numbered like a place, or, after all those, a place.
+ #[derive(Debug)]
+ struct Fronts {
+     /// The index in `entries` of each node's last cost, or `END`.
+@@ -154,6 +165,64 @@ pub struct Hop {
+     pub to: StopId,
+     pub label: Label,
+     pub minutes: u64,
++    /// The cost of the route up to the end of this link.
++    pub cost: Cost,
++}
++
++/// What a search goes on from: a route that has got to `stop` already.
++#[derive(Debug, Clone)]
++pub struct Start {
++    pub stop: StopId,
++    pub cost: Cost,
++    /// The label of the route's last link, if it has any.
++    pub label: Option<Label>,
++    /// The ends and labels of links that may not be taken next.
++    pub excluded: Vec<(StopId, Label)>,
++}
++
++impl Start {
++    /// The start of a route with no links yet.
++    pub fn new(stop: StopId, time: u64) -> Start {
++        Start {
++            stop,
++            cost: Cost::at(time),
++            label: None,
++            excluded: Vec::new(),
++        }
++    }
++
++    pub fn excludes(&self, link: &Link) -> bool {
++        self.excluded.contains(&(link.to, link.label))
++    }
++}
++
++/// Lower bounds on what remains to be done before a given target, all without waiting.
++#[derive(Debug)]
++pub struct Ahead {
++    /// For each stop, the minutes to the target even without transfers; `None` if there is no
++    /// route.
++    minutes: Vec<Option<u64>>,
++    /// For each arrival, the smallest cost of going on to the target; `None` if there is no route.
++    rests: Vec<Option<Cost>>,
++    /// The most transfers with which each arrival can lead to the target within the limit; `None`
++    /// without a limit.
++    most_transfers: Option<NodeBounds>,
++}
++
++impl Ahead {
++    /// A lower bound on the cost at the target of a route that has this cost after `link`.
++    pub fn bound(&self, link: &Link, cost: Cost) -> Option<Cost> {
++        let rest = self.rests[link.arrival]?;
++        let is_allowed = match &self.most_transfers {
++            Some(most) => most.allow(link.arrival, cost.transfers.into()),
++            None => true,
++        };
++        is_allowed.then(|| Cost {
++            time: cost.time + rest.time,
++            transfers: cost.transfers + rest.transfers,
++            links: cost.links + rest.links,
++        })
++    }
+ }
+ 
+ /// What a pass over the network leaves out.
+@@ -190,54 +259,113 @@ impl NodeBounds {
+ /// A cost on one of the routes along a given stop sequence, with the label of its last link.
+ type Step = (Label, Cost);
+ 
++/// What can come before a node.
++enum Before<'n> {
++    /// Before the node of a place: that of one of its arrivals, with no link between them.
++    Arrival(usize),
++    /// Before an arrival: a link, not from the start of the search.
++    Link {
++        link: &'n Link,
++        /// The node of the arrival with the same label where the link starts, if there is one.
++        same: Option<usize>,
++        /// The node of the place where the link starts.
++        any: usize,
++    },
++}
++
+ /// A search that can be reused for several starts.
+ #[derive(Debug)]
+ pub struct Search<'n> {
+     network: &'n Network<'n>,
+-    avoided: &'n [bool],
++    /// Whether each stop is avoided, except those in `opened`.
++    avoided: Vec<bool>,
++    /// Avoided stops that the last search may pass through all the same.
++    opened: Vec<StopId>,
++    /// The stops to pass through, in order.
++    vias: Vec<StopId>,
+     max_transfers: u32,
+-    /// The starting stop and time of the last search.
+-    from: StopId,
+-    start_time: u64,
++    /// Where the last search started.
++    start: Start,
++    from: Place,
++    /// Directs searches at their only target, if set.
++    ahead: Option<Ahead>,
+     /// What the last pass settled.
+     fronts: Fronts,
+-    /// The smallest cost of each stop, if the last pass settled any.
++    /// The smallest cost of each place, if the last pass settled any.
+     first: Vec<Option<Cost>>,
+-    settled_stops: Vec<StopId>,
+-    queue: BinaryHeap<Reverse<(Cost, ArrivalId)>>,
++    settled_places: Vec<Place>,
++    /// Arrivals in their layers, by cost; the time includes the minutes `ahead`.
++    queue: BinaryHeap<Reverse<(Cost, usize)>>,
+     is_target: Vec<bool>,
+     /// Bounds on the time and the transfers.
+     latest: NodeBounds,
+     most_transfers: NodeBounds,
++    /// What may remain to be done at each node; see `find_rests`.
++    rests: Fronts,
+ }
+ 
+ impl<'n> Search<'n> {
+     /// `avoided` has one flag per stop: routes may start or end there but not pass through.
+-    pub fn new(network: &'n Network<'n>, avoided: &'n [bool], max_transfers: Option<u32>) -> Self {
+-        let stops = network.stop_count();
+-        let nodes = network.arrivals().len() + stops;
++    /// `vias` are the stops that routes must pass through, in order.
++    pub fn new(
++        network: &'n Network<'n>,
++        avoided: Vec<bool>,
++        vias: Vec<StopId>,
++        max_transfers: Option<u32>,
++    ) -> Self {
++        let layers = vias.len() + 1;
++        let places = network.stop_count() * layers;
++        let nodes = network.arrivals().len() * layers + places;
+         Search {
+             network,
+             avoided,
++            opened: Vec::new(),
++            vias,
+             max_transfers: max_transfers.unwrap_or(u32::MAX),
++            start: Start::new(0, 0),
+             from: 0,
+-            start_time: 0,
++            ahead: None,
+             fronts: Fronts::new(nodes),
+-            first: vec![None; stops],
+-            settled_stops: Vec::new(),
++            first: vec![None; places],
++            settled_places: Vec::new(),
+             queue: BinaryHeap::new(),
+-            is_target: vec![false; stops],
++            is_target: vec![false; places],
+             latest: NodeBounds::new(nodes),
+             most_transfers: NodeBounds::new(nodes),
++            rests: Fronts::new(nodes),
+         }
+     }
+ 
+-    /// The earliest time at every stop that can be reached by `until`.
++    pub fn network(&self) -> &'n Network<'n> {
++        self.network
++    }
++
++    pub fn ahead(&self) -> Option<&Ahead> {
++        self.ahead.as_ref()
++    }
++
++    pub fn is_avoided(&self, stop: StopId) -> bool {
++        self.avoided[stop]
++    }
++
++    /// Changes whether a stop is avoided.
++    pub fn set_avoided(&mut self, stop: StopId, avoided: bool) {
++        self.avoided[stop] = avoided;
++    }
++
++    /// The earliest time at every stop that can be reached by `until`. There must be no via stops.
+     pub fn reach(&mut self, from: StopId, start: u64, until: u64) -> Vec<(StopId, u64)> {
+-        (self.from, self.start_time) = (from, start);
++        self.set_start(Start::new(from, start), &[]);
+         self.find_earliest(&[], until);
+         let time = |&stop: &StopId| Some((stop, self.first[stop]?.time));
+-        self.settled_stops.iter().filter_map(time).collect()
++        self.settled_places.iter().filter_map(time).collect()
++    }
++
++    /// Whether this stop must be the only target of a search. Avoiding a route's last stop has no
++    /// effect, and with via stops the route may pass through it before its end, which routes to
++    /// other stops may not.
++    pub fn needs_own_search(&self, target: StopId) -> bool {
++        !self.vias.is_empty() && (self.avoided[target] || self.opened.contains(&target))
+     }
+ 
+     /// The cost of the best route to each of these distinct stops.
+@@ -247,8 +375,20 @@ impl<'n> Search<'n> {
+         start: u64,
+         targets: &[StopId],
+     ) -> Vec<Option<Cost>> {
+-        (self.from, self.start_time) = (from, start);
+-        self.find_earliest(targets, u64::MAX);
++        self.best_costs_until(Start::new(from, start), targets, u64::MAX)
++    }
++
++    /// Like `best_costs`, for routes that go on from `start` and arrive by `until`.
++    pub fn best_costs_until(
++        &mut self,
++        start: Start,
++        targets: &[StopId],
++        until: u64,
++    ) -> Vec<Option<Cost>> {
++        self.set_start(start, targets);
++        let targets: Vec<Place> = targets.iter().map(|&stop| self.last_place(stop)).collect();
++        let targets = &targets[..];
++        self.find_earliest(targets, until);
+         if self.network.has_timetables() {
+             // The earliest times are known now. Finding the best of the routes with these times
+             // takes larger fronts, so first leave out all that cannot be part of such a route.
+@@ -267,17 +407,108 @@ impl<'n> Search<'n> {
+         targets.iter().map(|&target| self.first[target]).collect()
+     }
+ 
++    fn set_start(&mut self, start: Start, targets: &[StopId]) {
++        for stop in self.opened.drain(..) {
++            self.avoided[stop] = true;
++        }
++        // Without via stops, a route that passes through its last stop could have ended there.
++        let last = if self.vias.is_empty() { &[] } else { targets };
++        for &stop in last.iter().chain([&start.stop]) {
++            if std::mem::replace(&mut self.avoided[stop], false) {
++                self.opened.push(stop);
++            }
++        }
++        self.from = self.place(self.layer_after(0, start.stop), start.stop);
++        self.start = start;
++    }
++
++    /// Directs all following searches at `to`. They must start at `from` or on a route from there
++    /// that does not return to it. There must be no via stops.
++    pub fn direct(&mut self, from: StopId, to: StopId) {
++        self.set_start(Start::new(from, 0), &[to]);
++        let network = self.network;
++        let mut minutes = vec![None; network.stop_count()];
++        let mut queue = BinaryHeap::from([Reverse((0, to))]);
++        while let Some(Reverse((rest, stop))) = queue.pop() {
++            if minutes[stop].is_some() {
++                continue;
++            }
++            minutes[stop] = Some(rest);
++            for link in network
++                .arrivals_at(stop)
++                .flat_map(|arrival| network.links_into(arrival))
++            {
++                if minutes[link.from].is_none() && !self.avoided[link.from] {
++                    queue.push(Reverse((rest + link.minutes, link.from)));
++                }
++            }
++        }
++
++        let mut rests: Vec<Option<Cost>> = vec![None; self.fronts.last.len()];
++        let mut queue = BinaryHeap::from([Reverse((Cost::at(0), self.stop_node(to)))]);
++        while let Some(Reverse((rest, node))) = queue.pop() {
++            if rests[node].is_some() {
++                continue;
++            }
++            rests[node] = Some(rest);
++            self.visit_before(node, |previous| match previous {
++                Before::Arrival(arrival) => queue.push(Reverse((rest, arrival))),
++                Before::Link { link, same, any } => {
++                    let same_rest = Cost {
++                        time: rest.time + link.minutes,
++                        links: rest.links + 1,
++                        ..rest
++                    };
++                    let any_rest = Cost {
++                        time: same_rest.time + network.transfer(link.from),
++                        transfers: rest.transfers + 1,
++                        ..same_rest
++                    };
++                    queue.extend(same.map(|arrival| Reverse((same_rest, arrival))));
++                    queue.push(Reverse((any_rest, any)));
++                }
++            });
++        }
++
++        let most_transfers = (self.max_transfers < u32::MAX).then(|| {
++            let mut most = NodeBounds::new(self.fronts.last.len());
++            self.find_bounds(
++                &mut most,
++                &[(self.stop_node(to), self.max_transfers.into())],
++                |_, _| true,
++                |_, transfers| Some((transfers, transfers.checked_sub(1))),
++            );
++            most
++        });
++        self.ahead = Some(Ahead {
++            minutes,
++            rests,
++            most_transfers,
++        });
++    }
++
+     /// Finds the earliest times within the limit on transfers. Without timetables, the costs
+     /// found are those of the best routes.
+-    fn find_earliest(&mut self, targets: &[StopId], until: u64) {
++    fn find_earliest(&mut self, targets: &[Place], until: u64) {
+         let mut bounds = Bounds {
+             transfers: u32::MAX,
+             time: until,
+             by_node: false,
+         };
++        if let Some(Ahead {
++            most_transfers: Some(_),
++            ..
++        }) = self.ahead
++        {
++            // With the limit applied at once, earlier costs with more transfers must not hide
++            // others.
++            bounds.transfers = self.max_transfers;
++            self.pass(Keep::Transfers, bounds, targets);
++            return;
++        }
+         self.pass(Keep::One, bounds, targets);
+         let stops = if targets.is_empty() {
+-            &self.settled_stops
++            &self.settled_places
+         } else {
+             targets
+         };
+@@ -288,13 +519,75 @@ impl<'n> Search<'n> {
+         }
+     }
+ 
+-    /// The node for all arrivals at a stop.
+-    fn stop_node(&self, stop: StopId) -> usize {
+-        self.network.arrivals().len() + stop
++    fn place(&self, layer: usize, stop: StopId) -> Place {
++        layer * self.network.stop_count() + stop
++    }
++
++    /// The place where a route to `stop` ends: all via stops are passed.
++    fn last_place(&self, stop: StopId) -> Place {
++        self.place(self.vias.len(), stop)
++    }
++
++    /// The layer and the stop of a place.
++    fn split_place(&self, place: Place) -> (usize, StopId) {
++        let stops = self.network.stop_count();
++        (place / stops, place % stops)
++    }
++
++    /// The node for an arrival in a layer.
++    fn arrival_node(&self, layer: usize, arrival: ArrivalId) -> usize {
++        layer * self.network.arrivals().len() + arrival
++    }
++
++    /// The layer and the arrival of a node.
++    fn split_arrival(&self, node: usize) -> (usize, ArrivalId) {
++        let arrivals = self.network.arrivals().len();
++        (node / arrivals, node % arrivals)
++    }
++
++    /// The node for all arrivals at a place.
++    fn stop_node(&self, place: Place) -> usize {
++        self.network.arrivals().len() * (self.vias.len() + 1) + place
++    }
++
++    /// The layer that entering `stop` from `layer` leads to.
++    fn layer_after(&self, layer: usize, stop: StopId) -> usize {
++        layer + usize::from(self.vias.get(layer) == Some(&stop))
++    }
++
++    /// The layers from which entering `stop` leads to `layer`.
++    fn layers_before(&self, layer: usize, stop: StopId) -> impl Iterator<Item = usize> + use<> {
++        let is_same = self.vias.get(layer) != Some(&stop);
++        let is_next = layer > 0 && self.vias[layer - 1] == stop;
++        let same = is_same.then_some(layer);
++        same.into_iter().chain(is_next.then(|| layer - 1))
+     }
+ 
+-    fn may_leave(&self, stop: StopId) -> bool {
+-        stop == self.from || !self.avoided[stop]
++    /// Calls `visit` with all that can come just before this node on a route.
++    fn visit_before(&self, node: usize, mut visit: impl FnMut(Before)) {
++        let network = self.network;
++        if let Some(place) = node.checked_sub(self.stop_node(0)) {
++            let (layer, stop) = self.split_place(place);
++            for arrival in network.arrivals_at(stop) {
++                visit(Before::Arrival(self.arrival_node(layer, arrival)));
++            }
++            return;
++        }
++        let (layer, arrival) = self.split_arrival(node);
++        for layer in self.layers_before(layer, network.arrivals()[arrival].0) {
++            for link in network.links_into(arrival) {
++                let place = self.place(layer, link.from);
++                if place == self.from || self.avoided[link.from] {
++                    continue;
++                }
++                let same = network.find_arrival(link.from, link.label);
++                visit(Before::Link {
++                    link,
++                    same: same.map(|arrival| self.arrival_node(layer, arrival)),
++                    any: self.stop_node(place),
++                });
++            }
++        }
+     }
+ 
+     /// The cost of taking `link` after a route that arrived with `label`, if it has any links.
+@@ -305,12 +598,12 @@ impl<'n> Search<'n> {
+ 
+     /// Settles costs from the start on, replacing those of the pass before: if there are targets,
+     /// all up to the time at which the last of them is reached.
+-    fn pass(&mut self, keep: Keep, bounds: Bounds, targets: &[StopId]) {
++    fn pass(&mut self, keep: Keep, bounds: Bounds, targets: &[Place]) {
+         let network = self.network;
+         self.fronts.clear();
+         self.queue.clear();
+-        for stop in self.settled_stops.drain(..) {
+-            self.first[stop] = None;
++        for place in self.settled_places.drain(..) {
++            self.first[place] = None;
+         }
+         for &target in targets {
+             self.is_target[target] = true;
+@@ -318,55 +611,80 @@ impl<'n> Search<'n> {
+         let mut targets_left = targets.len();
+         let mut until = bounds.time;
+ 
+-        let mut next = Some((Cost::at(self.start_time), None));
++        let mut next = Some((self.start.cost, None));
+         while let Some((cost, arrival)) = next {
+-            if cost.time > until {
+-                break;
+-            }
+             next = None;
+             if arrival.is_none_or(|arrival| !self.fronts.covers(arrival, cost, keep)) {
+-                let (stop, label) = match arrival {
+-                    Some(arrival) => {
+-                        self.fronts.add(arrival, cost);
++                let (layer, stop, label) = match arrival {
++                    Some(node) => {
++                        self.fronts.add(node, cost);
++                        let (layer, arrival) = self.split_arrival(node);
+                         let (stop, label) = network.arrivals()[arrival];
+-                        (stop, Some(label))
++                        (layer, stop, Some(label))
++                    }
++                    None => {
++                        let (layer, stop) = self.split_place(self.from);
++                        (layer, stop, self.start.label)
+                     }
+-                    None => (self.from, None),
+                 };
+-                let node = self.stop_node(stop);
++                let place = self.place(layer, stop);
++                let node = self.stop_node(place);
+                 let is_in_stop_front = !self.fronts.covers(node, cost, keep);
+                 if is_in_stop_front {
+                     self.fronts.add(node, cost);
+                 }
+-                if self.first[stop].is_none() {
+-                    self.first[stop] = Some(cost);
+-                    self.settled_stops.push(stop);
+-                    if self.is_target[stop] {
++                if self.first[place].is_none() {
++                    self.first[place] = Some(cost);
++                    self.settled_places.push(place);
++                    if self.is_target[place] {
+                         targets_left -= 1;
+                         if targets_left == 0 {
+-                            until = cost.time;
++                            until = until.min(cost.time);
+                         }
+                     }
+                 }
+                 let links = match label {
+-                    _ if !self.may_leave(stop) => &[],
++                    _ if self.avoided[stop] => &[],
+                     Some(label) if !is_in_stop_front => network.links_with_label(stop, label),
+                     _ => network.links_from(stop),
+                 };
+                 for link in links {
+                     let cost = self.extend(label, cost, link);
+-                    if cost.time <= until
++                    let layer = self.layer_after(layer, link.to);
++                    let node = self.arrival_node(layer, link.arrival);
++                    // The earliest time at the target, and what determines the order: adding the
++                    // same minutes to all costs at a place keeps their order there.
++                    let (end, time) = match &self.ahead {
++                        Some(ahead) => {
++                            let Some(end) = ahead.bound(link, cost) else {
++                                continue;
++                            };
++                            let minutes = ahead.minutes[link.to].unwrap_or(0);
++                            (end.time, cost.time + minutes)
++                        }
++                        None => (cost.time, cost.time),
++                    };
++                    if end <= until
+                         && cost.transfers <= bounds.transfers
+-                        && link.to != self.from
+-                        && (!bounds.by_node || self.is_within_bounds(link.arrival, cost))
+-                        && !self.fronts.covers(link.arrival, cost, keep)
++                        && self.place(layer, link.to) != self.from
++                        && (arrival.is_some() || !self.start.excludes(link))
++                        && (!bounds.by_node || self.is_within_bounds(node, cost))
++                        && !self.fronts.covers(node, cost, keep)
+                     {
+-                        self.queue.push(Reverse((cost, link.arrival)));
++                        self.queue.push(Reverse((Cost { time, ..cost }, node)));
+                     }
+                 }
+             }
+-            if let Some(Reverse((cost, arrival))) = self.queue.pop() {
+-                next = Some((cost, Some(arrival)));
++            if let Some(Reverse((mut cost, node))) = self.queue.pop() {
++                if cost.time > until {
++                    break;
++                }
++                if let Some(ahead) = &self.ahead {
++                    let (_, arrival) = self.split_arrival(node);
++                    let (stop, _) = network.arrivals()[arrival];
++                    cost.time -= ahead.minutes[stop].unwrap_or(0);
++                }
++                next = Some((cost, Some(node)));
+             }
+         }
+         for &target in targets {
+@@ -380,12 +698,12 @@ impl<'n> Search<'n> {
+ 
+     /// Finds the latest time at which each node can still lead to some target at the time the
+     /// last pass found for it. Nodes that the pass did not reach by then are left out.
+-    fn find_latest(&mut self, targets: &[StopId]) {
++    fn find_latest(&mut self, targets: &[Place]) {
++        let seeds = self.target_bounds(targets, |cost| cost.time);
+         let mut latest = std::mem::replace(&mut self.latest, NodeBounds::new(0));
+         self.find_bounds(
+             &mut latest,
+-            targets,
+-            |cost| cost.time,
++            &seeds,
+             |node, time| self.fronts.costs(node).any(|cost| cost.time <= time),
+             |link, time| {
+                 let ready = link.latest_ready(time)?;
+@@ -397,30 +715,34 @@ impl<'n> Search<'n> {
+ 
+     /// Finds the most transfers with which each node can still lead to some target with the
+     /// transfers the last pass found for it, whatever the time.
+-    fn find_most_transfers(&mut self, targets: &[StopId]) {
++    fn find_most_transfers(&mut self, targets: &[Place]) {
++        let seeds = self.target_bounds(targets, |cost| cost.transfers.into());
+         let mut most = std::mem::replace(&mut self.most_transfers, NodeBounds::new(0));
+         self.find_bounds(
+             &mut most,
+-            targets,
+-            |cost| cost.transfers.into(),
++            &seeds,
+             |node, _| self.latest.of[node].is_some(),
+             |_, transfers| Some((transfers, transfers.checked_sub(1))),
+         );
+         self.most_transfers = most;
+     }
+ 
+-    /// Dijkstra's algorithm backwards from all targets. `value` is the part of a cost to find
+-    /// bounds for, `is_useful` says whether a node may have a bound, and `before` turns the bound
+-    /// after a link into those before it: for arrivals with the same label, and with another.
++    /// The bounds at the targets themselves: the part of their best costs given by `value`.
++    fn target_bounds(&self, targets: &[Place], value: impl Fn(Cost) -> u64) -> Vec<(usize, u64)> {
++        let bound = |&target: &Place| Some((self.stop_node(target), value(self.first[target]?)));
++        targets.iter().filter_map(bound).collect()
++    }
++
++    /// Dijkstra's algorithm backwards from all targets. `seeds` are the nodes of the targets with
++    /// their bounds, `is_useful` says whether a node may have a bound, and `before` turns the
++    /// bound after a link into those before it: for arrivals with the same label, and with another.
+     fn find_bounds(
+         &self,
+         bounds: &mut NodeBounds,
+-        targets: &[StopId],
+-        value: impl Fn(Cost) -> u64,
++        seeds: &[(usize, u64)],
+         is_useful: impl Fn(usize, u64) -> bool,
+         before: impl Fn(&Link, u64) -> Option<(u64, Option<u64>)>,
+     ) {
+-        let network = self.network;
+         let NodeBounds { of, touched } = bounds;
+         for node in touched.drain(..) {
+             of[node] = None;
+@@ -434,50 +756,46 @@ impl<'n> Search<'n> {
+                 queue.push((bound, node));
+             }
+         };
+-        for &target in targets {
+-            if let Some(cost) = self.first[target] {
+-                offer(of, &mut queue, self.stop_node(target), value(cost));
+-            }
++        for &(node, bound) in seeds {
++            offer(of, &mut queue, node, bound);
+         }
+         while let Some((bound, node)) = queue.pop() {
+             if of[node] != Some(bound) {
+                 continue; // replaced by a larger one
+             }
+-            if let Some(stop) = node.checked_sub(network.arrivals().len()) {
+-                for arrival in network.arrivals_at(stop) {
+-                    offer(of, &mut queue, arrival, bound);
+-                }
+-                continue;
+-            }
+-            for link in network.links_into(node) {
+-                if link.from == self.from || !self.may_leave(link.from) {
+-                    continue;
+-                }
+-                let Some((same, other)) = before(link, bound) else {
+-                    continue;
+-                };
+-                if let Some(arrival) = network.find_arrival(link.from, link.label) {
+-                    offer(of, &mut queue, arrival, same);
+-                }
+-                if let Some(other) = other {
+-                    offer(of, &mut queue, self.stop_node(link.from), other);
++            self.visit_before(node, |previous| match previous {
++                Before::Arrival(arrival) => offer(of, &mut queue, arrival, bound),
++                Before::Link { link, same, any } => {
++                    let Some((bound, other)) = before(link, bound) else {
++                        return;
++                    };
++                    if let Some(arrival) = same {
++                        offer(of, &mut queue, arrival, bound);
++                    }
++                    if let Some(other) = other {
++                        offer(of, &mut queue, any, other);
++                    }
+                 }
+-            }
++            });
+         }
+     }
+ 
+-    /// The best route to `to`, which must be the only target of the last call of `best_costs`.
++    /// The best route to `to`, which must be the only target of the last call of `best_costs` or
++    /// `best_costs_until`: its links after the start.
+     ///
+     /// Once it is known what may remain to be done after each arrival, the smallest stop sequence
+     /// is found by following all routes that share it at once, and then the smallest labels along
+     /// it one by one.
+-    pub fn best_route(&self, to: StopId) -> Option<Vec<Hop>> {
++    pub fn best_route(&mut self, to: StopId) -> Option<Vec<Hop>> {
++        let to = self.last_place(to);
+         let total = self.first[to]?;
+         if to == self.from {
+             return Some(Vec::new());
+         }
+-        let rests = self.find_rests(to, total);
++        let mut rests = std::mem::replace(&mut self.rests, Fronts::new(0));
++        self.find_rests(&mut rests, to, total);
+         let (stops, steps) = self.smallest_stops(&rests, total);
++        self.rests = rests;
+         Some(self.smallest_labels(&stops, &steps, total))
+     }
+ 
+@@ -501,58 +819,53 @@ impl<'n> Search<'n> {
+ 
+     /// For every node on a best route to `to`, what may remain to be done there: the same search
+     /// backwards.
+-    fn find_rests(&self, to: StopId, total: Cost) -> Fronts {
+-        let network = self.network;
+-        let mut rests = Fronts::new(self.fronts.last.len());
++    fn find_rests(&self, rests: &mut Fronts, to: Place, total: Cost) {
++        rests.clear();
+         let mut queue = BinaryHeap::new();
+         let offer = |rests: &Fronts, queue: &mut BinaryHeap<_>, node: usize, rest: Cost| {
+             if self.fronts.fits(node, rest, total) && !rests.covers(node, rest, Keep::All) {
+                 queue.push(Reverse((rest, node)));
+             }
+         };
+-        offer(&rests, &mut queue, self.stop_node(to), Cost::at(0));
++        offer(rests, &mut queue, self.stop_node(to), Cost::at(0));
+         while let Some(Reverse((rest, node))) = queue.pop() {
+             if rests.covers(node, rest, Keep::All) {
+                 continue;
+             }
+             rests.add(node, rest);
+-            if let Some(stop) = node.checked_sub(network.arrivals().len()) {
+-                for arrival in network.arrivals_at(stop) {
+-                    offer(&rests, &mut queue, arrival, rest);
+-                }
+-                continue;
+-            }
+-            for link in network.links_into(node) {
+-                if link.from == self.from || !self.may_leave(link.from) {
+-                    continue;
+-                }
+-                let Some((same, other)) = self.rests_before(link, rest, total) else {
+-                    continue;
+-                };
+-                if let Some(arrival) = network.find_arrival(link.from, link.label) {
+-                    offer(&rests, &mut queue, arrival, same);
+-                }
+-                if let Some(other) = other {
+-                    offer(&rests, &mut queue, self.stop_node(link.from), other);
++            self.visit_before(node, |previous| match previous {
++                Before::Arrival(arrival) => offer(rests, &mut queue, arrival, rest),
++                Before::Link { link, same, any } => {
++                    let Some((rest, other)) = self.rests_before(link, rest, total) else {
++                        return;
++                    };
++                    if let Some(arrival) = same {
++                        offer(rests, &mut queue, arrival, rest);
++                    }
++                    if let Some(other) = other {
++                        offer(rests, &mut queue, any, other);
++                    }
+                 }
+-            }
++            });
+         }
+-        rests
+     }
+ 
+     /// The smallest stop sequence of the best routes, and for each of its links the costs after
+     /// it of the best routes that share the sequence so far.
+     fn smallest_stops(&self, rests: &Fronts, total: Cost) -> (Vec<StopId>, Vec<Vec<Step>>) {
+         let network = self.network;
+-        let mut stop = self.from;
++        let (mut layer, mut stop) = self.split_place(self.from);
+         let mut stops = vec![stop];
+         let mut steps: Vec<Vec<Step>> = Vec::new();
+-        for _ in 0..total.links {
++        for _ in self.start.cost.links..total.links {
+             let mut next: Vec<(&Link, Cost)> = Vec::new();
+             let mut collect = |links: &'n [Link], label: Option<Label>, cost: Cost| {
+                 for link in links {
+                     let cost = self.extend(label, cost, link);
+-                    if link.to != self.from && rests.fits(link.arrival, cost, total) {
++                    let layer = self.layer_after(layer, link.to);
++                    if self.place(layer, link.to) != self.from
++                        && rests.fits(self.arrival_node(layer, link.arrival), cost, total)
++                    {
+                         next.push((link, cost));
+                     }
+                 }
+@@ -571,7 +884,8 @@ impl<'n> Search<'n> {
+                     }
+                 }
+             } else {
+-                collect(network.links_from(stop), None, Cost::at(self.start_time));
++                collect(network.links_from(stop), self.start.label, self.start.cost);
++                next.retain(|(link, _)| !self.start.excludes(link));
+             }
+ 
+             stop = next
+@@ -579,6 +893,7 @@ impl<'n> Search<'n> {
+                 .map(|(link, _)| link.to)
+                 .min_by_key(|&stop| network.id(stop))
+                 .expect("a best route goes on until its last link");
++            layer = self.layer_after(layer, stop);
+             stops.push(stop);
+             let mut step: Vec<Step> = next
+                 .into_iter()
+@@ -636,9 +951,9 @@ impl<'n> Search<'n> {
+         }
+ 
+         let mut route: Vec<Hop> = Vec::new();
+-        let mut now = Cost::at(self.start_time);
++        let mut now = self.start.cost;
+         for (index, rests) in remaining.iter().rev().enumerate() {
+-            let last = route.last().map(|hop| hop.label);
++            let last = route.last().map_or(self.start.label, |hop| Some(hop.label));
+             let (label, cost, minutes) = rests
+                 .chunk_by(|a, b| a.0 == b.0)
+                 .find_map(|rests| {
+@@ -655,6 +970,7 @@ impl<'n> Search<'n> {
+                 to: stops[index + 1],
+                 label,
+                 minutes,
++                cost,
+             });
+         }
+         route
+@@ -792,7 +1108,7 @@ mod tests {
+             let limit = (random(2) == 0).then(|| random(4) as u32);
+             let most = limit.unwrap_or(u32::MAX);
+             // One search object for all pairs also checks that searches do not affect each other.
+-            let mut search = Search::new(&network, &avoided, limit);
++            let mut search = Search::new(&network, avoided.clone(), Vec::new(), limit);
+             for from in 0..6 {
+                 let start = if with_timetables {
+                     random(30) as u64
+diff --git a/tests/cli.rs b/tests/cli.rs
+index cafacba..18dfe9e 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -107,6 +107,34 @@ fn usage_errors_come_before_reading() {
+         &["route", "none", "S", "T", "--max-transfers", "-1"],
+         &["reach", "none", "S", "5", "--max-transfers", "1000001"],
+         &["batch", "none", "q", "--max-transfers=1"],
++        &["route", "none", "S", "T", "--via"],
++        &["reach", "none", "S", "5", "--via", "A"],
++        &["reach", "none", "S", "5", "--alternatives", "2"],
++        &["batch", "none", "q", "--alternatives", "2"],
++        &["route", "none", "S", "T", "--alternatives"],
++        &["route", "none", "S", "T", "--alternatives", "0"],
++        &["route", "none", "S", "T", "--alternatives", "101"],
++        &["route", "none", "S", "T", "--alternatives", "+1"],
++        &[
++            "route",
++            "none",
++            "S",
++            "T",
++            "--alternatives",
++            "2",
++            "--via",
++            "A",
++        ],
++        &[
++            "route",
++            "none",
++            "S",
++            "T",
++            "--alternatives",
++            "2",
++            "--alternatives",
++            "2",
++        ],
+         &[
+             "batch",
+             "none",
+@@ -134,6 +162,17 @@ fn failures_are_checked_in_order() {
+     assert_fails(run(DEMO, "", "route net S T --avoid --x"), 2, unknown);
+     assert_fails(run(DEMO, "", "reach net a\nb 1"), 2, unknown);
+     assert_fails(run(DEMO, "", "batch net none --avoid Q"), 2, unknown);
++    assert_fails(run(DEMO, "", "route net S T --via Q"), 2, unknown);
++    assert_fails(
++        run(DEMO, "", "route net S T --via A --avoid A --avoid Q"),
++        2,
++        unknown,
++    );
++    assert_fails(
++        run(DEMO, "", "batch net none --avoid A --via B --via A"),
++        2,
++        "error: via stop ",
++    );
+     assert_fails(run(DEMO, "", "batch net none"), 1, "error: ");
+     assert_fails(
+         run(DEMO, "\nS T\nS\nS Q", "batch net q"),
+@@ -368,3 +407,85 @@ fn transfers_elsewhere_and_limits() {
+         "S T 30 1 0\nS S 0 0 0\nX S -\n",
+     );
+ }
++
++#[test]
++fn via_stops() {
++    let net = "stop A\nstop B\nstop C\nstop D\nboth A B 2\nboth B C 3\nlink C D 4\nlink B D 1\n";
++    let run = |args: &str| {
++        let args: Vec<&str> = args.split(' ').collect();
++        transit("via", net.as_bytes(), b"A D\nA B\nB B\nD A", &args)
++    };
++    let route = |stops: &str, minutes: u32, links: u32| {
++        format!("route: {stops}\nminutes: {minutes}\nlinks: {links}\n")
++    };
++    assert_prints(
++        run("route net A D --via C"),
++        0,
++        &route("A -> B -> C -> D", 9, 3),
++    );
++    // The start counts once, and the end may be passed before the last via stop.
++    assert_prints(run("route net A A --via A"), 0, &route("A", 0, 0));
++    assert_prints(
++        run("route net A A --via A --via A"),
++        0,
++        &route("A -> B -> A", 4, 2),
++    );
++    assert_prints(
++        run("route net A B --via B --via C"),
++        0,
++        &route("A -> B -> C -> B", 8, 3),
++    );
++}
++
++#[test]
++fn via_stops_in_batch_with_avoided_ends() {
++    let net = "stop A\nstop B\nstop C\nstop D\nboth A B 2\nboth B C 3\nlink C D 4\nlink B D 1\n";
++    // B may be passed on the way to B, but not on the way to D.
++    assert_prints(
++        transit(
++            "via-batch",
++            net.as_bytes(),
++            b"A D\nA B\nB D\nB B",
++            &["batch", "net", "q", "--avoid", "B", "--via", "C"],
++        ),
++        0,
++        "A D -\nA B 8 3 0\nB D 7 2 0\nB B 6 2 0\n",
++    );
++}
++
++#[test]
++fn alternatives() {
++    let run = |net: &str, args: &str| {
++        let args: Vec<&str> = args.split(' ').collect();
++        transit("alternatives", net.as_bytes(), b"", &args)
++    };
++    let first = "route: S -> A -> T\nminutes: 25\nlinks: 2\n";
++    let second = "route: S -> B -> T\nminutes: 25\nlinks: 2\n";
++    let both = format!("{first}\n{second}");
++    assert_prints(run(DEMO, "route net S T --alternatives 3"), 0, &both);
++    assert_prints(run(DEMO, "route net S T --alternatives 1"), 0, first);
++    assert_prints(
++        run(DEMO, "route net S T --alternatives 100 --avoid A"),
++        0,
++        second,
++    );
++    assert_prints(run(DEMO, "route net T S --alternatives 2"), 3, "no route\n");
++    assert_prints(
++        run(DEMO, "route net S S --alternatives 2"),
++        0,
++        "route: S\nminutes: 0\nlinks: 0\n",
++    );
++
++    // The best route visits X twice. Parallel links of one line are one route, those of another
++    // line are not.
++    let net = "interchange Y 1\ntransfer 50\nstop S\nstop X\nstop Y\nstop T\n\
++               link S X 5 red\nlink S X 6 red\nboth X Y 2 red\nlink Y X 2 blue\n\
++               link X T 5 blue\nlink X T 70 red\n";
++    assert_prints(
++        run(net, "route net S T --alternatives 9"),
++        0,
++        "route: S -> X -> T\nminutes: 60\nlinks: 2\ntransfers: 1\n\
++         ride red: S -> X\nride blue: X -> T\n\n\
++         route: S -> X -> T\nminutes: 75\nlinks: 2\ntransfers: 0\nride red: S -> X -> T\n",
++    );
++}

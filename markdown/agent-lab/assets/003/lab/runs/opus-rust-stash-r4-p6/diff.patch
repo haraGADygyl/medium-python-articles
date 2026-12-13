@@ -1,0 +1,526 @@
+ src/protocol.rs |   5 ++
+ src/session.rs  | 249 ++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ src/store.rs    | 136 ++++++++++++++++++++++++++-----
+ 3 files changed, 360 insertions(+), 30 deletions(-)
+
+diff --git a/src/protocol.rs b/src/protocol.rs
+index f1aa938..7bb726a 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -21,6 +21,7 @@ pub enum Error {
+     IndexOutOfRange,
+     InvalidDatabase,
+     SameDatabase,
++    SameKey,
+ }
+ 
+ impl fmt::Display for Error {
+@@ -43,6 +44,7 @@ impl fmt::Display for Error {
+             Error::IndexOutOfRange => "index out of range",
+             Error::InvalidDatabase => "invalid database",
+             Error::SameDatabase => "same database",
++            Error::SameKey => "same key",
+         })
+     }
+ }
+@@ -51,6 +53,8 @@ impl fmt::Display for Error {
+ pub enum Response {
+     Ok,
+     Text(String),
++    /// Printed as it is, unquoted.
++    Word(&'static str),
+     Nil,
+     Integer(i64),
+     List(Vec<String>),
+@@ -67,6 +71,7 @@ impl fmt::Display for Response {
+         match self {
+             Response::Ok => f.write_str("OK"),
+             Response::Text(text) => write_quoted(f, text),
++            Response::Word(word) => f.write_str(word),
+             Response::Nil => f.write_str("(nil)"),
+             Response::Integer(n) => write!(f, "(integer) {n}"),
+             Response::List(items) => {
+diff --git a/src/session.rs b/src/session.rs
+index 278efe4..b698d01 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -1,5 +1,7 @@
+ //! Command parsing and execution.
+ 
++use std::ops::Range;
++
+ use crate::glob::Pattern;
+ use crate::protocol::{Error, Response, parse_integer, parse_integer_argument, tokenize};
+ use crate::snapshot;
+@@ -189,18 +191,82 @@ impl Session {
+             "LRANGE" => {
+                 let [key, start, stop] = exactly(args)?;
+                 let (start, stop) = (parse_integer_argument(start)?, parse_integer_argument(stop)?);
++                let elements = self.store.list(key)?.map_or_else(Vec::new, |list| {
++                    list.range(resolve_range(start, stop, list)).cloned().collect()
++                });
++                Ok(Response::List(elements))
++            }
++            "LTRIM" => {
++                let [key, start, stop] = exactly(args)?;
++                let (start, stop) = (parse_integer_argument(start)?, parse_integer_argument(stop)?);
++                if let Some(list) = self.store.list(key)? {
++                    let kept = resolve_range(start, stop, list);
++                    let after = list.len() - kept.end;
++                    self.store.pop(key, End::Tail, after)?;
++                    self.store.pop(key, End::Head, kept.start)?;
++                }
++                Ok(Response::Ok)
++            }
++            "LREM" => {
++                let [key, count, element] = exactly(args)?;
++                let count = parse_integer_argument(count)?;
++                let end = if count < 0 { End::Tail } else { End::Head };
++                let limit = match count {
++                    0 => usize::MAX,
++                    _ => usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX),
++                };
++                let removed = self.store.remove_elements(key, end, limit, element)?;
++                Ok(Response::Integer(removed as i64))
++            }
++            "LINSERT" => {
++                let [key, place, pivot, element] = exactly(args)?;
++                let offset = match place.to_ascii_uppercase().as_str() {
++                    "BEFORE" => 0,
++                    "AFTER" => 1,
++                    _ => return Err(Error::Syntax),
++                };
+                 let Some(list) = self.store.list(key)? else {
+-                    return Ok(Response::List(Vec::new()));
++                    return Ok(Response::Integer(0));
+                 };
+-                let start = from_head(start, list).max(0);
+-                let stop = from_head(stop, list).min(list.len() as i64 - 1);
+-                let elements = if start <= stop {
+-                    list.range(start as usize..=stop as usize).cloned().collect()
+-                } else {
+-                    Vec::new()
++                let Some(at) = list.iter().position(|e| e == pivot) else {
++                    return Ok(Response::Integer(-1));
+                 };
+-                Ok(Response::List(elements))
++                let length = self.store.insert_element(key, at + offset, element.clone())?;
++                Ok(Response::Integer(length as i64))
++            }
++            "TYPE" => {
++                let [key] = exactly(args)?;
++                Ok(Response::Word(match self.store.get(key).map(|entry| &entry.value) {
++                    Some(Value::Text(_)) => "string",
++                    Some(Value::Hash(_)) => "hash",
++                    Some(Value::List(_)) => "list",
++                    None => "none",
++                }))
+             }
++            "RENAME" => {
++                let [key, new_key] = exactly(args)?;
++                self.store.get(key).ok_or(Error::NoSuchKey)?;
++                if key != new_key {
++                    self.store.move_key(key, self.store.selected(), new_key);
++                }
++                Ok(Response::Ok)
++            }
++            "RENAMENX" => {
++                let [key, new_key] = exactly(args)?;
++                self.store.get(key).ok_or(Error::NoSuchKey)?;
++                // This covers equal names too.
++                let renames = self.store.get(new_key).is_none();
++                if renames {
++                    self.store.move_key(key, self.store.selected(), new_key);
++                }
++                Ok(Response::Integer(renames.into()))
++            }
++            "COPY" => match args {
++                [source, destination, options @ ..] if options.len() <= 3 => {
++                    self.copy(source, destination, options)
++                }
++                _ => Err(Error::ArgumentCount),
++            },
+             "LSET" => {
+                 let [key, index, element] = exactly(args)?;
+                 let index = parse_integer_argument(index)?;
+@@ -221,7 +287,11 @@ impl Session {
+                 if to == self.store.selected() {
+                     return Err(Error::SameDatabase);
+                 }
+-                Ok(Response::Integer(self.store.move_key(key, to).into()))
++                let moves = self.store.get(key).is_some() && !self.store.exists_in(to, key);
++                if moves {
++                    self.store.move_key(key, to, key);
++                }
++                Ok(Response::Integer(moves.into()))
+             }
+             "SWAPDB" => {
+                 let [a, b] = exactly(args)?;
+@@ -277,6 +347,40 @@ impl Session {
+         Ok(Response::Integer(new))
+     }
+ 
++    fn copy(
++        &mut self,
++        source: &str,
++        destination: &str,
++        mut options: &[String],
++    ) -> Result<Response, Error> {
++        let mut database = None;
++        let mut replace = false;
++        while let [word, rest @ ..] = options {
++            options = if word.eq_ignore_ascii_case("DB") && database.is_none() {
++                let (index, rest) = rest.split_first().ok_or(Error::Syntax)?;
++                database = Some(parse_database(index)?);
++                rest
++            } else if word.eq_ignore_ascii_case("REPLACE") && !replace {
++                replace = true;
++                rest
++            } else {
++                return Err(Error::Syntax);
++            };
++        }
++        let database = database.unwrap_or(self.store.selected());
++        if source == destination && database == self.store.selected() {
++            return Err(Error::SameKey);
++        }
++        let Some(entry) = self.store.get(source) else {
++            return Ok(Response::Integer(0));
++        };
++        if !replace && self.store.exists_in(database, destination) {
++            return Ok(Response::Integer(0));
++        }
++        self.store.set_in(database, destination.to_owned(), entry.clone());
++        Ok(Response::Integer(1))
++    }
++
+     fn push(&mut self, end: End, args: &[String]) -> Result<Response, Error> {
+         match args {
+             [key, elements @ ..] if !elements.is_empty() => {
+@@ -355,6 +459,14 @@ fn from_head(index: i64, list: &List) -> i64 {
+     if index < 0 { index + list.len() as i64 } else { index }
+ }
+ 
++/// The positions from `start` to `stop`, both included, that lie in the list; an
++/// empty range at its head if there are none.
++fn resolve_range(start: i64, stop: i64, list: &List) -> Range<usize> {
++    let start = from_head(start, list).max(0);
++    let stop = from_head(stop, list).min(list.len() as i64 - 1);
++    if start <= stop { start as usize..stop as usize + 1 } else { 0..0 }
++}
++
+ fn text_or_nil(text: Option<&String>) -> Response {
+     text.map_or(Response::Nil, |text| Response::Text(text.clone()))
+ }
+@@ -904,6 +1016,125 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn key_management() {
++        check(
++            r#"
++            TYPE => ERR wrong number of arguments
++            RENAME a => ERR wrong number of arguments
++            RENAMENX a b c => ERR wrong number of arguments
++            COPY a => ERR wrong number of arguments
++            COPY a b DB 1 REPLACE x => ERR wrong number of arguments
++            COPY a a => ERR same key
++            COPY a a DB +0 REPLACE => ERR same key
++            COPY a a FOO => ERR syntax error
++            COPY a b DB => ERR syntax error
++            COPY a b REPLACE DB => ERR syntax error
++            COPY a b REPLACE replace => ERR syntax error
++            COPY a b DB x => ERR not an integer
++            COPY a a DB 16 => ERR invalid database
++            COPY a b DB 1 x => ERR syntax error
++            COPY a b => (integer) 0
++            RENAME a a => ERR no such key
++            RENAMENX a a => ERR no such key
++            TYPE a => none
++            SET a 1 EX 5 => OK
++            TYPE a => string
++            RENAME a a => OK
++            RENAMENX a a => (integer) 0
++            TTL a => (integer) 5
++            HSET h f 1 => (integer) 1
++            type h => hash
++            RENAMENX a h => (integer) 0
++            BEGIN => OK
++            RENAME a h => OK
++            TTL h => (integer) 5
++            EXISTS a => (integer) 0
++            RENAMENX h b => (integer) 1
++            TTL b => (integer) 5
++            SET b 2 => OK
++            ROLLBACK => OK
++            GET a => "1"
++            EXISTS b => (integer) 0
++            HGETALL h => (hash) 1 "f" "1"
++            TTL h => (integer) -1
++            RENAME h a => OK
++            TTL a => (integer) -1
++            RPUSH l x => (integer) 1
++            EXPIRE l 3 => (integer) 1
++            BEGIN => OK
++            COPY l a => (integer) 0
++            COPY l a REPLACE db 0 => (integer) 1
++            COPY l l db 2 => (integer) 1
++            RPUSH l y => (integer) 2
++            LRANGE a 0 -1 => (list) 1 "x"
++            SELECT 2 => OK
++            LPUSH l z => (integer) 2
++            TTL l => (integer) 3
++            COPY l a DB 0 => (integer) 0
++            ROLLBACK => OK
++            EXISTS l => (integer) 0
++            SELECT 0 => OK
++            LLEN l => (integer) 1
++            HGET a f => "1"
++            TICK 3 => (integer) 3
++            RENAME l a => ERR no such key
++            COPY l a REPLACE => (integer) 0
++            RENAMENX a l => (integer) 1
++            TTL l => (integer) -1
++            "#,
++        );
++    }
++
++    #[test]
++    fn list_editing() {
++        check(
++            r#"
++            LTRIM l 0 x => ERR not an integer
++            LREM l x a => ERR not an integer
++            LINSERT l NEAR a b => ERR syntax error
++            LINSERT l BEFORE a => ERR wrong number of arguments
++            LTRIM l 0 0 => OK
++            LREM l 0 a => (integer) 0
++            LINSERT l after a b => (integer) 0
++            RPUSH l a b a c a b => (integer) 6
++            EXPIRE l 9 => (integer) 1
++            BEGIN => OK
++            LREM l -2 a => (integer) 2
++            LRANGE l 0 -1 => (list) 4 "a" "b" "c" "b"
++            LINSERT l BEFORE b x => (integer) 5
++            LINSERT l After b y => (integer) 6
++            LINSERT l AFTER none y => (integer) -1
++            LRANGE l 0 -1 => (list) 6 "a" "x" "b" "y" "c" "b"
++            LREM l 1 b => (integer) 1
++            LREM l -9223372036854775808 b => (integer) 1
++            LREM l 5 b => (integer) 0
++            LTRIM l 1 -2 => OK
++            LRANGE l 0 -1 => (list) 2 "x" "y"
++            TTL l => (integer) 9
++            LTRIM l 5 9 => OK
++            EXISTS l => (integer) 0
++            RPUSH l q q => (integer) 2
++            LREM l 0 q => (integer) 2
++            TYPE l => none
++            ROLLBACK => OK
++            LRANGE l 0 -1 => (list) 6 "a" "b" "a" "c" "a" "b"
++            TTL l => (integer) 9
++            BEGIN => OK
++            LREM l 2 a => (integer) 2
++            LRANGE l 0 -1 => (list) 4 "b" "c" "a" "b"
++            ROLLBACK => OK
++            LTRIM l -9223372036854775808 9223372036854775807 => OK
++            LLEN l => (integer) 6
++            SET s 1 => OK
++            LTRIM s 0 0 => ERR wrong type
++            LREM s 0 a => ERR wrong type
++            LINSERT s BEFORE a b => ERR wrong type
++            LINSERT s x a b => ERR syntax error
++            "#,
++        );
++    }
++
+     #[test]
+     fn nested_transactions_and_expiry() {
+         check(
+diff --git a/src/store.rs b/src/store.rs
+index 748a9b8..75cb863 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -78,10 +78,15 @@ enum Undo {
+     Pop { key: String, end: End, elements: Vec<String> },
+     /// Put back one element of the list at the key.
+     Element { key: String, index: usize, old: String },
++    /// Take out one inserted element of the list at the key.
++    Insert { key: String, index: usize },
++    /// Put back equal elements of the list at the key, at the ascending positions
++    /// that they had before any was removed.
++    Remove { key: String, element: String, indexes: Vec<usize> },
+     /// Put back the whole contents of the database.
+     Flush(Entries),
+-    /// Move the key back from database `to`, and put back what `to` held there.
+-    Move { key: String, to: usize, old: Option<Entry> },
++    /// Move the key back from `new_key` in database `to`, and put back what that held.
++    Move { key: String, to: usize, new_key: String, old: Option<Entry> },
+     /// Swap with the other database again.
+     Swap(usize),
+ }
+@@ -160,24 +165,24 @@ impl Store {
+         }
+     }
+ 
+-    /// Moves the key from the selected database to another one; answers whether
+-    /// it did, which takes a key that exists here and not there.
+-    pub fn move_key(&mut self, key: &str, to: usize) -> bool {
+-        let exists_there =
+-            self.databases[to].get(key).is_some_and(|entry| entry.is_live(self.clock));
+-        if exists_there || self.get(key).is_none() {
+-            return false;
++    /// Whether the key exists in the given database.
++    pub fn exists_in(&self, database: usize, key: &str) -> bool {
++        self.databases[database].get(key).is_some_and(|entry| entry.is_live(self.clock))
++    }
++
++    /// Moves the key, if it exists in the selected database, to `new_key` in
++    /// database `to`, replacing what that held. The two must be different places.
++    pub fn move_key(&mut self, key: &str, to: usize, new_key: &str) {
++        if self.get(key).is_none() {
++            return;
+         }
+         let Some((key, entry)) = self.entries_mut().remove_entry(key) else {
+-            return false;
++            return;
+         };
++        let old = self.databases[to].insert(new_key.to_owned(), entry);
+         if self.in_transaction() {
+-            let old = self.databases[to].insert(key.clone(), entry);
+-            self.record(Undo::Move { key, to, old });
+-        } else {
+-            self.databases[to].insert(key, entry);
++            self.record(Undo::Move { key, to, new_key: new_key.to_owned(), old });
+         }
+-        true
+     }
+ 
+     /// Swaps the whole contents of two databases.
+@@ -189,11 +194,16 @@ impl Store {
+     }
+ 
+     pub fn set(&mut self, key: String, entry: Entry) {
++        self.set_in(self.selected, key, entry);
++    }
++
++    /// Like `set`, in the given database.
++    pub fn set_in(&mut self, database: usize, key: String, entry: Entry) {
+         if self.in_transaction() {
+-            let old = self.entries_mut().insert(key.clone(), entry);
+-            self.record(Undo::Entry(key, old));
++            let old = self.databases[database].insert(key.clone(), entry);
++            self.undo.push((database, Undo::Entry(key, old)));
+         } else {
+-            self.entries_mut().insert(key, entry);
++            self.databases[database].insert(key, entry);
+         }
+     }
+ 
+@@ -341,6 +351,73 @@ impl Store {
+         Ok(())
+     }
+ 
++    /// Inserts an element so that it ends up at `index`, which is at most the
++    /// length; answers the new length.
++    pub fn insert_element(
++        &mut self,
++        key: &str,
++        index: usize,
++        element: String,
++    ) -> Result<usize, Error> {
++        let list = self.list_mut(key)?;
++        list.insert(index, element);
++        let length = list.len();
++        if self.in_transaction() {
++            self.record(Undo::Insert { key: key.to_owned(), index });
++        }
++        Ok(length)
++    }
++
++    /// Removes up to `limit` elements equal to `element`, the ones nearest to the
++    /// given end, and the key with its last element; answers how many.
++    pub fn remove_elements(
++        &mut self,
++        key: &str,
++        end: End,
++        limit: usize,
++        element: &str,
++    ) -> Result<usize, Error> {
++        let Some(list) = self.list(key)? else {
++            return Ok(0);
++        };
++        let matching =
++            list.iter().enumerate().filter(|(_, e)| *e == element).map(|(index, _)| index);
++        let mut indexes: Vec<usize> = match end {
++            End::Head => matching.take(limit).collect(),
++            End::Tail => matching.rev().take(limit).collect(),
++        };
++        if end == End::Tail {
++            indexes.reverse();
++        }
++        let removed = indexes.len();
++        let list = self.list_mut(key)?;
++        match indexes[..] {
++            [] => return Ok(0),
++            // Cheap near either end, unlike a pass over the whole list.
++            [index] => {
++                list.remove(index);
++            }
++            _ => {
++                let mut next = indexes.iter().copied().peekable();
++                let mut at = 0;
++                list.retain(|_| {
++                    let keep = next.next_if_eq(&at).is_none();
++                    at += 1;
++                    keep
++                });
++            }
++        }
++        let emptied = list.is_empty();
++        if self.in_transaction() {
++            let (key, element) = (key.to_owned(), element.to_owned());
++            self.record(Undo::Remove { key, element, indexes });
++        }
++        if emptied {
++            self.remove(key);
++        }
++        Ok(removed)
++    }
++
+     /// The stored list at the key, whatever its expiry.
+     fn list_mut(&mut self, key: &str) -> Result<&mut List, Error> {
+         list_in(self.entries_mut(), key)
+@@ -402,11 +479,28 @@ impl Store {
+                         *slot = old;
+                     }
+                 }
++                Undo::Insert { key, index } => {
++                    list_in(entries, &key)?.remove(index);
++                }
++                Undo::Remove { key, element, indexes } => {
++                    let list = list_in(entries, &key)?;
++                    if let [index] = indexes[..] {
++                        list.insert(index, element);
++                        continue;
++                    }
++                    let mut kept = std::mem::take(list).into_iter();
++                    for index in indexes {
++                        let before = index - list.len();
++                        list.extend(kept.by_ref().take(before));
++                        list.push_back(element.clone());
++                    }
++                    list.extend(kept);
++                }
+                 Undo::Flush(old) => *entries = old,
+-                Undo::Move { key, to, old } => {
++                Undo::Move { key, to, new_key, old } => {
+                     let moved = match old {
+-                        Some(old) => self.databases[to].insert(key.clone(), old),
+-                        None => self.databases[to].remove(&key),
++                        Some(old) => self.databases[to].insert(new_key, old),
++                        None => self.databases[to].remove(&new_key),
+                     };
+                     if let Some(entry) = moved {
+                         self.databases[database].insert(key, entry);

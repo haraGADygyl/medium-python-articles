@@ -1,0 +1,566 @@
+ src/journal.rs |  41 ++++++++++++----
+ src/main.rs    |  90 ++++++++++++++++++++++++++++-------
+ src/report.rs  | 148 ++++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ tests/cli.rs   |  52 +++++++++++++++++---
+ 4 files changed, 283 insertions(+), 48 deletions(-)
+
+diff --git a/src/journal.rs b/src/journal.rs
+index 7909301..9247bfb 100644
+--- a/src/journal.rs
++++ b/src/journal.rs
+@@ -230,7 +230,7 @@ fn days_in_month(y: u32, m: u32) -> u32 {
+ }
+ 
+ /// `b` must be exactly the ten bytes `YYYY-MM-DD` of a real date.
+-fn valid_date(b: &[u8]) -> bool {
++pub fn valid_date(b: &[u8]) -> bool {
+     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+         return false;
+     }
+@@ -270,6 +270,8 @@ struct Validator {
+     seen: HashMap<PathBuf, usize>,
+     /// Canonical paths of the files being read, outermost first.
+     active: Vec<PathBuf>,
++    /// Transactions that passed reading, in reading order, awaiting settling.
++    txns: Vec<Txn>,
+ }
+ 
+ /// A file being read.
+@@ -438,18 +440,13 @@ impl Validator {
+         Ok((value, code.to_string()))
+     }
+ 
+-    /// Validates the current transaction as a whole and applies its postings.
++    /// Ends the current transaction while reading: checks its number of postings
++    /// and of missing amounts, then keeps it for settling.
+     fn finish(&mut self) -> Result<(), Failure> {
+-        let Some(Txn {
+-            line: h,
+-            date,
+-            description,
+-            meta: txn_meta,
+-            mut postings,
+-        }) = self.txn.take()
+-        else {
++        let Some(txn) = self.txn.take() else {
+             return Ok(());
+         };
++        let (h, postings) = (txn.line, &txn.postings);
+         if postings.len() < 2 {
+             return fail(h, "a transaction needs at least two postings");
+         }
+@@ -468,6 +465,23 @@ impl Validator {
+                 return fail(h, "a posting that omits its amount must not precede an assignment to the same account");
+             }
+         }
++        self.txns.push(txn);
++        Ok(())
++    }
++
++    /// Settles one transaction, in date order: its assigned amounts, running sums,
++    /// missing amount and zero sums, then its postings applied to the balances.
++    fn settle(&mut self, txn: Txn) -> Result<(), Failure> {
++        let Txn {
++            line: h,
++            date,
++            description,
++            meta: txn_meta,
++            mut postings,
++        } = txn;
++        let missing: Vec<usize> = (0..postings.len())
++            .filter(|&i| postings[i].omits_amount())
++            .collect();
+ 
+         // Assigned amounts, in posting order: the target minus the account's own
+         // balance just before the posting, counting this transaction's earlier postings.
+@@ -693,6 +707,13 @@ pub fn validate(file: &Path, content: &str) -> Result<Journal, Failure> {
+         index: 0,
+     };
+     v.read(content, &frame)?;
++    // Settling runs in date order; the sort is stable, so reading order is kept
++    // among transactions with the same date.
++    let mut txns = std::mem::take(&mut v.txns);
++    txns.sort_by(|a, b| a.date.cmp(&b.date));
++    for txn in txns {
++        v.settle(txn)?;
++    }
+     Ok(Journal {
+         transactions: v.transactions,
+         entries: v.entries,
+diff --git a/src/main.rs b/src/main.rs
+index 1e85656..b731c14 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -14,16 +14,18 @@ use std::path::Path;
+ use std::process::ExitCode;
+ 
+ use filter::Filter;
++use report::{Period, Range};
+ 
+-const USAGE: &str = "usage: tally check FILE | tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT] \
+-    | tally register FILE ACCOUNT [--where FILTER]... | tally meta FILE KEY [--where FILTER]... [ACCOUNT] \
++const USAGE: &str = "usage: tally check FILE | tally balance FILE [--depth N] [--where FILTER]... [--begin DATE] [--end DATE] [ACCOUNT] \
++    | tally register FILE ACCOUNT [--where FILTER]... [--begin DATE] [--end DATE] [--period P] \
++    | tally meta FILE KEY [--where FILTER]... [ACCOUNT] \
+     | tally files FILE";
+ 
+ #[derive(Debug)]
+ enum Command {
+     Check { file: OsString },
+-    Balance { file: OsString, depth: Option<usize>, account: Option<String>, filters: Vec<Filter> },
+-    Register { file: OsString, account: String, filters: Vec<Filter> },
++    Balance { file: OsString, depth: Option<usize>, account: Option<String>, filters: Vec<Filter>, range: Range },
++    Register { file: OsString, account: String, filters: Vec<Filter>, range: Range, period: Option<Period> },
+     Meta { file: OsString, key: String, account: Option<String>, filters: Vec<Filter> },
+     Files { file: OsString },
+ }
+@@ -40,12 +42,22 @@ impl Command {
+     }
+ }
+ 
++/// Which options a command accepts after FILE.
++#[derive(Clone, Copy)]
++struct Allowed {
++    depth: bool,
++    range: bool,
++    period: bool,
++}
++
+ /// The arguments after FILE, split into positional arguments and options.
+ #[derive(Default)]
+ struct Rest {
+     positional: Vec<String>,
+     depth: Option<usize>,
+     filters: Vec<Filter>,
++    range: Range,
++    period: Option<Period>,
+ }
+ 
+ /// An option is any argument starting with `-`.
+@@ -65,14 +77,15 @@ fn parse_depth(arg: &OsStr) -> Option<usize> {
+     (depth >= 1).then_some(depth)
+ }
+ 
+-/// Splits the arguments after FILE. `--depth N` is accepted only when `depth_allowed`;
+-/// `--where FILTER` may repeat. Any other argument starting with `-` is a usage error.
+-fn split_rest(args: &[OsString], depth_allowed: bool) -> Result<Rest, String> {
++/// Splits the arguments after FILE, accepting only the options `allowed` names.
++/// Each of `--depth`, `--begin`, `--end` and `--period` may appear once; `--where FILTER`
++/// may repeat. Any other argument starting with `-` is a usage error.
++fn split_rest(args: &[OsString], allowed: Allowed) -> Result<Rest, String> {
+     let mut rest = Rest::default();
+     let mut i = 0;
+     while i < args.len() {
+         let arg = &args[i];
+-        if depth_allowed && arg == "--depth" {
++        if allowed.depth && arg == "--depth" {
+             if rest.depth.is_some() {
+                 return Err(USAGE.to_string());
+             }
+@@ -82,6 +95,29 @@ fn split_rest(args: &[OsString], depth_allowed: bool) -> Result<Rest, String> {
+                     .and_then(|v| parse_depth(v))
+                     .ok_or_else(|| USAGE.to_string())?,
+             );
++        } else if allowed.range && (arg == "--begin" || arg == "--end") {
++            let slot = if arg == "--begin" { &mut rest.range.begin } else { &mut rest.range.end };
++            if slot.is_some() {
++                return Err(USAGE.to_string());
++            }
++            i += 1;
++            let date = args
++                .get(i)
++                .and_then(|v| v.to_str())
++                .filter(|d| journal::valid_date(d.as_bytes()))
++                .ok_or_else(|| USAGE.to_string())?;
++            *slot = Some(date.to_string());
++        } else if allowed.period && arg == "--period" {
++            if rest.period.is_some() {
++                return Err(USAGE.to_string());
++            }
++            i += 1;
++            rest.period = Some(
++                args.get(i)
++                    .and_then(|v| v.to_str())
++                    .and_then(Period::parse)
++                    .ok_or_else(|| USAGE.to_string())?,
++            );
+         } else if arg == "--where" {
+             i += 1;
+             let filter = args
+@@ -101,14 +137,16 @@ fn split_rest(args: &[OsString], depth_allowed: bool) -> Result<Rest, String> {
+ }
+ 
+ /// Splits `FILE` (which must not be an option) from the other arguments.
+-fn file_and_rest(args: &[OsString], depth_allowed: bool) -> Result<(OsString, Rest), String> {
++fn file_and_rest(args: &[OsString], allowed: Allowed) -> Result<(OsString, Rest), String> {
+     let (file, options) = args.split_first().ok_or_else(|| USAGE.to_string())?;
+     if is_option(file) {
+         return Err(USAGE.to_string());
+     }
+-    Ok((file.clone(), split_rest(options, depth_allowed)?))
++    Ok((file.clone(), split_rest(options, allowed)?))
+ }
+ 
++const NO_OPTIONS: Allowed = Allowed { depth: false, range: false, period: false };
++
+ fn parse_args(args: &[OsString]) -> Result<Command, String> {
+     let (name, rest) = args.split_first().ok_or_else(|| USAGE.to_string())?;
+     match name.to_str() {
+@@ -117,28 +155,42 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
+             _ => Err(USAGE.to_string()),
+         },
+         Some("balance") => {
+-            let (file, options) = file_and_rest(rest, true)?;
++            let allowed = Allowed { depth: true, range: true, period: false };
++            let (file, options) = file_and_rest(rest, allowed)?;
+             let account = match options.positional.as_slice() {
+                 [] => None,
+                 [account] => Some(account.clone()),
+                 _ => return Err(USAGE.to_string()),
+             };
+-            Ok(Command::Balance { file, depth: options.depth, account, filters: options.filters })
++            Ok(Command::Balance {
++                file,
++                depth: options.depth,
++                account,
++                filters: options.filters,
++                range: options.range,
++            })
+         }
+         Some("register") => {
+-            let (file, options) = file_and_rest(rest, false)?;
++            let allowed = Allowed { depth: false, range: true, period: true };
++            let (file, options) = file_and_rest(rest, allowed)?;
+             let account = match options.positional.as_slice() {
+                 [account] => account.clone(),
+                 _ => return Err(USAGE.to_string()),
+             };
+-            Ok(Command::Register { file, account, filters: options.filters })
++            Ok(Command::Register {
++                file,
++                account,
++                filters: options.filters,
++                range: options.range,
++                period: options.period,
++            })
+         }
+         Some("files") => match rest {
+             [file] if !is_option(file) => Ok(Command::Files { file: file.clone() }),
+             _ => Err(USAGE.to_string()),
+         },
+         Some("meta") => {
+-            let (file, options) = file_and_rest(rest, false)?;
++            let (file, options) = file_and_rest(rest, NO_OPTIONS)?;
+             let (key, account) = match options.positional.as_slice() {
+                 [key] => (key.clone(), None),
+                 [key, account] => (key.clone(), Some(account.clone())),
+@@ -166,10 +218,12 @@ fn run(command: &Command, text: &str) -> Result<Vec<String>, journal::Failure> {
+             let noun = if n == 1 { "transaction" } else { "transactions" };
+             vec![format!("ok: {n} {noun}")]
+         }
+-        Command::Balance { depth, account, filters, .. } => {
+-            report::balance(&journal, account.as_deref(), *depth, filters)
++        Command::Balance { depth, account, filters, range, .. } => {
++            report::balance(&journal, account.as_deref(), *depth, filters, range)
++        }
++        Command::Register { account, filters, range, period, .. } => {
++            report::register(&journal, account, filters, range, *period)
+         }
+-        Command::Register { account, filters, .. } => report::register(&journal, account, filters),
+         Command::Meta { key, account, filters, .. } => {
+             report::meta(&journal, key, account.as_deref(), filters)
+         }
+diff --git a/src/report.rs b/src/report.rs
+index c38e484..3cadc96 100644
+--- a/src/report.rs
++++ b/src/report.rs
+@@ -6,14 +6,61 @@ use crate::filter::Filter;
+ use crate::journal::{Entry, Journal};
+ use crate::money::with_code;
+ 
++/// The dates a report covers: transactions on or after `begin` and before `end`.
++/// An open side is `None`. Dates are `YYYY-MM-DD`, so string order is date order.
++#[derive(Debug, Default, Clone)]
++pub struct Range {
++    pub begin: Option<String>,
++    pub end: Option<String>,
++}
++
++impl Range {
++    pub fn contains(&self, date: &str) -> bool {
++        self.begin.as_deref().is_none_or(|b| date >= b) && self.end.as_deref().is_none_or(|e| date < e)
++    }
++}
++
++/// The length of the periods of `register --period`.
++#[derive(Debug, Clone, Copy)]
++pub enum Period {
++    Month,
++    Quarter,
++    Year,
++}
++
++impl Period {
++    pub fn parse(s: &str) -> Option<Period> {
++        match s {
++            "month" => Some(Period::Month),
++            "quarter" => Some(Period::Quarter),
++            "year" => Some(Period::Year),
++            _ => None,
++        }
++    }
++
++    /// The label of the period containing the date `YYYY-MM-DD`.
++    fn label(self, date: &str) -> String {
++        let year = &date[..4];
++        let month: u32 = date[5..7].parse().unwrap_or(1);
++        match self {
++            Period::Month => format!("{year}-{month:02}"),
++            Period::Quarter => format!("{year}-Q{}", (month - 1) / 3 + 1),
++            Period::Year => year.to_string(),
++        }
++    }
++}
++
+ /// Whether `account` matches the filter `filter`: equal to it, or below it.
+ pub fn matches(account: &str, filter: &str) -> bool {
+     account == filter || account.strip_prefix(filter).is_some_and(|rest| rest.starts_with(':'))
+ }
+ 
+-/// Whether a posting is selected: it matches ACCOUNT (if given) and passes every filter.
+-fn selected(e: &Entry, account: Option<&str>, filters: &[Filter]) -> bool {
+-    account.is_none_or(|a| matches(&e.account, a)) && filters.iter().all(|f| f.accepts(&e.meta))
++/// Whether a posting is selected: it matches ACCOUNT (if given), its transaction is
++/// dated within `range`, and it passes every filter.
++fn selected(e: &Entry, account: Option<&str>, filters: &[Filter], range: &Range) -> bool {
++    account.is_none_or(|a| matches(&e.account, a))
++        && range.contains(&e.date)
++        && filters.iter().all(|f| f.accepts(&e.meta))
+ }
+ 
+ /// Keeps the first `depth` segments of an account name.
+@@ -27,10 +74,11 @@ pub fn balance(
+     filter: Option<&str>,
+     depth: Option<usize>,
+     filters: &[Filter],
++    range: &Range,
+ ) -> Vec<String> {
+     let mut names: BTreeMap<(String, String), i128> = BTreeMap::new();
+     for e in &journal.entries {
+-        if !selected(e, filter, filters) {
++        if !selected(e, filter, filters, range) {
+             continue;
+         }
+         let name = match depth {
+@@ -55,36 +103,97 @@ pub fn balance(
+     lines
+ }
+ 
+-/// Output lines of `register`.
+-pub fn register(journal: &Journal, account: &str, filters: &[Filter]) -> Vec<String> {
++/// Output lines of `register`: one per printed posting, or with `period` one per
++/// period that has printed postings.
++pub fn register(
++    journal: &Journal,
++    account: &str,
++    filters: &[Filter],
++    range: &Range,
++    period: Option<Period>,
++) -> Vec<String> {
++    match period {
++        Some(period) => register_periods(journal, account, filters, range, period),
++        None => register_postings(journal, account, filters, range),
++    }
++}
++
++/// The running total of the printed postings, in every currency seen so far.
++fn running_text(journal: &Journal, running: &BTreeMap<String, i128>) -> String {
++    running
++        .iter()
++        .map(|(code, value)| with_code(*value, code, journal.decimals(code)))
++        .collect::<Vec<_>>()
++        .join(", ")
++}
++
++fn register_postings(journal: &Journal, account: &str, filters: &[Filter], range: &Range) -> Vec<String> {
+     let mut running: BTreeMap<String, i128> = BTreeMap::new();
+     let mut lines = Vec::new();
+     for e in &journal.entries {
+-        if !selected(e, Some(account), filters) {
++        if !selected(e, Some(account), filters, range) {
+             continue;
+         }
+         *running.entry(e.code.clone()).or_insert(0) += e.amount;
+-        let balances: Vec<String> = running
+-            .iter()
+-            .map(|(code, value)| with_code(*value, code, journal.decimals(code)))
+-            .collect();
+         lines.push(format!(
+             "{} {} | {} | {} | {}",
+             e.date,
+             e.description,
+             e.account,
+             with_code(e.amount, &e.code, journal.decimals(&e.code)),
+-            balances.join(", ")
++            running_text(journal, &running)
+         ));
+     }
+     lines
+ }
+ 
++/// `register --period`: `PERIOD | CHANGE | RUNNING` for each period with printed postings.
++fn register_periods(
++    journal: &Journal,
++    account: &str,
++    filters: &[Filter],
++    range: &Range,
++    period: Period,
++) -> Vec<String> {
++    // (label, change per currency, running totals at the end of the period)
++    let mut periods: Vec<(String, BTreeMap<String, i128>, BTreeMap<String, i128>)> = Vec::new();
++    let mut running: BTreeMap<String, i128> = BTreeMap::new();
++    for e in &journal.entries {
++        if !selected(e, Some(account), filters, range) {
++            continue;
++        }
++        *running.entry(e.code.clone()).or_insert(0) += e.amount;
++        let label = period.label(&e.date);
++        match periods.last_mut() {
++            Some((current, change, end)) if *current == label => {
++                *change.entry(e.code.clone()).or_insert(0) += e.amount;
++                *end = running.clone();
++            }
++            _ => {
++                let mut change = BTreeMap::new();
++                change.insert(e.code.clone(), e.amount);
++                periods.push((label, change, running.clone()));
++            }
++        }
++    }
++
++    periods
++        .iter()
++        .map(|(label, change, end)| {
++            let change_text: Vec<String> = change
++                .iter()
++                .map(|(code, value)| with_code(*value, code, journal.decimals(code)))
++                .collect();
++            format!("{label} | {} | {}", change_text.join(", "), running_text(journal, end))
++        })
++        .collect()
++}
++
+ /// Output lines of `meta`: one `VALUE  COUNT` per distinct value of `key`.
+ pub fn meta(journal: &Journal, key: &str, account: Option<&str>, filters: &[Filter]) -> Vec<String> {
+     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+     for e in &journal.entries {
+-        if !selected(e, account, filters) {
++        if !selected(e, account, filters, &Range::default()) {
+             continue;
+         }
+         if let Some(value) = e.meta.get(key) {
+@@ -111,4 +220,17 @@ mod tests {
+         assert_eq!(cut("assets:bank:savings", 1), "assets");
+         assert_eq!(cut("assets:bank", 5), "assets:bank");
+     }
++
++    #[test]
++    fn range_and_periods() {
++        let r = Range { begin: Some("2026-01-01".into()), end: Some("2026-04-01".into()) };
++        assert!(r.contains("2026-01-01"));
++        assert!(r.contains("2026-03-31"));
++        assert!(!r.contains("2026-04-01"));
++        assert!(!r.contains("2025-12-31"));
++        assert!(Range::default().contains("0001-01-01"));
++        assert_eq!(Period::Quarter.label("2026-11-30"), "2026-Q4");
++        assert_eq!(Period::Month.label("2026-03-01"), "2026-03");
++        assert_eq!(Period::Year.label("2026-03-01"), "2026");
++    }
+ }
+diff --git a/tests/cli.rs b/tests/cli.rs
+index 6e548dc..24030d4 100644
+--- a/tests/cli.rs
++++ b/tests/cli.rs
+@@ -329,12 +329,41 @@ fn register_no_match_prints_nothing() {
+ }
+ 
+ #[test]
+-fn register_uses_file_order() {
++fn register_uses_date_order() {
+     let t = "2026-05-01 late\n  a  1 EUR\n  b\n2026-01-01 early\n  a  2 EUR\n  b\n";
+     let o = tally(t, &["register", "FILE", "a"]);
+     assert_eq!(
+         stdout(&o),
+-        "2026-05-01 late | a | 1.00 EUR | 1.00 EUR\n2026-01-01 early | a | 2.00 EUR | 3.00 EUR\n"
++        "2026-01-01 early | a | 2.00 EUR | 2.00 EUR\n2026-05-01 late | a | 1.00 EUR | 3.00 EUR\n"
++    );
++}
++
++#[test]
++fn register_period_and_range() {
++    let t = "2026-01-05 A\n  a  1 EUR\n  b\n2026-01-20 B\n  a  2 EUR\n  b\n2026-02-01 C\n  a  -5 EUR\n  b\n";
++    let o = tally(t, &["register", "FILE", "a", "--period", "month"]);
++    assert_eq!(
++        stdout(&o),
++        "2026-01 | 3.00 EUR | 3.00 EUR\n2026-02 | -5.00 EUR | -2.00 EUR\n"
++    );
++    let o = tally(t, &["register", "FILE", "a", "--begin", "2026-01-10", "--end", "2026-02-01"]);
++    assert_eq!(stdout(&o), "2026-01-20 B | a | 2.00 EUR | 2.00 EUR\n");
++    let o = tally(t, &["register", "FILE", "a", "--period", "year"]);
++    assert_eq!(stdout(&o), "2026 | -2.00 EUR | -2.00 EUR\n");
++    // a zero change keeps its currency listed
++    let t = "2026-01-05 A\n  a  1 EUR\n  b\n2026-01-06 B\n  a  -1 EUR\n  b\n";
++    let o = tally(t, &["register", "FILE", "a", "--period", "month"]);
++    assert_eq!(stdout(&o), "2026-01 | 0.00 EUR | 0.00 EUR\n");
++}
++
++#[test]
++fn balance_range_is_by_transaction_date() {
++    let t = "2026-03-02 Refund\n  assets:bank  40.00 EUR = 1,040.00 EUR\n  income:refunds\n2026-03-01 Opening\n  assets:bank  1,000.00 EUR\n  equity:opening\n";
++    let o = tally(t, &["balance", "FILE", "--end", "2026-03-02"]);
++    // only the opening (dated 2026-03-01) is before the end
++    assert_eq!(
++        stdout(&o),
++        "assets:bank  1,000.00 EUR\nequity:opening  -1,000.00 EUR\nTOTAL  0.00 EUR\n"
+     );
+ }
+ 
+@@ -376,6 +405,15 @@ fn usage_errors() {
+         &["register", "FILE"],
+         &["register", "FILE", "a", "b"],
+         &["register", "FILE", "--depth", "1"],
++        &["balance", "FILE", "--begin", "2026-02-30"],
++        &["balance", "FILE", "--begin", "2026-01-01", "--begin", "2026-01-02"],
++        &["balance", "FILE", "--end"],
++        &["balance", "FILE", "--period", "month"],
++        &["balance", "FILE", "--begin=2026-01-01"],
++        &["register", "FILE", "a", "--period", "week"],
++        &["register", "FILE", "a", "--period", "month", "--period", "year"],
++        &["register", "FILE", "a", "--begin", "2026-1-01"],
++        &["meta", "FILE", "trip", "--begin", "2026-01-01"],
+     ];
+     for args in cases {
+         let o = tally(BASIC, args);
+@@ -422,17 +460,17 @@ fn validation_precedes_any_report() {
+ }
+ 
+ #[test]
+-fn first_error_wins_in_file_order() {
+-    // transaction at line 1 unbalanced; line 4 has a bad date
++fn reading_errors_win_over_settling_errors() {
++    // transaction at line 1 is unbalanced (settling); line 4 has a bad date (reading)
+     let t = "2026-01-01 A\n  a  1 EUR\n  b  1 EUR\n2026-02-30 B\n";
+     let o = tally(t, &["check", "FILE"]);
+-    assert!(stderr(&o).starts_with("error: line 1:"), "{}", stderr(&o));
++    assert!(stderr(&o).starts_with("error: line 4:"), "{}", stderr(&o));
+ }
+ 
+ #[test]
+ fn transaction_checked_before_next_line() {
+-    // the unbalanced transaction ends at the directive on line 4; it is reported before the directive
+-    let t = "2026-01-01 A\n  a  1 EUR\n  b  1 EUR\ncurrency EUR 2\n";
++    // the one-posting transaction ends at the directive on line 3; it is reported before the directive
++    let t = "2026-01-01 A\n  a  1 EUR\ncurrency EUR 2\n";
+     let o = tally(t, &["check", "FILE"]);
+     assert!(stderr(&o).starts_with("error: line 1:"), "{}", stderr(&o));
+ }
