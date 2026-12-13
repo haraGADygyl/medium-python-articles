@@ -1,4 +1,4 @@
-# Python Won Because Humans Read Code. What Happens When They Stop?
+# Your AI Agent Writes Rust as Well as Python. So Why Are You Still Choosing Python?
 
 #### I had Claude Code build and maintain the same four programs in Python, typed Python and Rust, 864 times. Rust ran 6 to 25 times faster and was just as correct. The compiler that was supposed to keep the agent honest barely had to say anything
 
