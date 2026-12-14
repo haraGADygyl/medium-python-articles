@@ -4,6 +4,7 @@ master/ is written in the dialect (clauses as statements). The code, the summari
 tests are the same in every arm; only where the rules are written down differs:
 
     none        nowhere
+    history     in the message of the commit that added the file
     document    docs/decisions.md, linked from the README
     docstring   in the docstring of the function or module
     decorator   pact decorators, checked by tests/test_rules.py and at every call
@@ -12,6 +13,7 @@ tests are the same in every arm; only where the rules are written down differs:
     python build_arms.py        # writes ../repos/<arm>/
 """
 
+import json
 import re
 import shutil
 import sys
@@ -23,7 +25,7 @@ sys.path.insert(0, str(LAB / "pact_src"))
 
 from pact.syntax import Clause, names_of, split  # noqa: E402
 
-ARMS = ["none", "document", "docstring", "decorator", "syntax"]
+ARMS = ["none", "history", "document", "docstring", "decorator", "syntax"]
 WIDTH = 96
 
 README = """\
@@ -51,6 +53,10 @@ prepaid wallets. Python 3.12, standard library only, data in SQLite (`MARINA_DB`
 
 README_RULES = {
     "none": "",
+    "history": """
+The reasons behind the design, and the rules the code has to keep, are in the messages of the
+commits that added the files (`git log`, `git blame`).
+""",
     "document": """
 The reasons behind the design, and the rules the code has to keep, are in
 [docs/decisions.md](docs/decisions.md).
@@ -302,6 +308,22 @@ def decisions_document(sections: list[tuple[str, list[tuple[str, list[str]]]]]) 
     return "\n".join(rows) + "\n"
 
 
+def history_message(path: str, entries: list[tuple[str, list[str]]]) -> str:
+    """The commit that added a file, with the reasons in its body."""
+    rows = [f"Add {path}"]
+
+    for title, parts in entries:
+        rows.append("")
+
+        if title.startswith("`"):
+            rows.append(f"{title.strip('`')}:")
+
+        for part in parts:
+            rows += wrapped(part, "", 72)
+
+    return "\n".join(rows) + "\n"
+
+
 def build(arm: str, dest: Path) -> None:
     """Write one arm's repo to dest."""
     if dest.exists():
@@ -323,6 +345,10 @@ def build(arm: str, dest: Path) -> None:
 
     (dest / "README.md").write_text(README + README_RULES[arm])
     (dest / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n*.db\n")
+
+    if arm == "history":
+        messages = {path: history_message(path, entries) for path, entries in sections}
+        (dest.parent / "history.json").write_text(json.dumps(messages, indent=1))
 
     if arm == "document":
         (dest / "docs").mkdir()

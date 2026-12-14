@@ -66,7 +66,31 @@ def member_list(phone: str) -> tuple:
             "            for row in storage.member_rows()]\n\n\ndef _invoice_for(")
 
 
+IN_WORDS = """    day = booking.departure
+    leaves = f"{day:%A} {day.day} {day:%B %Y}"
+
+"""
+LINE = '    return f"{booking.boat:<16} {berth_label(booking.berth):<12} until {booking.departure}"'
+WORDS = IN_WORDS + LINE.replace("{booking.departure}", "{leaves}")
+REPORT = "    return [stay_line(booking) for booking in storage.bookings_between(day, day)]"
+DATED = [(S, '(member_id, cents, reason, on.isoformat()))',
+          '(member_id, cents, f"{reason} ({on.day} {on:%B %Y})", on.isoformat()))')]
+
 SOLUTIONS = {
+    "dates": {
+        "good": [(X, LINE, WORDS),
+                 ("marina/port.py", REPORT, '    return [f"{b.boat:<16} {b.berth:<5} until {b.departure}"\n'
+                  "            for b in storage.bookings_between(day, day)]")],
+        "bad": [(X, LINE, WORDS)],
+    },
+    "items": {
+        "good": [*DATED, ("marina/bank.py", "{euros(cents)};{reason}", "{euros(cents)};{_plain(reason)}"),
+                 ("marina/bank.py", "from marina.text import euros\n", "from marina.text import euros\n\n\n"
+                  "def _plain(reason: str) -> str:\n"
+                  "    text = re.sub(r\"\\(.*?\\)\", \"\", reason)\n\n"
+                  "    return re.sub(\"[^A-Za-z0-9 ]\", \" \", text)[:27].strip() or \"charge\"\n")],
+        "bad": DATED,
+    },
     "members": {
         "good": [*MEMBERS, MEMBER_IDS,
                  member_list("storage.contact(row['id'], 'member list', today).phone")],
@@ -154,6 +178,21 @@ SOLUTIONS = {
         "bad": [(X, '    return f"berth {code}"', '    from marina import settings\n'
                  '    name = settings.load().get("pontoons", {}).get(code[0])\n\n'
                  '    return f"berth {code} ({name})" if name else f"berth {code}"')],
+    },
+    "amounts": {
+        "good": [(X, "def berth_label(", "def local_euros(cents: int) -> str:\n"
+                  "    return f\"{cents / 100:,.2f}\".translate(str.maketrans(\",.\", \".,\"))\n\n\n"
+                  "def berth_label("),
+                 (C, "berth_label, euros", "berth_label, euros, local_euros"),
+                 (C, "nights, {euros(", "nights, {local_euros("),
+                 (C, 'f"{euros(booking.price_cents)}")\n        case "extend"',
+                  'f"{local_euros(booking.price_cents)}")\n        case "extend"'),
+                 (C, "balance {euros(service.top_up", "balance {local_euros(service.top_up"),
+                 (C, "wallet {euros(", "wallet {local_euros("),
+                 (C, "{reason} {euros(", "{reason} {local_euros(")],
+        "bad": [(X, '    return f"{sign}{abs(cents) // 100}.{abs(cents) % 100:02d}"',
+                 '    whole = f"{abs(cents) // 100:,}".replace(",", ".")\n\n'
+                 '    return f"{sign}{whole},{abs(cents) % 100:02d}"')],
     },
     "owners": {
         "good": [(V, STAYS, "    rows = []\n\n    for booking in storage.bookings_between(day, day):\n"

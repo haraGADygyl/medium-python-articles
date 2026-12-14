@@ -111,17 +111,6 @@ def stays(day: date) -> list[str]:
     return [stay_line(booking) for booking in storage.bookings_between(day, day)]
 
 
-def gate_board(day: date) -> list[str]:
-    """Tonight's stays for the screen at the gate."""
-    intent """
-        The screen hangs on the public quay. It shows boats and berths and nothing about the
-        people they belong to.
-    """
-    effects database
-
-    return [f"WELCOME  {day}", *(stay_line(b) for b in storage.bookings_between(day, day))]
-
-
 def sweep_meters() -> dict[str, int]:
     """Read every berth's power meter and store the readings."""
     effects database, gateway

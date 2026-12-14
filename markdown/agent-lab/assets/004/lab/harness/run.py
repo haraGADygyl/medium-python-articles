@@ -24,7 +24,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from common import ARMS, LAB, MODELS, RESULTS, WORK_ROOT, commit_all, ensure_tools, git, tool_env
+from common import ARMS, LAB, MODELS, RESULTS, WORK_ROOT, commit_start, ensure_tools, git, tool_env
 from grade import grade
 from tasks import TASKS, Task, prompt
 
@@ -115,6 +115,7 @@ def summarise(events: list[dict]) -> dict:
         "bash_commands": bash,
         "opened_readme": any("README" in i for i in inputs),
         "opened_decisions": any("decisions.md" in i or "docs/" in i for i in inputs),
+        "read_history": any(re.search(r"git (--no-pager )?(log|blame|show)", c) for c in bash),
         "pact_feedback": {k: n for k, n in pact.items() if n},
         "permission_denials": [d.get("tool_input") for d in result.get("permission_denials") or []],
     }
@@ -127,7 +128,7 @@ def run_one(model: str, arm: str, task: Task, repeat: int, args) -> dict | None:
     work = home / "marina"
     shutil.rmtree(home, ignore_errors=True)
     shutil.copytree(LAB / "repos" / arm, work)
-    commit_all(work, "marina office software")
+    commit_start(work, arm)
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
            "--model", MODELS[model], "--setting-sources", "project,local", "--strict-mcp-config",
            "--permission-mode", "acceptEdits", "--max-turns", str(args.max_turns),

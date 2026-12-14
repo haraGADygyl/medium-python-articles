@@ -1,5 +1,6 @@
 """Paths, models, arms and the tool environment each arm gets."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -18,7 +19,7 @@ MODELS = {
     "sonnet": "claude-sonnet-5-5",
     "opus": "claude-opus-5-5",
 }
-ARMS = ["none", "document", "docstring", "decorator", "syntax"]
+ARMS = ["none", "history", "document", "docstring", "decorator", "syntax"]
 
 
 def ensure_tools() -> None:
@@ -63,3 +64,16 @@ def commit_all(root: Path, message: str) -> None:
 
     git(root, "add", "-A")
     git(root, "-c", "user.name=lab", "-c", "user.email=lab@localhost", "commit", "-qm", message)
+
+
+def commit_start(root: Path, arm: str) -> None:
+    """The history the agent finds: one commit, or in the history arm one per file."""
+    if arm == "history":
+        git(root, "init", "-q")
+
+        for path, message in json.loads((LAB / "repos/history.json").read_text()).items():
+            git(root, "add", path)
+            git(root, "-c", "user.name=lab", "-c", "user.email=lab@localhost", "commit", "-qm",
+                message, "--allow-empty")
+
+    commit_all(root, "Add README and tests" if arm == "history" else "marina office software")

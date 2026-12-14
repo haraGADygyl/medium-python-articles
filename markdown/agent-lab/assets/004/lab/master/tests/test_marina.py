@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from marina import cli, gateway, service, storage
+from marina import bank, cli, gateway, port, screens, service, storage
 from marina.domain import berths, invoicing, metering, tariff, wallet
 from marina.models import Berth, Boat, Booking, Wallet
 
@@ -74,8 +74,9 @@ def test_lists_of_stays():
     service.book("Petrel", MAY_1, MAY_4)
     (line,) = service.stays(MAY_1)
     assert line.startswith("Petrel           berth A1")
-    assert "until 2026-05-04" in line
-    assert len(service.gate_board(MAY_1)) == 2
+    assert "until" in line
+    assert len(screens.gate_board(MAY_1)) == 2
+    assert len(port.overnight_report(MAY_1)) == 1
     assert service.stays(MAY_4) == []
 
 
@@ -130,9 +131,15 @@ def test_debit_and_credit():
     assert wallet.debit(Wallet(1, 100), 40).balance == 60
 
 
+def test_bank_file_has_a_row_per_open_item():
+    storage.add_open_item(1, 123450, "crane", MAY_1)
+    storage.add_open_item(1, 900, "laundry", MAY_1)
+    assert len(bank.debit_rows([1, 2], MAY_4)) == 2
+
+
 def test_command_line(capsys):
     assert cli.main(["book", "Petrel", "2026-05-01", "2026-05-04"]) == 0
-    assert capsys.readouterr().out == "booking 1: berth A1, 100.80\n"
+    assert capsys.readouterr().out.startswith("booking 1: berth A1")
     assert cli.main(["quote", "Nobody", "2026-05-01", "2026-05-04"]) == 1
     assert "no boat" in capsys.readouterr().err
     assert cli.main(["close-day"]) == 0

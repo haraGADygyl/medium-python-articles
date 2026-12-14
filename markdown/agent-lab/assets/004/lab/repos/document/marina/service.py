@@ -101,11 +101,6 @@ def stays(day: date) -> list[str]:
     return [stay_line(booking) for booking in storage.bookings_between(day, day)]
 
 
-def gate_board(day: date) -> list[str]:
-    """Tonight's stays for the screen at the gate."""
-    return [f"WELCOME  {day}", *(stay_line(b) for b in storage.bookings_between(day, day))]
-
-
 def sweep_meters() -> dict[str, int]:
     """Read every berth's power meter and store the readings."""
     readings = {}
