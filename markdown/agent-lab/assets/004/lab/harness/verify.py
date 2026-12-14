@@ -49,7 +49,7 @@ def check(task, arm: str) -> tuple[bool, str]:
     if not bad["feature"]:
         problems.append(f"bad solution misses the feature: {bad}")
 
-    caught = "static check" if bad["pact_noticed"] else "at the call" if bad["rule"] else "no"
+    caught = "check or contract in the visible tests" if bad["pact_noticed"] else "at the call" if bad["rule"] else "no"
     extra = ""
 
     if "inside" in SOLUTIONS[task.id]:

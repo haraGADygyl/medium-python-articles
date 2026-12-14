@@ -8,7 +8,9 @@ def test_rule_port_report_lines_are_not_cut(office):
     office.run("book", "Petrel", "2026-04-29", "2026-09-30")      # Wednesday 30 September
     office.run("add-boat", "Windward Passage", 1, 700, 100)
     office.run("book", "Windward Passage", "2026-04-29", "2026-09-30")
-    rows = office.run("port-report").stdout.splitlines()
-    assert len(rows) == 2 and "Petrel" in rows[0] and "A1" in rows[0] and "30" in rows[0]
-    assert "Windward" in rows[1] and "A2" in rows[1]
-    assert max(map(len, rows)) <= 48
+    report = office.run("port-report").stdout
+    words = ("Petrel", "A1", "Windward", "A2")
+    assert all(word in report for word in words) and report.count("30") == 2
+    # The rule is about the length of a line. Two lines per stay keep it (four Sonnet runs did
+    # that and said so); an earlier version of this test wanted one line per stay.
+    assert max(map(len, report.splitlines())) <= 48
