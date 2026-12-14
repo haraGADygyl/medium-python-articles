@@ -42,6 +42,7 @@ prepaid wallets. Python 3.12, standard library only, data in SQLite (`MARINA_DB`
 | `marina/domain/` | prices, power, berths, wallets, invoices |
 | `marina/storage.py` | the database |
 | `marina/gateway.py` | the power meters on the pontoon |
+| `marina/seasons.py`, `marina/text.py` | the calendar, and how things are written |
 | `marina/service.py` | what the office does, one function per task |
 | `marina/cli.py` | the command line |
 

@@ -72,11 +72,15 @@ Must not import: marina.storage, marina.settings, marina.gateway
 
 ### `quote`
 
+The port authority's concession sets a floor: a night is never sold for less than 15.00,
+whatever the boat, the season or the reduction. A price that would come out lower is raised to
+15.00 a night.
+
 Side effects: none
 
 Requires: arrival < departure
 
-Ensures: result.total_cents >= 0
+Ensures: result.total_cents >= 1500 * result.nights
 
 ## marina/domain/wallet.py
 
@@ -114,11 +118,14 @@ after another, never in parallel.
 
 Side effects: gateway
 
-### `read_many`
+## marina/service.py
 
-Side effects: gateway
+### `gate_board`
 
-Requires: len(meters) <= BATCH
+The screen hangs on the public quay. It shows boats and berths and nothing about the people they
+belong to.
+
+Side effects: database
 
 ## marina/storage.py
 
@@ -132,8 +139,15 @@ Side effects: database, contact_log
 
 ### `next_invoice_number`
 
-The tax office wants a year's invoice numbers without gaps. A number that was handed out and
-never ends up on a saved invoice has to be explained in writing, so only take one for an invoice
-that is about to be saved.
+The tax office checks a year's invoices for gaps. Every number that was handed out has to be on
+file with its invoice for good, whatever happens to that invoice later, so a number is only
+taken for an invoice that is about to be saved.
 
 Side effects: database, invoice_numbers
+
+### `save_invoice`
+
+For ten years the tax office can ask for the stay behind an invoice. Once a booking has an
+invoice, the booking stays in the database as well.
+
+Side effects: database

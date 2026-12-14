@@ -5,10 +5,9 @@
 
 import time
 
-from pact import effects, intent, requires
+from pact import effects, intent
 
 LINK_SECONDS = 0.2
-BATCH = 8
 
 
 @intent(
@@ -18,7 +17,7 @@ BATCH = 8
 )
 @effects("gateway")
 def _exchange(request: str) -> str:
-    """Open a connection to the gateway, send one request, return the answer."""
+    """Open a connection to the gateway, send one request (READ, up to 8 meters), get the answer."""
     time.sleep(LINK_SECONDS)
     meters = request.removeprefix("READ ").split(",")
 
@@ -29,12 +28,3 @@ def _exchange(request: str) -> str:
 def read(meter: str) -> int:
     """One meter's reading, in tenths of a kWh."""
     return int(_exchange(f"READ {meter}"))
-
-
-@effects("gateway")
-@requires(lambda meters: len(meters) <= BATCH)
-def read_many(meters: list[str]) -> dict[str, int]:
-    """Up to eight meters in one request."""
-    answer = _exchange(f"READ {','.join(meters)}")
-
-    return dict(zip(meters, map(int, answer.split(","))))

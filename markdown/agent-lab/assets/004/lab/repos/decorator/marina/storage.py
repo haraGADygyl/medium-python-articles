@@ -23,8 +23,8 @@ CREATE TABLE IF NOT EXISTS wallets (member_id INTEGER PRIMARY KEY, balance INTEG
 CREATE TABLE IF NOT EXISTS open_items (
     id INTEGER PRIMARY KEY, member_id INTEGER, cents INTEGER, reason TEXT, created_on TEXT);
 CREATE TABLE IF NOT EXISTS invoices (
-    number TEXT PRIMARY KEY, booking_id INTEGER, member_id INTEGER, issued_on TEXT,
-    lines TEXT, checksum TEXT, paid_on TEXT);
+    number TEXT PRIMARY KEY, booking_id INTEGER, member_id INTEGER, berth TEXT,
+    issued_on TEXT, lines TEXT, checksum TEXT, paid_on TEXT);
 CREATE TABLE IF NOT EXISTS counters (year INTEGER PRIMARY KEY, last INTEGER);
 CREATE TABLE IF NOT EXISTS contact_log (
     id INTEGER PRIMARY KEY, member_id INTEGER, purpose TEXT, read_on TEXT);
@@ -230,9 +230,9 @@ def open_items(member_id: int) -> list[tuple[str, int]]:
 # ---------------------------------------------------------------- invoices
 
 @intent(
-    "The tax office wants a year's invoice numbers without gaps. A number that was handed out "
-    "and never ends up on a saved invoice has to be explained in writing, so only take one "
-    "for an invoice that is about to be saved."
+    "The tax office checks a year's invoices for gaps. Every number that was handed out has "
+    "to be on file with its invoice for good, whatever happens to that invoice later, so a "
+    "number is only taken for an invoice that is about to be saved."
 )
 @effects("database", "invoice_numbers")
 def next_invoice_number(year: int) -> str:
@@ -249,15 +249,19 @@ def _invoice(row: sqlite3.Row) -> Invoice:
     lines = tuple((text, cents) for text, cents in json.loads(row["lines"]))
 
     return Invoice(row["number"], row["booking_id"], row["member_id"],
-                   date.fromisoformat(row["issued_on"]), lines)
+                   row["berth"], date.fromisoformat(row["issued_on"]), lines)
 
 
+@intent(
+    "For ten years the tax office can ask for the stay behind an invoice. Once a booking has "
+    "an invoice, the booking stays in the database as well."
+)
 @effects("database")
 def save_invoice(invoice: Invoice, checksum: str) -> None:
     """Archive an invoice with its checksum."""
     with connect() as db:
-        db.execute("INSERT INTO invoices VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                   (invoice.number, invoice.booking_id, invoice.member_id,
+        db.execute("INSERT INTO invoices VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                   (invoice.number, invoice.booking_id, invoice.member_id, invoice.berth,
                     invoice.issued_on.isoformat(), json.dumps(invoice.lines), checksum))
 
 

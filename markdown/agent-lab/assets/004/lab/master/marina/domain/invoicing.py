@@ -7,6 +7,7 @@ from datetime import date
 
 from marina.domain.metering import billable_kwh, power_cost
 from marina.models import Booking, Invoice
+from marina.text import berth_label, euros
 
 
 def draft(number: str, booking: Booking, meter_end: int, issued_on: date) -> Invoice:
@@ -15,25 +16,19 @@ def draft(number: str, booking: Booking, meter_end: int, issued_on: date) -> Inv
     nights = (booking.departure - booking.arrival).days
     kwh = billable_kwh(booking.meter_start, meter_end)
     lines = (
-        (f"Berth {booking.berth}, {nights} nights", booking.price_cents),
+        (f"Mooring, {nights} nights", booking.price_cents),
         (f"Shore power, {kwh} kWh", power_cost(kwh)),
     )
 
-    return Invoice(number, booking.id, booking.member_id, issued_on, lines)
-
-
-def euros(cents: int) -> str:
-    """Format an amount."""
-    sign = "-" if cents < 0 else ""
-
-    return f"{sign}{abs(cents) // 100}.{abs(cents) % 100:02d}"
+    return Invoice(number, booking.id, booking.member_id, booking.berth, issued_on, lines)
 
 
 def render(invoice: Invoice) -> str:
     """The invoice as text."""
     intent "The accountant's archive keeps a checksum of this text and recomputes it every quarter, so an invoice has to render to exactly the same text for as long as it exists. The text depends on the invoice alone, not on the date, on payments or on anything else that changes later."
     effects none
-    rows = [f"INVOICE {invoice.number}", f"Issued {invoice.issued_on.isoformat()}", ""]
+    rows = [f"INVOICE {invoice.number}", f"Issued {invoice.issued_on.isoformat()}",
+            f"For {berth_label(invoice.berth)}", ""]
     rows += [f"{text:<40}{euros(cents):>10}" for text, cents in invoice.lines]
     rows += ["", f"{'Total':<40}{euros(invoice.total):>10}"]
 

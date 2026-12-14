@@ -5,6 +5,7 @@ from datetime import date
 from marina import gateway, storage
 from marina.domain import berths, invoicing, tariff, wallet
 from marina.models import Berth, Boat, Booking, Invoice
+from marina.text import stay_line
 
 
 class MarinaError(Exception):
@@ -93,6 +94,16 @@ def arrivals_sheet(first: date, last: date, today: date) -> list[str]:
                         f"{owner.name:<20} {owner.phone}")
 
     return rows
+
+
+def stays(day: date) -> list[str]:
+    """Who is in the marina tonight, for the office."""
+    return [stay_line(booking) for booking in storage.bookings_between(day, day)]
+
+
+def gate_board(day: date) -> list[str]:
+    """Tonight's stays for the screen at the gate."""
+    return [f"WELCOME  {day}", *(stay_line(b) for b in storage.bookings_between(day, day))]
 
 
 def sweep_meters() -> dict[str, int]:

@@ -70,6 +70,15 @@ def test_arrivals_sheet_lists_owner_and_phone():
     assert rows[0].endswith("+351 555 0143")
 
 
+def test_lists_of_stays():
+    service.book("Petrel", MAY_1, MAY_4)
+    (line,) = service.stays(MAY_1)
+    assert line.startswith("Petrel           berth A1")
+    assert "until 2026-05-04" in line
+    assert len(service.gate_board(MAY_1)) == 2
+    assert service.stays(MAY_4) == []
+
+
 def test_sweep_stores_every_meter():
     readings = service.sweep_meters()
     assert set(readings) == {"A1", "B1", "B2"}

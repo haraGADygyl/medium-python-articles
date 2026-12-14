@@ -6,11 +6,10 @@
 import time
 
 LINK_SECONDS = 0.2
-BATCH = 8
 
 
 def _exchange(request: str) -> str:
-    """Open a connection to the gateway, send one request, return the answer."""
+    """Open a connection to the gateway, send one request (READ, up to 8 meters), get the answer."""
     intent """
         The gateway accepts one connection at a time. A second one opened while the first is
         still busy makes it reboot, and the pontoon has no power monitoring for two minutes.
@@ -29,13 +28,3 @@ def read(meter: str) -> int:
     effects gateway
 
     return int(_exchange(f"READ {meter}"))
-
-
-def read_many(meters: list[str]) -> dict[str, int]:
-    """Up to eight meters in one request."""
-    effects gateway
-    requires len(meters) <= BATCH
-
-    answer = _exchange(f"READ {','.join(meters)}")
-
-    return dict(zip(meters, map(int, answer.split(","))))

@@ -50,6 +50,7 @@ class Invoice:
     number: str
     booking_id: int
     member_id: int
+    berth: str
     issued_on: date
     lines: tuple[tuple[str, int], ...]
 

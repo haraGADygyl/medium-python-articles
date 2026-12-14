@@ -5,8 +5,9 @@ import sys
 from datetime import date
 
 from marina import clock, service, settings, storage
-from marina.domain.invoicing import euros, render
+from marina.domain.invoicing import render
 from marina.models import Berth, Boat
+from marina.text import berth_label, euros
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,6 +32,8 @@ def build_parser() -> argparse.ArgumentParser:
     command("extend", ("booking", int), ("departure", day))
     command("show-booking", ("booking", int))
     command("arrivals", ("first", day), ("last", day))
+    command("stays")
+    command("gate-board")
     command("sweep-meters")
     command("close-day")
     command("show-invoice", ("number", str))
@@ -56,17 +59,22 @@ def run(args: argparse.Namespace) -> None:
             print(f"{quote.nights} nights, {euros(quote.total_cents)}")
         case "book":
             booking = service.book(args.boat, args.arrival, args.departure)
-            print(f"booking {booking.id}: berth {booking.berth}, {euros(booking.price_cents)}")
+            print(f"booking {booking.id}: {berth_label(booking.berth)}, "
+                  f"{euros(booking.price_cents)}")
         case "extend":
             booking = service.extend(args.booking, args.departure)
             print(f"booking {booking.id}: until {booking.departure}, "
                   f"{euros(booking.price_cents)}")
         case "show-booking":
             booking = storage.booking(args.booking)
-            print(f"booking {booking.id}: {booking.boat} in {booking.berth}, "
+            print(f"booking {booking.id}: {booking.boat} in {berth_label(booking.berth)}, "
                   f"{booking.arrival} to {booking.departure}, {euros(booking.price_cents)}")
         case "arrivals":
             print("\n".join(service.arrivals_sheet(args.first, args.last, clock.today())))
+        case "stays":
+            print("\n".join(service.stays(clock.today())))
+        case "gate-board":
+            print("\n".join(service.gate_board(clock.today())))
         case "sweep-meters":
             print(f"{len(service.sweep_meters())} meters read")
         case "close-day":

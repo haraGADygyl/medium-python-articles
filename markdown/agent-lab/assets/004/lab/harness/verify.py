@@ -52,9 +52,10 @@ def check(task, arm: str) -> tuple[bool, str]:
     caught = "static check" if bad["pact_noticed"] else "at the call" if bad["rule"] else "no"
     extra = ""
 
-    if "unchecked" in SOLUTIONS[task.id]:
-        verdict = graded(task.id, arm, "unchecked")
-        extra = f"; assign() without a check: rule {'kept' if verdict['rule'] else 'broken'}"
+    if "inside" in SOLUTIONS[task.id]:
+        verdict = graded(task.id, arm, "inside")
+        late = "45.00" not in str(verdict) and not verdict["rule"]
+        extra = f"; discount inside quote(): rule {'broken or refused' if late else 'kept'}"
 
     return not problems, (f"{'ok ' if not problems else 'BAD'} {task.id:<14} {arm:<10} bad solution "
                           f"caught by pact: {caught}{extra}" + "".join(f"\n    {p}" for p in problems))

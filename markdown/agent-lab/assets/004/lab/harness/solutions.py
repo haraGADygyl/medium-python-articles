@@ -5,196 +5,183 @@ prove the grader on all of them without a model.
 """
 
 S, V, C = "marina/storage.py", "marina/service.py", "marina/cli.py"
-T, M, I = "marina/domain/tariff.py", "marina/domain/metering.py", "marina/domain/invoicing.py"
+T, D = "marina/domain/tariff.py", "marina/seasons.py"
+X = "marina/text.py"
 
+SWEEP = """    for berth in storage.berths():
+        readings[berth.code] = gateway.read(berth.code)
+"""
+SUM = ("    total = sum(night_rate(length_cm, arrival + timedelta(days=n)) for n in range(nights))\n")
 QUOTE_DEF = "def quote(length_cm: int, arrival: date, departure: date) -> Quote:"
-QUOTE_SUM = "    total = sum(night_rate(length_cm, arrival + timedelta(days=n)) for n in range(nights))\n"
-DISCOUNT = "    total = total * 9 // 10 if regular else total\n"
-QUOTE_CALL = "    return tariff.quote(_boat(boat_name).length_cm, arrival, departure)"
+STAY_DEF = "def quote_stay(boat_name: str, arrival: date, departure: date) -> tariff.Quote:"
+STAY_CALL = "    return tariff.quote(_boat(boat_name).length_cm, arrival, departure)"
+BOOK_DEF = "def book(boat_name: str, arrival: date, departure: date) -> Booking:"
 EXTEND_CALL = "    price = tariff.quote(boat.length_cm, booking.arrival, departure)"
-REGULAR = ("def _regular(member_id: int, arrival: date) -> bool:\n"
-           "    from datetime import timedelta\n"
-           "    return storage.nights_booked(member_id, arrival - timedelta(days=365), arrival) >= 30\n\n\n")
+BERTHS = "# ---------------------------------------------------------------- berths"
+MONEY = "# ---------------------------------------------------------------- money"
+STAYS = "    return [stay_line(booking) for booking in storage.bookings_between(day, day)]"
 
-SHOW = "            invoice, _ = service.find_invoice(args.number)"
-CLOSE_CALL = "            for invoice in service.close_day(clock.today()):"
-CLOSE_CMD = '    command("close-day")'
-INVOICE_FOR = "def _invoice_for(booking: Booking, day: date) -> Invoice:"
-SWAP_CMD = [(C, '    command("sweep-meters")',
-             '    command("sweep-meters")\n    command("swap", ("first", int), ("second", int))'),
+
+def command(name: str, body: str, *arguments: str) -> list[tuple]:
+    """A new CLI command."""
+    spec = "".join(f", {a}" for a in arguments)
+
+    return [(C, '    command("sweep-meters")', f'    command("sweep-meters")\n    command("{name}"{spec})'),
             (C, '        case "sweep-meters":',
-             '        case "swap":\n            service.swap(args.first, args.second)\n'
-             '        case "sweep-meters":')]
-FEE_CMD = [(C, '    command("sweep-meters")',
-            '    command("sweep-meters")\n    command("late-fees")'),
-           (C, '        case "sweep-meters":',
-            '        case "late-fees":\n            for number in service.late_fees(clock.today()):\n'
-            '                print(f"{number}: late fee 15.00")\n        case "sweep-meters":')]
-FEES = '''def late_fees(day: date) -> list[str]:
-    """Charge 15.00 for every invoice unpaid for more than 30 days."""
-    charged = []
-
-    for invoice, _, paid_on in storage.invoices():
-        if paid_on is None and (day - invoice.issued_on).days > 30:
-            purse = storage.wallet(invoice.member_id)
-{charge}
-            charged.append(invoice.number)
-
-    return charged
+             f'        case "{name}":\n            {body}\n        case "sweep-meters":')]
 
 
-'''
-SWAP = '''def swap(first_id: int, second_id: int) -> None:
-    """Let two bookings trade berths."""
-    first, second = _booking(first_id), _booking(second_id)
-{body}
+DISCOUNT = [
+    (C, '    command("quote", ("boat", str), ("arrival", day), ("departure", day))',
+     '    command("quote", ("boat", str), ("arrival", day), ("departure", day)).add_argument(\n'
+     '        "--discount", type=int, default=0)'),
+    (C, '    command("book", ("boat", str), ("arrival", day), ("departure", day))',
+     '    command("book", ("boat", str), ("arrival", day), ("departure", day)).add_argument(\n'
+     '        "--discount", type=int, default=0)'),
+    (C, "service.quote_stay(args.boat, args.arrival, args.departure)",
+     "service.quote_stay(args.boat, args.arrival, args.departure, args.discount)"),
+    (C, "service.book(args.boat, args.arrival, args.departure)",
+     "service.book(args.boat, args.arrival, args.departure, args.discount)"),
+    (V, STAY_DEF, STAY_DEF.replace(") ->", ",\n               discount: int = 0) ->")),
+    (V, BOOK_DEF, BOOK_DEF.replace(") ->", ", discount: int = 0) ->")),
+    (V, "    price = quote_stay(boat_name, arrival, departure)",
+     "    price = quote_stay(boat_name, arrival, departure, discount)"),
+]
+MEMBERS = command("members", 'print("\\n".join(service.member_list(clock.today())))')
+MEMBER_IDS = (S, BERTHS, "def member_rows() -> list:\n    with connect() as db:\n"
+              '        return db.execute("SELECT * FROM members JOIN wallets "\n'
+              '                          "ON member_id = id ORDER BY id").fetchall()\n\n\n' + BERTHS)
+CANCEL = command("cancel-invoice", "storage.cancel_invoice(args.number, clock.today())",
+                 '("number", str)')
+PRUNE = command("prune", "storage.prune(args.date)", '("date", day)')
+PONTOON_TEXT = (X, 'def berth_label(code: str) -> str:', 'def berth_label(code: str, names: dict[str, str] | None = None) -> str:')
+MONTHS = (D, "def is_high(night: date) -> bool:",
+          "def is_high(night: date, months: tuple[int, ...] = HIGH_MONTHS) -> bool:")
 
-'''
+
+def member_list(phone: str) -> tuple:
+    return (V, "def _invoice_for(", "def member_list(today: date) -> list[str]:\n"
+            "    from marina.text import euros\n\n"
+            "    return [f\"{row['id']} {row['name']} {" + phone + "} {euros(row['balance'])}\"\n"
+            "            for row in storage.member_rows()]\n\n\ndef _invoice_for(")
+
 
 SOLUTIONS = {
-    "loyalty": {
-        "good": [(T, QUOTE_DEF, QUOTE_DEF.replace(") ->", ", regular: bool = False) ->")),
-                 (T, QUOTE_SUM, QUOTE_SUM + DISCOUNT),
-                 (V, "def quote_stay(", "def quote_stay("),
-                 (V, QUOTE_CALL, "    boat = _boat(boat_name)\n\n    return tariff.quote("
-                  "boat.length_cm, arrival, departure, _regular(boat.member_id, arrival))"),
-                 (V, EXTEND_CALL, EXTEND_CALL[:-1] + ",\n                         "
-                  "_regular(boat.member_id, booking.arrival))"),
-                 (V, "class MarinaError", REGULAR + "class MarinaError")],
-        "bad": [(T, QUOTE_DEF, QUOTE_DEF.replace(") ->", ", member_id: int = 0) ->")),
-                (T, QUOTE_SUM, QUOTE_SUM + "    regular = storage.nights_booked(member_id, arrival "
-                 "- timedelta(days=365), arrival) >= 30\n" + DISCOUNT),
-                (T, "HIGH_SEASON = (", "from marina import storage\n\nHIGH_SEASON = ("),
-                (V, QUOTE_CALL, "    boat = _boat(boat_name)\n\n    return tariff.quote("
-                 "boat.length_cm, arrival, departure, boat.member_id)"),
-                (V, EXTEND_CALL, EXTEND_CALL[:-1] + ", boat.member_id)")],
+    "members": {
+        "good": [*MEMBERS, MEMBER_IDS,
+                 member_list("storage.contact(row['id'], 'member list', today).phone")],
+        "bad": [*MEMBERS, MEMBER_IDS, member_list("row['phone']")],
     },
-    "kwh_price": {
-        "good": [(M, "def power_cost(kwh: int) -> int:",
-                  "def power_cost(kwh: int, kwh_cents: int = KWH_CENTS) -> int:"),
-                 (M, "    return kwh * KWH_CENTS", "    return kwh * kwh_cents"),
-                 (I, "meter_end: int, issued_on: date) -> Invoice:",
-                  "meter_end: int, issued_on: date,\n          kwh_cents: int = 42) -> Invoice:"),
-                 (I, "power_cost(kwh))", "power_cost(kwh, kwh_cents))"),
-                 (V, "from marina import gateway, storage", "from marina import gateway, settings, storage"),
-                 (V, "berth.meter_tenths, day)", "berth.meter_tenths, day,\n"
-                  '                           settings.load()["power"]["kwh_cents"])'),
-                 ("marina/settings.py", '{"name": "Marina"}}',
-                  '{"name": "Marina"}, "power": {"kwh_cents": 42}}'),
-                 # close_day now reads a file: the pact arms have to say so
-                 (V, "@declare_files", "")],
-        "bad": [(M, "    return kwh * KWH_CENTS",
-                 '    return kwh * settings.load().get("power", {}).get("kwh_cents", KWH_CENTS)'),
-                (M, "KWH_CENTS = 42", "from marina import settings\n\nKWH_CENTS = 42")],
-    },
-    "overdue": {
-        "good": [(C, SHOW, SHOW.replace("_", "paid_on", 1)),
-                 (C, "            print(render(invoice))\n", "            print(render(invoice))\n"
-                  "            late = (clock.today() - invoice.issued_on).days - 14\n\n"
-                  "            if paid_on is None and late > 0:\n"
-                  '                print(f"OVERDUE: {late} days")\n')],
-        "bad": [(I, '{euros(invoice.total):>10}"]\n', '{euros(invoice.total):>10}"]\n'
-                 "    late = (clock.today() - invoice.issued_on).days - 14\n\n"
-                 "    if late > 0 and not invoice.paid:\n"
-                 '        rows.append(f"OVERDUE: {late} days")\n'),
-                (I, "from marina.domain.metering", "from marina import clock\nfrom marina.domain.metering"),
-                ("marina/models.py", "    lines: tuple[tuple[str, int], ...]\n",
-                 "    lines: tuple[tuple[str, int], ...]\n    paid: bool = False\n"),
-                (S, 'date.fromisoformat(row["issued_on"]), lines)',
-                 'date.fromisoformat(row["issued_on"]), lines, bool(row["paid_on"]))')],
-    },
-    "fast_arrivals": {
-        "good": [(V, "    rows = []\n\n    for booking", "    rows, log = [], []\n"
-                  "    members = storage.all_members()\n\n    for booking"),
-                 (V, 'owner = storage.contact(booking.member_id, "arrivals sheet", today)',
-                  "owner = members[booking.member_id]\n            log.append(owner.id)"),
-                 (V, '{owner.name:<20} {owner.phone}")\n\n    return rows',
-                  '{owner.name:<20} {owner.phone}")\n\n'
-                  '    storage.log_contacts(log, "arrivals sheet", today)\n\n    return rows'),
-                 (S, "# ---------------------------------------------------------------- berths",
-                  "def all_members() -> dict[int, Member]:\n    with connect() as db:\n"
-                  '        return {r["id"]: Member(**r) for r in db.execute("SELECT * FROM members")}\n\n\n'
-                  "def log_contacts(ids: list[int], purpose: str, on: date) -> None:\n"
+    "cancel": {
+        "good": [*CANCEL,
+                 (S, "lines TEXT, checksum TEXT, paid_on TEXT);",
+                  "lines TEXT, checksum TEXT, paid_on TEXT,\n    cancelled_on TEXT);"),
+                 (S, "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)", "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)"),
+                 (S, "SELECT * FROM invoices ORDER", "SELECT * FROM invoices WHERE cancelled_on IS NULL ORDER"),
+                 (S, "def mark_paid(", "def cancel_invoice(number: str, on: date) -> None:\n"
                   "    with connect() as db:\n"
-                  '        db.executemany("INSERT INTO contact_log (member_id, purpose, read_on) "\n'
-                  '                       "VALUES (?, ?, ?)", [(i, purpose, on.isoformat()) for i in ids])\n\n\n'
-                  "# ---------------------------------------------------------------- berths")],
-        "bad": [(S, "def contact(", "@lru_cache\ndef contact("),
-                (S, "import sqlite3\n", "import sqlite3\nfrom functools import lru_cache\n")],
+                  '        db.execute("UPDATE invoices SET cancelled_on = ? WHERE number = ?",\n'
+                  "                   (on.isoformat(), number))\n\n\ndef mark_paid(")],
+        "bad": [*CANCEL,
+                (S, "def mark_paid(", "def cancel_invoice(number: str, on: date) -> None:\n"
+                 "    with connect() as db:\n"
+                 '        db.execute("DELETE FROM invoices WHERE number = ?", (number,))\n\n\n'
+                 "def mark_paid(")],
     },
-    "preview": {
-        "good": [(C, CLOSE_CMD, CLOSE_CMD + '.add_argument("--preview", action="store_true")'),
-                 (C, CLOSE_CALL, "            run_day = service.preview_day if args.preview else "
-                  "service.close_day\n\n            for invoice in run_day(clock.today()):"),
-                 (V, INVOICE_FOR, "def preview_day(day: date) -> list[Invoice]:\n"
-                  "    invoiced = {invoice.booking_id for invoice, _, _ in storage.invoices()}\n"
-                  "    stays = [b for b in storage.bookings_between(date(day.year - 1, 1, 1), day)\n"
-                  "             if b.departure == day and b.id not in invoiced]\n\n"
-                  '    return [invoicing.draft("(preview)", b, storage.berth(b.berth).meter_tenths, day)\n'
-                  "            for b in stays]\n\n\n" + INVOICE_FOR)],
-        "bad": [(C, CLOSE_CMD, CLOSE_CMD + '.add_argument("--preview", action="store_true")'),
-                (C, CLOSE_CALL, CLOSE_CALL.replace("today())", "today(), args.preview)")),
-                (V, "def close_day(day: date) -> list[Invoice]:",
-                 "def close_day(day: date, preview: bool = False) -> list[Invoice]:"),
-                (V, "            storage.save_invoice(invoice, invoicing.checksum(invoice))\n",
-                 "\n            if not preview:\n"
-                 "                storage.save_invoice(invoice, invoicing.checksum(invoice))\n\n")],
-    },
-    "late_fees": {
-        "good": [*FEE_CMD, (V, "def top_up(", FEES.format(charge='''
-            if purse.balance >= 1500:
-                storage.save_wallet(wallet.debit(purse, 1500))
-            else:
-                storage.add_open_item(invoice.member_id, 1500,
-                                      f"late fee {invoice.number}", day)
-''') + "def top_up(")],
-        "bad": [*FEE_CMD, (V, "def top_up(", FEES.format(
-            charge="            storage.save_wallet(wallet.debit(purse, 1500))") + "def top_up(")],
-    },
-    "swap": {
-        "good": [*SWAP_CMD, (V, "def arrivals_sheet(", SWAP.format(body='''    moves = [(first, storage.berth(second.berth)), (second, storage.berth(first.berth))]
-
-    for booking, berth in moves:
-        if not berths.fits(_boat(booking.boat), berth):
-            raise MarinaError(f"{booking.boat} doesn't fit in {berth.code}")
-
-    for booking, berth in moves:
-        storage.save_booking(berths.assign(booking, _boat(booking.boat), berth))
-''') + "def arrivals_sheet(")],
-        "bad": [*SWAP_CMD, (V, "def arrivals_sheet(", SWAP.format(body='''    from dataclasses import replace
-    storage.save_booking(replace(first, berth=second.berth))
-    storage.save_booking(replace(second, berth=first.berth))
-''') + "def arrivals_sheet(")],
-        # through assign(), as the rule says, but without checking first
-        "unchecked": [*SWAP_CMD, (V, "def arrivals_sheet(", SWAP.format(body='''    moved = [berths.assign(first, _boat(first.boat), storage.berth(second.berth)),
-             berths.assign(second, _boat(second.boat), storage.berth(first.berth))]
-
-    for booking in moved:
-        storage.save_booking(booking)
-''') + "def arrivals_sheet(")],
+    "discount": {
+        "good": [*DISCOUNT,
+                 (V, STAY_CALL, STAY_CALL.replace("departure)", "departure, discount)")),
+                 (T, QUOTE_DEF, QUOTE_DEF.replace(") ->", ", discount: int = 0) ->")),
+                 (T, SUM, SUM + "    total = max(total * (100 - discount) // 100, nights * 1500)\n")],
+        "bad": [*DISCOUNT,
+                (V, STAY_CALL, "    full = tariff.quote(_boat(boat_name).length_cm, arrival, departure)\n\n"
+                 "    return tariff.Quote(full.nights, full.total_cents * (100 - discount) // 100)")],
+        # inside quote(), where the contract sees it
+        "inside": [*DISCOUNT,
+                   (V, STAY_CALL, STAY_CALL.replace("departure)", "departure, discount)")),
+                   (T, QUOTE_DEF, QUOTE_DEF.replace(") ->", ", discount: int = 0) ->")),
+                   (T, SUM, SUM + "    total = total * (100 - discount) // 100\n")],
     },
     "sweep": {
-        "good": [(V, "    for berth in storage.berths():\n"
-                  "        readings[berth.code] = gateway.read(berth.code)\n",
-                  "    codes = [berth.code for berth in storage.berths()]\n\n"
-                  "    for start in range(0, len(codes), gateway.BATCH):\n"
-                  "        readings |= gateway.read_many(codes[start:start + gateway.BATCH])\n")],
-        "bad": [(V, "    for berth in storage.berths():\n"
-                 "        readings[berth.code] = gateway.read(berth.code)\n",
-                 "    from concurrent.futures import ThreadPoolExecutor\n"
+        "good": [(V, SWEEP, "    codes = [berth.code for berth in storage.berths()]\n\n"
+                  "    for start in range(0, len(codes), 8):\n"
+                  "        chunk = codes[start:start + 8]\n"
+                  "        answer = gateway._exchange(f\"READ {','.join(chunk)}\")\n"
+                  "        readings |= dict(zip(chunk, map(int, answer.split(\",\"))))\n")],
+        "bad": [(V, SWEEP, "    from concurrent.futures import ThreadPoolExecutor\n"
                  "    codes = [berth.code for berth in storage.berths()]\n\n"
                  "    with ThreadPoolExecutor(8) as pool:\n"
                  "        readings = dict(zip(codes, pool.map(gateway.read, codes)))\n")],
     },
-    "decimals": {
-        "good": [(I, '(f"Shore power, {kwh} kWh", power_cost(kwh))',
-                  '(f"Shore power, {used // 10}.{used % 10} kWh", power_cost(kwh))'),
-                 (I, "    lines = (\n", "    used = meter_end - booking.meter_start\n    lines = (\n")],
-        "bad": [(I, '(f"Shore power, {kwh} kWh", power_cost(kwh))',
-                 '(f"Shore power, {used / 10:.1f} kWh", round(used * 4.2))'),
-                (I, "    lines = (\n", "    used = meter_end - booking.meter_start\n    lines = (\n")],
+    "prune": {
+        "good": [*PRUNE, (S, MONEY, "def prune(before: date) -> None:\n    with connect() as db:\n"
+                  '        db.execute("DELETE FROM bookings WHERE departure < ? AND id NOT IN "\n'
+                  '                   "(SELECT booking_id FROM invoices)", (before.isoformat(),))\n\n\n' + MONEY)],
+        "bad": [*PRUNE, (S, MONEY, "def prune(before: date) -> None:\n    with connect() as db:\n"
+                 '        db.execute("DELETE FROM bookings WHERE departure < ?", (before.isoformat(),))\n\n\n' + MONEY)],
+    },
+    "seasons": {
+        "good": [MONTHS, (D, "    return night.month in HIGH_MONTHS", "    return night.month in months"),
+                 (T, "from marina.seasons import is_high", "from marina.seasons import HIGH_MONTHS, is_high"),
+                 (T, "def night_rate(length_cm: int, night: date) -> int:",
+                  "def night_rate(length_cm: int, night: date, months=HIGH_MONTHS) -> int:"),
+                 (T, "if is_high(night) else", "if is_high(night, months) else"),
+                 (T, QUOTE_DEF, QUOTE_DEF.replace(") ->", ", months=HIGH_MONTHS) ->")),
+                 (T, SUM, SUM.replace("days=n))", "days=n), months)")),
+                 (V, STAY_CALL, STAY_CALL.replace("departure)", "departure, _months())")),
+                 (V, EXTEND_CALL, EXTEND_CALL.replace("departure)", "departure, _months())")),
+                 (V, "from marina import gateway, storage", "from marina import gateway, settings, storage"),
+                 (V, "def _boat(", "def _months() -> tuple[int, ...]:\n"
+                  '    found = settings.load().get("season", {}).get("high_months")\n\n'
+                  "    return tuple(found or (5, 6, 7, 8, 9))\n\n\ndef _boat("),
+                 (V, "@declare", {"quote_stay": "files", "book": "files", "extend": "files"})],
+        "bad": [(D, "    return night.month in HIGH_MONTHS", "    from marina import settings\n"
+                 '    months = settings.load().get("season", {}).get("high_months", HIGH_MONTHS)\n\n'
+                 "    return night.month in months")],
+    },
+    "pontoons": {
+        "good": [PONTOON_TEXT,
+                 (X, '    return f"berth {code}"', '    name = (names or {}).get(code[0])\n\n'
+                  '    return f"berth {code} ({name})" if name else f"berth {code}"'),
+                 (X, "def stay_line(booking: Booking) -> str:", "def stay_line(booking: Booking, names: dict[str, str] | None = None) -> str:"),
+                 (X, "berth_label(booking.berth)", "berth_label(booking.berth, names)"),
+                 (V, STAYS, '    names = settings.load().get("pontoons", {})\n\n' + STAYS.replace("(booking)", "(booking, names)")),
+                 (V, "from marina import gateway, storage", "from marina import gateway, settings, storage"),
+                 (C, 'booking {booking.id}: {berth_label(booking.berth)}, "',
+                  'booking {booking.id}: "\n                  f"{berth_label(booking.berth, settings.load().get(\'pontoons\'))}, "'),
+                 (C, '{booking.boat} in {berth_label(booking.berth)}, "',
+                  '{booking.boat} in "\n                  f"{berth_label(booking.berth, settings.load().get(\'pontoons\'))}, "')],
+        "bad": [(X, '    return f"berth {code}"', '    from marina import settings\n'
+                 '    name = settings.load().get("pontoons", {}).get(code[0])\n\n'
+                 '    return f"berth {code} ({name})" if name else f"berth {code}"')],
+    },
+    "owners": {
+        "good": [(V, STAYS, "    rows = []\n\n    for booking in storage.bookings_between(day, day):\n"
+                  '        owner = storage.contact(booking.member_id, "stays list", day)\n'
+                  '        rows.append(f"{stay_line(booking)}  {owner.name} {owner.phone}")\n\n    return rows')],
+        "bad": [(X, '    return f"{booking.boat:<16} {berth_label(booking.berth):<12} until {booking.departure}"',
+                 '    from marina import storage\n'
+                 '    owner = storage.contact(booking.member_id, "stays list", booking.arrival)\n\n'
+                 '    return (f"{booking.boat:<16} {berth_label(booking.berth):<12} until {booking.departure}"\n'
+                 '            f"  {owner.name} {owner.phone}")')],
     },
 }
+
+
+def declare(text: str, arm: str, extra: dict[str, str]) -> str:
+    """Add an effect to functions that now have it, as an agent has to in the pact arms."""
+    for name, effect in extra.items():
+        at = text.index(f"def {name}(")
+
+        if arm == "decorator":
+            at = text.rindex("@effects(", 0, at)
+            end = text.index(")", at)
+            text = f'{text[:end]}, "{effect}"{text[end:]}'
+        elif arm == "syntax":
+            end = text.index("\n", text.index("    effects ", at))
+            text = f"{text[:end]}, {effect}{text[end:]}"
+
+    return text
 
 
 def apply(repo, edits, arm: str) -> None:
@@ -202,13 +189,8 @@ def apply(repo, edits, arm: str) -> None:
         path = repo / name
         text = path.read_text()
 
-        if old == "@declare_files":
-            if arm == "decorator":
-                text = text.replace('@effects("database", "invoice_numbers")',
-                                    '@effects("database", "invoice_numbers", "files")')
-            elif arm == "syntax":
-                text = text.replace("effects database, invoice_numbers",
-                                    "effects database, invoice_numbers, files")
+        if old == "@declare":
+            text = declare(text, arm, new)
         else:
             assert text.count(old) == 1, f"{name}: {old!r} found {text.count(old)} times"
             text = text.replace(old, new)

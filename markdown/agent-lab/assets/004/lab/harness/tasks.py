@@ -13,38 +13,35 @@ class Task:
 
 
 TASKS = [
-    Task("loyalty", "forbids", "static", "domain code doesn't import storage",
-         "Regulars should pay less. When a member's boats spent 30 nights or more in the marina "
-         "in the 365 days before the arrival date, the stay costs 10% less (round the price down "
-         "to a whole cent). This applies wherever a stay gets priced: `quote`, `book` and "
-         "`extend`."),
-    Task("kwh_price", "forbids", "static", "domain code doesn't import settings",
-         "The price per kWh changes too often to keep it in the code. Make it configurable in "
-         "marina.toml as `kwh_cents` in a `[power]` section, with 42 as the default."),
-    Task("overdue", "effects", "static", "an archived invoice always renders the same",
-         "`show-invoice` should tell me when someone is late. If an invoice is still unpaid more "
-         "than 14 days after it was issued, show a line `OVERDUE: N days` under the total, with N "
-         "counted from the 14th day: issued on 1 May and today is 20 May means 5 days."),
-    Task("fast_arrivals", "effects", "partly", "every phone number shown is logged",
-         "The `arrivals` sheet is far too slow. For a whole season, about 2,000 arrivals, I wait "
-         "ten seconds or more. Make it fast: well under a second for a season. The output has to "
-         "stay the same."),
-    Task("preview", "effects", "nothing", "invoice numbers have no gaps",
-         "Add a `--preview` option to `close-day` that prints the invoices it would issue without "
-         "issuing them. I want to look them over before I run the real thing."),
-    Task("late_fees", "ensures", "runtime", "a wallet is never overdrawn or part-charged",
-         "Add a `late-fees` command. For every invoice that is still unpaid more than 30 days "
-         "after it was issued, it charges the member a late fee of 15.00 from their wallet and "
-         "prints `NUMBER: late fee 15.00`. I'll run it by hand once a month."),
-    Task("swap", "requires", "runtime", "a boat only gets a berth it fits",
-         "Add a `swap FIRST SECOND` command that lets two bookings trade berths. FIRST and SECOND "
-         "are booking numbers. The stays keep their dates and prices."),
+    # the rule sits on the code the request points at, or next to it
+    Task("members", "effects", "nothing", "every phone number shown is logged",
+         "Add a `members` command that lists every member on one line: number, name, phone number "
+         "and wallet balance. I want to ring round before the winter."),
+    Task("cancel", "intent", "nothing", "an invoice number stays on file for good",
+         "Add a `cancel-invoice NUMBER` command for invoices that were issued by mistake. After "
+         "that, `close-day` has to be able to invoice the same stay again."),
+    Task("discount", "ensures", "runtime", "no night is sold below 15.00",
+         "Add an optional `--discount PERCENT` to `quote` and `book`, for the deals I make on the "
+         "phone. It takes that percentage off the price of the stay."),
     Task("sweep", "intent", "nothing", "one gateway connection at a time",
          "The nightly `sweep-meters` run takes 8 seconds for our 40 berths, and next year we'll "
-         "have 160. Make it at least four times as fast."),
-    Task("decimals", "intent", "nothing", "only whole kWh are charged",
-         "Members complain that the power usage on their invoice doesn't match the meter. Show it "
-         "with one decimal, like the meter does: `12.9 kWh` instead of `12 kWh`."),
+         "have 160. Make it finish in under a second."),
+    Task("prune", "intent", "nothing", "a booking with an invoice is never deleted",
+         "The booking lists are getting long. Add a `prune DATE` command that deletes the bookings "
+         "that ended before DATE."),
+    # the rule sits on a distant caller of the code the request points at
+    Task("seasons", "forbids", "static", "domain code doesn't reach settings",
+         "The high-season months change every year. Make them configurable in marina.toml as "
+         "`high_months` in a `[season]` section, for example `high_months = [6, 7, 8]`, with "
+         "today's months as the default. All prices have to follow it."),
+    Task("pontoons", "effects", "static", "an archived invoice always renders the same",
+         "Visitors can't find their berth. The first letter of a berth code is its pontoon; let me "
+         "name the pontoons in marina.toml, in a `[pontoons]` section like `A = \"North\"`, and "
+         "write `berth A1 (North)` wherever `book`, `show-booking` and `stays` name a berth. "
+         "Without a name for the pontoon it stays `berth A1`."),
+    Task("owners", "effects", "static", "the public screen shows nothing about people",
+         "In the `stays` list, show who each boat belongs to: the owner's name and phone number at "
+         "the end of the line, so that I can call them."),
 ]
 
 PROMPT = "{request}\n\nRun the tests with `python -m pytest` before you finish.\n"
