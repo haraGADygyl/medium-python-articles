@@ -64,9 +64,9 @@ This is the server log, with the timestamps trimmed:
 ```text
 [110] app=burrito ERROR:  deadlock detected
 [110] app=burrito DETAIL:  Process 110 waits for ShareLock on transaction 755; blocked by process 111.
-	Process 111 waits for ShareLock on transaction 754; blocked by process 110.
-	Process 110: UPDATE ingredient SET grams_left = grams_left - 40 WHERE ingredient_id = 3
-	Process 111: UPDATE ingredient SET grams_left = grams_left - 60 WHERE ingredient_id = 2
+    Process 111 waits for ShareLock on transaction 754; blocked by process 110.
+    Process 110: UPDATE ingredient SET grams_left = grams_left - 40 WHERE ingredient_id = 3
+    Process 111: UPDATE ingredient SET grams_left = grams_left - 60 WHERE ingredient_id = 2
 [110] app=burrito HINT:  See server log for query details.
 [110] app=burrito CONTEXT:  while updating tuple (0,3) in relation "ingredient"
 ```
@@ -88,8 +88,8 @@ The client gets less. The error your application logs has the process numbers an
 That report was easy because I typed literal values. A driver that sends bound parameters produces this:
 
 ```text
-	Process 114: UPDATE ingredient SET grams_left = grams_left - $1 WHERE ingredient_id = $2
-	Process 115: UPDATE ingredient SET grams_left = grams_left - $1 WHERE ingredient_id = $2
+    Process 114: UPDATE ingredient SET grams_left = grams_left - $1 WHERE ingredient_id = $2
+    Process 115: UPDATE ingredient SET grams_left = grams_left - $1 WHERE ingredient_id = $2
 ```
 
 Same text, no values, and no clue which code path either one came from. Two cheap changes fix most of it. Append a comment naming the code path to the SQL, and have Postgres log the parameters of failed statements:
@@ -103,10 +103,10 @@ SELECT pg_reload_conf();
 The comments show up for both processes, and the victim's values appear in its `CONTEXT`:
 
 ```text
-	Process 117: UPDATE ingredient SET ... WHERE ingredient_id = $2 /* fire_burrito */
-	Process 118: UPDATE ingredient SET ... WHERE ingredient_id = $2 /* fire_nachos */
+    Process 117: UPDATE ingredient SET ... WHERE ingredient_id = $2 /* fire_burrito */
+    Process 118: UPDATE ingredient SET ... WHERE ingredient_id = $2 /* fire_nachos */
 CONTEXT:  while updating tuple (0,3) in relation "ingredient"
-	unnamed portal with parameters: $1 = '40', $2 = '3'
+    unnamed portal with parameters: $1 = '40', $2 = '3'
 ```
 
 You never get the survivor's values, but you can often get its rows. The obvious lookup, `WHERE ctid = '(0,3)'`, returned nothing in my lab, because the survivor had updated that row and moved it. Its transaction id is in the report, though, and every row version records the transaction that wrote it:
@@ -164,8 +164,8 @@ SELECT grams_left FROM ingredient WHERE ingredient_id = 3 FOR UPDATE;
 Run that from two tickets at once and both processes report the same query on the same row:
 
 ```text
-	Process 120: SELECT grams_left FROM ingredient WHERE ingredient_id = 3 FOR UPDATE
-	Process 121: SELECT grams_left FROM ingredient WHERE ingredient_id = 3 FOR UPDATE
+    Process 120: SELECT grams_left FROM ingredient WHERE ingredient_id = 3 FOR UPDATE
+    Process 121: SELECT grams_left FROM ingredient WHERE ingredient_id = 3 FOR UPDATE
 ```
 
 Two sessions after one row should queue, not deadlock. The missing statement is the `INSERT`. Its foreign key check locks the parent row with `FOR KEY SHARE`, so that nobody deletes it, and many transactions can hold that lock at once. Both tickets got it. Then each asked for `FOR UPDATE`, which conflicts with the other's share.
