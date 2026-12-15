@@ -194,7 +194,7 @@ The `assert` is the part of `pact` I'd keep. Add one when a rule can be computed
 
 This is one Python program, six hidden rules, and short sessions with one request each. Wherever the rules were written down, the README said where, and real projects often don't. Other work finds more value in enforcement: [ContextCov](https://arxiv.org/abs/2603.00822), which turns instruction files into executable checks, reports 88.3% compliance against 67.0% for prompts alone on SWE-bench Lite. A [study of 1,650 Claude Code sessions](https://arxiv.org/abs/2605.10039) is closer to my result: changing the size and structure of the instruction files made no detectable difference.
 
-The full lab, with `pact`, the six copies and every transcript, is published with this article.
+The full lab, with `pact`, the six copies, the grader and every transcript, is [on GitHub](https://github.com/haraGADygyl/medium-python-articles/tree/main/markdown/agent-lab/assets/004/lab).
 
 ---
 
