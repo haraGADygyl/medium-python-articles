@@ -294,7 +294,7 @@ The function rounds up. With a quota of 1.5, two workers ran 78 jobs a second ag
 
 The code is Linux-only and reads cgroup v2, which current distributions use. On macOS and Windows there's no quota to read, and `os.process_cpu_count()` is the best starting point.
 
-If you can't change the code, Python 3.13 and later accept the number from outside. With `PYTHON_CPU_COUNT=2` in the environment, `os.cpu_count()` and `os.process_cpu_count()` both return 2, and so does every default built on them. In Kubernetes, you can fill the variable from the limit itself:
+If you can't change the code, Python 3.13 and later accept the number from outside. With `PYTHON_CPU_COUNT=2` in the environment, `os.cpu_count()` and `os.process_cpu_count()` both return 2, and a default process pool starts two workers. In Kubernetes, you can fill the variable from the limit itself:
 
 ```yaml
 env:
