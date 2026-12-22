@@ -1,0 +1,2609 @@
+ .gitignore            |    2 +
+ build.sh              |   12 +
+ src/main.s            | 1700 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/bytes_fuzz.py   |   67 ++
+ tests/coverage.py     |   25 +
+ tests/eof_save.py     |   61 ++
+ tests/fuzz.py         |  158 +++++
+ tests/model.py        |  273 ++++++++
+ tests/run_examples.py |   58 ++
+ tests/stress.py       |  172 +++++
+ 10 files changed, 2519 insertions(+), 9 deletions(-)
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..3d43339
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,2 @@
++build/
++__pycache__/
+diff --git a/build.sh b/build.sh
+new file mode 100755
+index 0000000..5fefd97
+--- /dev/null
++++ b/build.sh
+@@ -0,0 +1,12 @@
++#!/bin/sh
++# Build build/stash from every src/*.s file.
++set -e
++cd "$(dirname "$0")"
++mkdir -p build
++objs=""
++for f in src/*.s; do
++    o="build/$(basename "$f" .s).o"
++    as --64 -o "$o" "$f"
++    objs="$objs $o"
++done
++ld -static -o build/stash $objs
+diff --git a/src/main.s b/src/main.s
+index c5708b8..28bc2ef 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -1,19 +1,1701 @@
+-# stash: x86-64 Linux, GNU assembler (AT&T syntax), Linux system calls only.
++# stash: an in-memory key-value store driven by a line protocol.
++# x86-64 Linux, GNU assembler (AT&T syntax), Linux system calls only.
++#
++# Layout of this file:
++#   1. constants and data
++#   2. entry point, input loop, tokenizer, command dispatch
++#   3. output (buffered writers, number/string formatting)
++#   4. memory (brk bump allocator, growable mmap regions)
++#   5. the store (hash table, undo log)
++#   6. command handlers
++#   7. KEYS support (glob matching, sorting)
++#   8. snapshots (SAVE / LOAD)
++#
++# Conventions: functions take arguments in rdi, rsi, rdx, rcx and return in
++# rax (rdx); rbx, rbp, r12-r15 are callee-saved.  Command handlers are the
++# exception: they are entered with r14 = token array, r15 = token count and
++# may clobber every register.  Strings are always (pointer, length) pairs.
++
++# ---------------------------------------------------------------------------
++# 1. Constants and data
++# ---------------------------------------------------------------------------
++
++    .equ SYS_read, 0
++    .equ SYS_write, 1
++    .equ SYS_open, 2
++    .equ SYS_close, 3
++    .equ SYS_mmap, 9
++    .equ SYS_brk, 12
++    .equ SYS_mremap, 25
++    .equ SYS_exit, 60
++
++    .equ EINTR, 4
++    .equ ENOENT, 2
++    .equ ENOTDIR, 20
++    .equ ENAMETOOLONG, 36
++    .equ ELOOP, 40
++
++    # buffered writer
++    .equ BUFSZ, 65536
++    .equ W_FD, 0
++    .equ W_POS, 8
++    .equ W_ERR, 16
++    .equ W_BUF, 24
++    .equ W_SIZE, W_BUF + BUFSZ
++
++    # hash table entry (the key bytes follow the entry header)
++    .equ NBUCKETS, 16384
++    .equ E_NEXT, 0
++    .equ E_KEY, 8
++    .equ E_KLEN, 16
++    .equ E_VAL, 24
++    .equ E_VLEN, 32
++    .equ E_EXP, 40              # absolute expiry, 0 = none
++    .equ E_LIVE, 48             # 0 = deleted / never set
++    .equ E_SIZE, 56
++
++    # undo log record; a BEGIN marker has U_ENTRY = 0 and keeps the
++    # previous marker in U_LIVE
++    .equ U_PREV, 0
++    .equ U_ENTRY, 8
++    .equ U_LIVE, 16
++    .equ U_VAL, 24
++    .equ U_VLEN, 32
++    .equ U_EXP, 40
++    .equ U_SIZE, 48
++
+     .section .rodata
+-msg:
+-    .ascii "not implemented yet\n"
+-    .set msg_len, . - msg
++s_usage:
++    .ascii "error: usage: stash (takes no arguments)\n"
++    .set s_usage_len, . - s_usage
++s_intpfx:
++    .ascii "(integer) "
++    .set s_intpfx_len, . - s_intpfx
++s_listpfx:
++    .ascii "(list) "
++    .set s_listpfx_len, . - s_listpfx
++s_magic:
++    .ascii "STASH1\r\n"         # 8 bytes
++
++    # command table: name packed into 8 bytes (zero padded), handler
++    .balign 8
++cmdtab:
++    .ascii "SET\0\0\0\0\0"
++    .quad cmd_set
++    .ascii "GET\0\0\0\0\0"
++    .quad cmd_get
++    .ascii "DEL\0\0\0\0\0"
++    .quad cmd_del
++    .ascii "EXISTS\0\0"
++    .quad cmd_exists
++    .ascii "INCR\0\0\0\0"
++    .quad cmd_incr
++    .ascii "EXPIRE\0\0"
++    .quad cmd_expire
++    .ascii "TTL\0\0\0\0\0"
++    .quad cmd_ttl
++    .ascii "TICK\0\0\0\0"
++    .quad cmd_tick
++    .ascii "KEYS\0\0\0\0"
++    .quad cmd_keys
++    .ascii "BEGIN\0\0\0"
++    .quad cmd_begin
++    .ascii "COMMIT\0\0"
++    .quad cmd_commit
++    .ascii "ROLLBACK"
++    .quad cmd_rollback
++    .ascii "SAVE\0\0\0\0"
++    .quad cmd_save
++    .ascii "LOAD\0\0\0\0"
++    .quad cmd_load
++    .quad 0
++    .quad 0
++
++    .bss
++    .balign 16
++# growable regions: (pointer, capacity) pairs
++inbuf:      .skip 8             # raw input
++incap:      .skip 8
++tokbuf:     .skip 8             # token array for the current line
++tokcap:     .skip 8
++keysbuf:    .skip 8             # entry pointers for KEYS / SAVE
++keyscap:    .skip 8
++ldbuf:      .skip 8             # file contents for LOAD
++ldcap:      .skip 8
++
++instart:    .skip 8             # offset of the first unprocessed byte
++inend:      .skip 8             # offset one past the last byte read
++scanpos:    .skip 8             # offset up to which no newline was found
++ineof:      .skip 8
++
++heap_cur:   .skip 8
++heap_end:   .skip 8
++
++clock:      .skip 8
++depth:      .skip 8             # number of open transactions
++undo_head:  .skip 8             # newest undo record
++top_marker: .skip 8             # marker of the innermost transaction
++nentries:   .skip 8             # entries in the hash table (live or not)
++
++buckets:    .skip NBUCKETS * 8
++outw:       .skip W_SIZE        # stdout writer
++filew:      .skip W_SIZE        # SAVE writer
++
++# ---------------------------------------------------------------------------
++# 2. Entry point, input loop, tokenizer, dispatch
++# ---------------------------------------------------------------------------
+ 
+     .text
+     .globl _start
+ _start:
+-    mov $1, %eax              # write
+-    mov $2, %edi              # stderr
+-    lea msg(%rip), %rsi
+-    mov $msg_len, %edx
++    mov (%rsp), %rax            # argc
++    cmp $1, %rax
++    jle 1f
++    mov $SYS_write, %eax
++    mov $2, %edi
++    lea s_usage(%rip), %rsi
++    mov $s_usage_len, %edx
++    syscall
++    mov $SYS_exit, %eax
++    mov $2, %edi
++    syscall
++1:
++    movq $1, outw+W_FD(%rip)
++    lea inbuf(%rip), %rdi
++    mov $0x100000, %esi
++    call region_grow
++
++next_line:
++    mov inbuf(%rip), %r8
++    mov scanpos(%rip), %rax
++    mov inend(%rip), %rcx
++    sub %rax, %rcx              # bytes not yet scanned
++    jz no_newline
++    lea (%r8,%rax), %rdi
++    mov $10, %al
++    repne scasb
++    jne no_newline
++    # newline at rdi-1
++    mov instart(%rip), %rax
++    lea (%r8,%rax), %rsi        # line start
++    lea -1(%rdi), %rdx
++    sub %rsi, %rdx              # line length
++    sub %r8, %rdi               # offset just past the newline
++    mov %rdi, instart(%rip)
++    mov %rdi, scanpos(%rip)
++    call process_line
++    jmp next_line
++no_newline:
++    mov inend(%rip), %rax
++    mov %rax, scanpos(%rip)
++    cmpq $0, ineof(%rip)
++    jne at_eof
++    call fill_input
++    jmp next_line
++at_eof:
++    mov instart(%rip), %rax
++    mov inend(%rip), %rdx
++    sub %rax, %rdx
++    jz finish
++    mov inbuf(%rip), %rsi
++    add %rax, %rsi
++    call process_line           # last line without a final newline
++finish:
++    lea outw(%rip), %rdi
++    call bw_flush
++    mov $SYS_exit, %eax
++    xor %edi, %edi
++    syscall
++
++# fill_input: flush pending output, then read more input (or note EOF).
++# One byte of the buffer is always kept spare past inend.
++fill_input:
++    lea outw(%rip), %rdi
++    call bw_flush
++    mov instart(%rip), %rax
++    test %rax, %rax
++    jz 1f
++    # move the partial line to the front of the buffer
++    mov inbuf(%rip), %rdi
++    lea (%rdi,%rax), %rsi
++    mov inend(%rip), %rcx
++    sub %rax, %rcx
++    mov %rcx, inend(%rip)
++    mov %rcx, scanpos(%rip)
++    movq $0, instart(%rip)
++    rep movsb
++1:
++    mov inend(%rip), %rsi
++    add $BUFSZ + 1, %rsi
++    lea inbuf(%rip), %rdi
++    call region_grow
++2:
++    mov inbuf(%rip), %rsi
++    mov inend(%rip), %rax
++    add %rax, %rsi
++    mov incap(%rip), %rdx
++    sub %rax, %rdx
++    dec %rdx
++    xor %edi, %edi
++    mov $SYS_read, %eax
++    syscall
++    cmp $-EINTR, %rax
++    je 2b
++    test %rax, %rax
++    jle 3f
++    add %rax, inend(%rip)
++    ret
++3:
++    movq $1, ineof(%rip)
++    ret
++
++# process_line(rsi = line, rdx = length): tokenize and run one command.
++# Quoted tokens are unescaped in place.
++process_line:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov %rsi, %r12              # cursor
++    lea (%rsi,%rdx), %r13       # end of line
++    lea 16(,%rdx,8), %rsi       # at most len/2+1 tokens of 16 bytes
++    lea tokbuf(%rip), %rdi
++    call region_grow
++    mov tokbuf(%rip), %r14
++    xor %r15d, %r15d            # token count
++tk_next:
++    cmp %r13, %r12
++    jae tk_done
++    movzbl (%r12), %eax
++    cmp $0x20, %al
++    jne 1f
++    inc %r12
++    jmp tk_next
++1:
++    cmp $0x22, %al
++    je tk_quoted
++    mov %r12, %rbx              # bare token start
++2:
++    inc %r12
++    cmp %r13, %r12
++    jae 3f
++    movzbl (%r12), %eax
++    cmp $0x20, %al
++    je 3f
++    cmp $0x22, %al
++    je tk_syntax                # quote inside a bare token
++    jmp 2b
++3:
++    mov %r12, %rax
++    sub %rbx, %rax
++    jmp tk_store
++tk_quoted:
++    inc %r12
++    mov %r12, %rbx              # token start
++    mov %r12, %rdi              # write cursor for unescaped bytes
++4:
++    cmp %r13, %r12
++    jae tk_syntax               # never closed
++    movzbl (%r12), %eax
++    inc %r12
++    cmp $0x22, %al
++    je 6f
++    cmp $0x5c, %al
++    jne 5f
++    cmp %r13, %r12
++    jae tk_syntax
++    movzbl (%r12), %eax
++    inc %r12
++    cmp $0x22, %al
++    je 5f
++    cmp $0x5c, %al
++    je 5f
++    cmp $'n', %al
++    jne tk_syntax               # unknown escape
++    mov $10, %al
++5:
++    mov %al, (%rdi)
++    inc %rdi
++    jmp 4b
++6:
++    cmp %r13, %r12
++    jae 7f
++    cmpb $0x20, (%r12)
++    jne tk_syntax               # closing quote not followed by a space
++7:
++    mov %rdi, %rax
++    sub %rbx, %rax
++tk_store:
++    mov %r15, %rcx
++    shl $4, %rcx
++    mov %rbx, (%r14,%rcx)
++    mov %rax, 8(%r14,%rcx)
++    inc %r15
++    jmp tk_next
++
++tk_done:
++    test %r15, %r15
++    jz pl_ret                   # blank line: no output
++    # pack the upper-cased command name into rdx
++    mov 8(%r14), %rcx
++    test %rcx, %rcx
++    jz pl_unknown
++    cmp $8, %rcx
++    ja pl_unknown
++    mov (%r14), %rsi
++    xor %edx, %edx
++1:
++    movzbl -1(%rsi,%rcx), %eax
++    test %al, %al
++    jz pl_unknown
++    cmp $'a', %al
++    jb 2f
++    cmp $'z', %al
++    ja 2f
++    sub $32, %al
++2:
++    shl $8, %rdx
++    or %rax, %rdx
++    dec %rcx
++    jnz 1b
++    lea cmdtab(%rip), %rbx
++3:
++    mov (%rbx), %rax
++    test %rax, %rax
++    jz pl_unknown
++    cmp %rax, %rdx
++    je 4f
++    add $16, %rbx
++    jmp 3b
++4:
++    call *8(%rbx)
++    jmp pl_ret
++pl_unknown:
++    call reply_unknown
++    jmp pl_ret
++tk_syntax:
++    call reply_syntax
++pl_ret:
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++# ---------------------------------------------------------------------------
++# 3. Output
++# ---------------------------------------------------------------------------
++
++# fixed one-line replies: reply_NAME writes TEXT and a newline to stdout
++    .macro REPLY name, text
++    .section .rodata
++s_\name:
++    .ascii "\text"
++    .byte 10
++    .set s_\name\()_len, . - s_\name
++    .text
++reply_\name:
++    lea s_\name(%rip), %rsi
++    mov $s_\name\()_len, %edx
++    jmp out_bytes
++    .endm
++
++    REPLY ok, "OK"
++    REPLY nil, "(nil)"
++    REPLY syntax, "ERR syntax error"
++    REPLY unknown, "ERR unknown command"
++    REPLY args, "ERR wrong number of arguments"
++    REPLY notint, "ERR not an integer"
++    REPLY overflow, "ERR overflow"
++    REPLY time, "ERR invalid time"
++    REPLY notxn, "ERR no transaction"
++    REPLY intxn, "ERR in transaction"
++    REPLY nofile, "ERR no such file"
++    REPLY badsnap, "ERR bad snapshot"
++    REPLY cantwrite, "ERR cannot write file"
++
++# write_all(edi = fd, rsi = ptr, rdx = len) -> rax = 0, or -1 on error
++write_all:
++    push %rbx
++    push %r12
++    push %r13
++    mov %edi, %ebx
++    mov %rsi, %r12
++    mov %rdx, %r13
++1:
++    test %r13, %r13
++    jz 2f
++    mov $SYS_write, %eax
++    mov %ebx, %edi
++    mov %r12, %rsi
++    mov %r13, %rdx
++    syscall
++    cmp $-EINTR, %rax
++    je 1b
++    test %rax, %rax
++    jle 3f
++    add %rax, %r12
++    sub %rax, %r13
++    jmp 1b
++2:
++    xor %eax, %eax
++    jmp 4f
++3:
++    mov $-1, %rax
++4:
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# bw_flush(rdi = writer)
++bw_flush:
++    push %rbx
++    mov %rdi, %rbx
++    mov W_POS(%rbx), %rdx
++    test %rdx, %rdx
++    jz 1f
++    mov W_FD(%rbx), %edi
++    lea W_BUF(%rbx), %rsi
++    call write_all
++    test %rax, %rax
++    jz 1f
++    movq $1, W_ERR(%rbx)
++1:
++    movq $0, W_POS(%rbx)
++    pop %rbx
++    ret
++
++# bw_byte(rdi = writer, sil = byte); preserves rdi
++bw_byte:
++    mov W_POS(%rdi), %rax
++    cmp $BUFSZ, %rax
++    jb 1f
++    push %rdi
++    push %rsi
++    call bw_flush
++    pop %rsi
++    pop %rdi
++    xor %eax, %eax
++1:
++    mov %sil, W_BUF(%rdi,%rax)
++    inc %rax
++    mov %rax, W_POS(%rdi)
++    ret
++
++# out_bytes(rsi = ptr, rdx = len): to stdout
++out_bytes:
++    lea outw(%rip), %rdi
++    # fall through
++# bw_bytes(rdi = writer, rsi = ptr, rdx = len)
++bw_bytes:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rdi, %rbx
++    mov %rsi, %r12
++    mov %rdx, %r13
++1:
++    test %r13, %r13
++    jz 3f
++    mov W_POS(%rbx), %rax
++    mov $BUFSZ, %ecx
++    sub %rax, %rcx              # free space
++    jnz 2f
++    mov %rbx, %rdi
++    call bw_flush
++    jmp 1b
++2:
++    cmp %r13, %rcx
++    cmova %r13, %rcx            # bytes to copy now
++    lea W_BUF(%rbx,%rax), %rdi
++    mov %r12, %rsi
++    add %rcx, W_POS(%rbx)
++    add %rcx, %r12
++    sub %rcx, %r13
++    rep movsb
++    jmp 1b
++3:
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# fmt_int(rdi = value, rsi = 24-byte buffer) -> rax = text, rdx = length
++# (the text ends at buffer+24)
++fmt_int:
++    lea 24(%rsi), %r8
++    mov %r8, %r9
++    mov %rdi, %rax
++    test %rax, %rax
++    jns 1f
++    neg %rax                    # magnitude, also right for INT64_MIN
++1:
++    mov $10, %ecx
++2:
++    xor %edx, %edx
++    div %rcx
++    add $'0', %dl
++    dec %r9
++    mov %dl, (%r9)
++    test %rax, %rax
++    jnz 2b
++    test %rdi, %rdi
++    jns 3f
++    dec %r9
++    movb $'-', (%r9)
++3:
++    mov %r9, %rax
++    mov %r8, %rdx
++    sub %r9, %rdx
++    ret
++
++# out_integer(rdi = value): "(integer) N\n"
++out_integer:
++    push %rdi
++    lea s_intpfx(%rip), %rsi
++    mov $s_intpfx_len, %edx
++    call out_bytes
++    pop %rdi
++    # fall through
++# out_number_line(rdi = value): "N\n"
++out_number_line:
++    sub $40, %rsp
++    mov %rsp, %rsi
++    call fmt_int
++    movb $10, (%rax,%rdx)       # byte 24 of the 40-byte frame
++    inc %rdx
++    mov %rax, %rsi
++    call out_bytes
++    add $40, %rsp
++    ret
++
++# out_quoted_line(rsi = ptr, rdx = len): the string in quoted form, newline
++out_quoted_line:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rsi, %r12
++    lea (%rsi,%rdx), %r13
++    lea outw(%rip), %rdi
++    mov $0x22, %esi
++    call bw_byte
++1:
++    cmp %r13, %r12
++    jae 4f
++    movzbl (%r12), %ebx
++    inc %r12
++    cmp $0x22, %bl
++    je 2f
++    cmp $0x5c, %bl
++    je 2f
++    cmp $10, %bl
++    jne 3f
++    mov $'n', %ebx
++2:
++    mov $0x5c, %esi
++    call bw_byte
++3:
++    mov %ebx, %esi
++    call bw_byte
++    jmp 1b
++4:
++    mov $0x22, %esi
++    call bw_byte
++    mov $10, %esi
++    call bw_byte
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# ---------------------------------------------------------------------------
++# 4. Memory
++# ---------------------------------------------------------------------------
++
++oom:
++    lea outw(%rip), %rdi
++    call bw_flush
++    mov $SYS_exit, %eax
++    mov $1, %edi
++    syscall
++
++# alloc(rdi = size) -> rax = 8-aligned block; never freed.
++# Clobbers rcx, rdx, rdi, r11 only.
++alloc:
++    add $7, %rdi
++    and $-8, %rdi
++    mov heap_cur(%rip), %rax
++    test %rax, %rax
++    jnz 1f
++    push %rdi
++    xor %edi, %edi
++    mov $SYS_brk, %eax
+     syscall
+-    mov $60, %eax             # exit
++    pop %rdi
++    mov %rax, heap_end(%rip)
++    add $7, %rax
++    and $-8, %rax
++1:
++    lea (%rax,%rdi), %rdx       # new heap_cur
++    cmp heap_end(%rip), %rdx
++    jbe 2f
++    push %rax
++    push %rdx
++    lea 0x100000 + 4095(%rdx), %rdi
++    and $-4096, %rdi
++    mov $SYS_brk, %eax
++    syscall
++    pop %rdx
++    cmp %rdx, %rax
++    jb oom
++    mov %rax, heap_end(%rip)
++    pop %rax
++2:
++    mov %rdx, heap_cur(%rip)
++    ret
++
++# region_grow(rdi = &(ptr, cap) pair, rsi = minimum capacity)
++# Makes the region at least that large (at least doubling when it grows).
++region_grow:
++    mov 8(%rdi), %rax
++    cmp %rsi, %rax
++    jae 9f
++    push %rbx
++    mov %rdi, %rbx
++    add %rax, %rax
++    cmp %rsi, %rax
++    cmovb %rsi, %rax
++    add $4095, %rax
++    and $-4096, %rax
++    push %rax                   # new capacity
++    mov (%rbx), %rdi
++    test %rdi, %rdi
++    jz 1f
++    mov 8(%rbx), %rsi
++    mov %rax, %rdx
++    mov $1, %r10d               # MREMAP_MAYMOVE
++    mov $SYS_mremap, %eax
++    syscall
++    jmp 2f
++1:
++    xor %edi, %edi
++    mov %rax, %rsi
++    mov $3, %edx                # PROT_READ | PROT_WRITE
++    mov $0x22, %r10d            # MAP_PRIVATE | MAP_ANONYMOUS
++    mov $-1, %r8
++    xor %r9d, %r9d
++    mov $SYS_mmap, %eax
++    syscall
++2:
++    pop %rdx
++    cmp $-4096, %rax
++    ja oom
++    mov %rax, (%rbx)
++    mov %rdx, 8(%rbx)
++    pop %rbx
++9:
++    ret
++
++# ---------------------------------------------------------------------------
++# 5. The store
++# ---------------------------------------------------------------------------
++
++# lookup(rdi = key, rsi = len) -> rax = entry or 0 (live or not),
++#                                 rdx = address of the key's bucket
++lookup:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rdi, %r12
++    mov %rsi, %r13
++    # FNV-1a
++    mov $0xcbf29ce484222325, %rax
++    mov $0x100000001b3, %r8
++    xor %ecx, %ecx
++1:
++    cmp %r13, %rcx
++    jae 2f
++    movzbl (%r12,%rcx), %edx
++    xor %rdx, %rax
++    imul %r8, %rax
++    inc %rcx
++    jmp 1b
++2:
++    mov %rax, %rdx
++    shr $32, %rdx
++    xor %rdx, %rax
++    and $(NBUCKETS - 1), %eax
++    lea buckets(%rip), %rdx
++    lea (%rdx,%rax,8), %rdx
++    mov (%rdx), %rbx
++3:
++    test %rbx, %rbx
++    jz 5f
++    cmp %r13, E_KLEN(%rbx)
++    jne 4f
++    mov E_KEY(%rbx), %rsi
++    mov %r12, %rdi
++    mov %r13, %rcx
++    cmp %rcx, %rcx              # ZF=1 so empty keys compare equal
++    repe cmpsb
++    je 5f
++4:
++    mov E_NEXT(%rbx), %rbx
++    jmp 3b
++5:
++    mov %rbx, %rax
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# find_live(rdi = key, rsi = len) -> rax = entry if the key exists, else 0
++find_live:
++    call lookup
++    test %rax, %rax
++    jz 2f
++    cmpq $0, E_LIVE(%rax)
++    je 1f
++    mov E_EXP(%rax), %rcx
++    test %rcx, %rcx
++    jz 2f
++    cmp clock(%rip), %rcx
++    jg 2f                       # expiry still in the future
++1:
++    xor %eax, %eax
++2:
++    ret
++
++# find_or_create(rdi = key, rsi = len) -> rax = entry (possibly not live)
++find_or_create:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    mov %rdi, %r12
++    mov %rsi, %r13
++    call lookup
++    test %rax, %rax
++    jnz 9f
++    mov %rdx, %r14              # bucket address
++    lea E_SIZE(%r13), %rdi
++    call alloc
++    mov %rax, %rbx
++    lea E_SIZE(%rbx), %rdi
++    mov %rdi, E_KEY(%rbx)
++    mov %r13, E_KLEN(%rbx)
++    mov %r12, %rsi
++    mov %r13, %rcx
++    rep movsb
++    xor %eax, %eax
++    mov %rax, E_VAL(%rbx)
++    mov %rax, E_VLEN(%rbx)
++    mov %rax, E_EXP(%rbx)
++    mov %rax, E_LIVE(%rbx)
++    mov (%r14), %rax
++    mov %rax, E_NEXT(%rbx)
++    mov %rbx, (%r14)
++    incq nentries(%rip)
++    mov %rbx, %rax
++9:
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# set_value(rdi = entry, rsi = ptr, rdx = len): store a private copy
++set_value:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rdi, %rbx
++    mov %rsi, %r12
++    mov %rdx, %r13
++    # Outside a transaction nothing else refers to the old value, so its
++    # block (allocated in multiples of 8 bytes) is reused when it fits.
++    cmpq $0, depth(%rip)
++    jne 1f
++    mov E_VLEN(%rbx), %rax
++    add $7, %rax
++    and $-8, %rax
++    cmp %rax, %r13
++    ja 1f
++    mov E_VAL(%rbx), %rax
++    jmp 2f
++1:
++    mov %r13, %rdi
++    call alloc
++2:
++    mov %rax, E_VAL(%rbx)
++    mov %r13, E_VLEN(%rbx)
++    mov %rax, %rdi
++    mov %r12, %rsi
++    mov %r13, %rcx
++    rep movsb
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# log_undo(rdi = entry): inside a transaction, remember the entry's
++# current state so ROLLBACK can put it back.  Call before changing it.
++log_undo:
++    cmpq $0, depth(%rip)
++    je 9f
++    push %rbx
++    mov %rdi, %rbx
++    mov $U_SIZE, %edi
++    call alloc
++    mov undo_head(%rip), %rcx
++    mov %rcx, U_PREV(%rax)
++    mov %rbx, U_ENTRY(%rax)
++    mov E_LIVE(%rbx), %rcx
++    mov %rcx, U_LIVE(%rax)
++    mov E_VAL(%rbx), %rcx
++    mov %rcx, U_VAL(%rax)
++    mov E_VLEN(%rbx), %rcx
++    mov %rcx, U_VLEN(%rax)
++    mov E_EXP(%rbx), %rcx
++    mov %rcx, U_EXP(%rax)
++    mov %rax, undo_head(%rip)
++    pop %rbx
++9:
++    ret
++
++# parse_int(rdi = ptr, rsi = len) -> rax = value, edx = 1 if valid else 0
++# Syntax: optional '-', digits, no leading zero (except "0"), int64 range.
++parse_int:
++    xor %edx, %edx
++    xor %r8d, %r8d              # negative flag
++    test %rsi, %rsi
++    jz 9f
++    cmpb $'-', (%rdi)
++    jne 1f
++    mov $1, %r8d
++    inc %rdi
++    dec %rsi
++    jz 9f
++1:
++    cmp $19, %rsi
++    ja 9f
++    cmpb $'0', (%rdi)
++    jne 2f
++    cmp $1, %rsi                # a leading zero: only plain "0" is valid
++    jne 9f
++    test %r8d, %r8d
++    jnz 9f
++    xor %eax, %eax
++    mov $1, %edx
++    ret
++2:
++    xor %eax, %eax
++3:
++    movzbl (%rdi), %ecx
++    sub $'0', %ecx
++    cmp $9, %ecx
++    ja 9f
++    lea (%rax,%rax,4), %rax
++    lea (%rcx,%rax,2), %rax     # at most 19 digits: cannot wrap
++    inc %rdi
++    dec %rsi
++    jnz 3b
++    mov $0x8000000000000000, %rcx
++    test %r8d, %r8d
++    jnz 4f
++    cmp %rcx, %rax
++    jae 9f
++    mov $1, %edx
++    ret
++4:
++    cmp %rcx, %rax
++    ja 9f
++    neg %rax
++    mov $1, %edx
++    ret
++9:
++    xor %eax, %eax
++    xor %edx, %edx
++    ret
++
++# parse_expiry(rdi = ptr, rsi = len) -> rax = clock + seconds, or 0 after
++# having written the error reply
++parse_expiry:
++    call parse_int
++    test %edx, %edx
++    jz 1f
++    cmp $1, %rax
++    jl 2f
++    add clock(%rip), %rax
++    jo 3f
++    ret
++1:
++    call reply_notint
++    xor %eax, %eax
++    ret
++2:
++    call reply_time
++    xor %eax, %eax
++    ret
++3:
++    call reply_overflow
++    xor %eax, %eax
++    ret
++
++# ---------------------------------------------------------------------------
++# 6. Command handlers (r14 = tokens, r15 = token count)
++#    token i: pointer at 16*i(%r14), length at 16*i+8(%r14)
++# ---------------------------------------------------------------------------
++
++cmd_set:
++    cmp $3, %r15
++    je 1f
++    cmp $5, %r15
++    jne reply_args
++    cmpq $2, 56(%r14)           # token 3 must be EX
++    jne reply_syntax
++    mov 48(%r14), %rax
++    movzbl (%rax), %ecx
++    or $0x20, %cl
++    cmp $'e', %cl
++    jne reply_syntax
++    movzbl 1(%rax), %ecx
++    or $0x20, %cl
++    cmp $'x', %cl
++    jne reply_syntax
++    mov 64(%r14), %rdi
++    mov 72(%r14), %rsi
++    call parse_expiry
++    test %rax, %rax
++    jz 9f
++    mov %rax, %r12
++    jmp 2f
++1:
++    xor %r12d, %r12d            # no expiry
++2:
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_or_create
++    mov %rax, %rbx
++    mov %rax, %rdi
++    call log_undo
++    mov %rbx, %rdi
++    mov 32(%r14), %rsi
++    mov 40(%r14), %rdx
++    call set_value
++    mov %r12, E_EXP(%rbx)
++    movq $1, E_LIVE(%rbx)
++    jmp reply_ok
++9:
++    ret
++
++cmd_get:
++    cmp $2, %r15
++    jne reply_args
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    test %rax, %rax
++    jz reply_nil
++    mov E_VAL(%rax), %rsi
++    mov E_VLEN(%rax), %rdx
++    jmp out_quoted_line
++
++cmd_del:
++    cmp $2, %r15
++    jb reply_args
++    xor %r12d, %r12d            # removed
++    mov $1, %r13d               # token index
++1:
++    mov %r13, %rax
++    shl $4, %rax
++    mov (%r14,%rax), %rdi
++    mov 8(%r14,%rax), %rsi
++    call find_live
++    test %rax, %rax
++    jz 2f
++    mov %rax, %rbx
++    mov %rax, %rdi
++    call log_undo
++    movq $0, E_LIVE(%rbx)
++    inc %r12
++2:
++    inc %r13
++    cmp %r15, %r13
++    jb 1b
++    mov %r12, %rdi
++    jmp out_integer
++
++cmd_exists:
++    cmp $2, %r15
++    jb reply_args
++    xor %r12d, %r12d
++    mov $1, %r13d
++1:
++    mov %r13, %rax
++    shl $4, %rax
++    mov (%r14,%rax), %rdi
++    mov 8(%r14,%rax), %rsi
++    call find_live
++    cmp $1, %rax
++    sbb $-1, %r12               # count += (entry != 0)
++    inc %r13
++    cmp %r15, %r13
++    jb 1b
++    mov %r12, %rdi
++    jmp out_integer
++
++cmd_incr:
++    cmp $2, %r15
++    je 1f
++    cmp $3, %r15
++    jne reply_args
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call parse_int
++    test %edx, %edx
++    jz reply_notint
++    mov %rax, %r12              # delta
++    jmp 2f
++1:
++    mov $1, %r12d
++2:
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    mov %rax, %rbx              # entry, or 0 for a missing key
++    xor %eax, %eax
++    test %rbx, %rbx
++    jz 3f
++    mov E_VAL(%rbx), %rdi
++    mov E_VLEN(%rbx), %rsi
++    call parse_int
++    test %edx, %edx
++    jz reply_notint
++3:
++    add %r12, %rax
++    jo reply_overflow
++    mov %rax, %r12              # result
++    test %rbx, %rbx
++    jnz 4f
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_or_create
++    mov %rax, %rbx
++    mov %rax, %rdi
++    call log_undo
++    movq $0, E_EXP(%rbx)
++    movq $1, E_LIVE(%rbx)
++    jmp 5f
++4:
++    mov %rbx, %rdi
++    call log_undo
++5:
++    sub $32, %rsp
++    mov %r12, %rdi
++    mov %rsp, %rsi
++    call fmt_int
++    mov %rbx, %rdi
++    mov %rax, %rsi
++    call set_value
++    add $32, %rsp
++    mov %r12, %rdi
++    jmp out_integer
++
++cmd_expire:
++    cmp $3, %r15
++    jne reply_args
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call parse_expiry
++    test %rax, %rax
++    jz 9f
++    mov %rax, %r12
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    test %rax, %rax
++    jz 1f
++    mov %rax, %rbx
++    mov %rax, %rdi
++    call log_undo
++    mov %r12, E_EXP(%rbx)
+     mov $1, %edi
++    jmp out_integer
++1:
++    xor %edi, %edi
++    jmp out_integer
++9:
++    ret
++
++cmd_ttl:
++    cmp $2, %r15
++    jne reply_args
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    mov $-2, %rdi
++    test %rax, %rax
++    jz out_integer
++    mov E_EXP(%rax), %rdi
++    test %rdi, %rdi
++    jz 1f
++    sub clock(%rip), %rdi
++    jmp out_integer
++1:
++    mov $-1, %rdi
++    jmp out_integer
++
++cmd_tick:
++    cmp $2, %r15
++    jne reply_args
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call parse_int
++    test %edx, %edx
++    jz reply_notint
++    test %rax, %rax
++    js reply_time
++    add clock(%rip), %rax
++    jo reply_overflow
++    mov %rax, clock(%rip)
++    mov %rax, %rdi
++    jmp out_integer
++
++cmd_begin:
++    cmp $1, %r15
++    jne reply_args
++    mov $U_SIZE, %edi
++    call alloc
++    mov undo_head(%rip), %rcx
++    mov %rcx, U_PREV(%rax)
++    movq $0, U_ENTRY(%rax)
++    mov top_marker(%rip), %rcx
++    mov %rcx, U_LIVE(%rax)      # enclosing transaction's marker
++    mov %rax, undo_head(%rip)
++    mov %rax, top_marker(%rip)
++    incq depth(%rip)
++    jmp reply_ok
++
++cmd_commit:
++    cmp $1, %r15
++    jne reply_args
++    cmpq $0, depth(%rip)
++    je reply_notxn
++    # drop the innermost marker; its records now belong to the encloser
++    mov top_marker(%rip), %rax
++    mov U_LIVE(%rax), %rcx
++    mov %rcx, top_marker(%rip)
++    decq depth(%rip)
++    jnz 1f
++    movq $0, undo_head(%rip)    # outermost commit: changes are permanent
++1:
++    jmp reply_ok
++
++cmd_rollback:
++    cmp $1, %r15
++    jne reply_args
++    cmpq $0, depth(%rip)
++    je reply_notxn
++    mov undo_head(%rip), %rax
++    mov top_marker(%rip), %rdx
++1:
++    cmp %rdx, %rax
++    je 3f
++    mov U_ENTRY(%rax), %rcx
++    test %rcx, %rcx
++    jz 2f                       # marker of a committed inner transaction
++    mov U_LIVE(%rax), %rsi
++    mov %rsi, E_LIVE(%rcx)
++    mov U_VAL(%rax), %rsi
++    mov %rsi, E_VAL(%rcx)
++    mov U_VLEN(%rax), %rsi
++    mov %rsi, E_VLEN(%rcx)
++    mov U_EXP(%rax), %rsi
++    mov %rsi, E_EXP(%rcx)
++2:
++    mov U_PREV(%rax), %rax
++    jmp 1b
++3:
++    mov U_PREV(%rax), %rcx
++    mov %rcx, undo_head(%rip)
++    mov U_LIVE(%rax), %rcx
++    mov %rcx, top_marker(%rip)
++    decq depth(%rip)
++    jmp reply_ok
++
++cmd_keys:
++    cmp $2, %r15
++    jne reply_args
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call collect_live
++    mov %rax, %r13              # count
++    lea s_listpfx(%rip), %rsi
++    mov $s_listpfx_len, %edx
++    call out_bytes
++    mov %r13, %rdi
++    call out_number_line
++    mov keysbuf(%rip), %r12
++    xor %ebx, %ebx
++1:
++    cmp %r13, %rbx
++    jae 2f
++    mov (%r12,%rbx,8), %rax
++    mov E_KEY(%rax), %rsi
++    mov E_KLEN(%rax), %rdx
++    call out_quoted_line
++    inc %rbx
++    jmp 1b
++2:
++    ret
++
++# ---------------------------------------------------------------------------
++# 7. KEYS support
++# ---------------------------------------------------------------------------
++
++# collect_live(rdi = pattern or 0 for every key, rsi = pattern length)
++# -> rax = count; the matching existing entries are in keysbuf, sorted
++collect_live:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov %rdi, %r14
++    mov %rsi, %r15
++    mov nentries(%rip), %rsi
++    lea 8(,%rsi,8), %rsi
++    lea keysbuf(%rip), %rdi
++    call region_grow
++    mov keysbuf(%rip), %r12
++    xor %r13d, %r13d
++    lea buckets(%rip), %rbp
++1:
++    mov (%rbp), %rbx
++2:
++    test %rbx, %rbx
++    jz 6f
++    cmpq $0, E_LIVE(%rbx)
++    je 5f
++    mov E_EXP(%rbx), %rax
++    test %rax, %rax
++    jz 3f
++    cmp clock(%rip), %rax
++    jle 5f                      # expired
++3:
++    test %r14, %r14
++    jz 4f
++    mov %r14, %rdi
++    mov %r15, %rsi
++    mov E_KEY(%rbx), %rdx
++    mov E_KLEN(%rbx), %rcx
++    call glob_match
++    test %eax, %eax
++    jz 5f
++4:
++    mov %rbx, (%r12,%r13,8)
++    inc %r13
++5:
++    mov E_NEXT(%rbx), %rbx
++    jmp 2b
++6:
++    add $8, %rbp
++    lea buckets + NBUCKETS * 8(%rip), %rax
++    cmp %rax, %rbp
++    jb 1b
++    mov %r12, %rdi
++    mov %r13, %rsi
++    call sort_keys
++    mov %r13, %rax
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++# glob_match(rdi = pattern, rsi = pattern length, rdx = text, rcx = length)
++# -> eax = 1 if the whole text matches.  '*' any run of characters, '?' one
++# (UTF-8) character, '\x' literal x, trailing '\' a literal backslash.
++# Leaf function; uses r8-r11.
++glob_match:
++    xor %r8d, %r8d              # pattern index
++    xor %r9d, %r9d              # text index
++    mov $-1, %r10               # pattern index after the last '*', or -1
++    xor %r11d, %r11d            # text index that '*' currently extends to
++gm_loop:
++    cmp %rsi, %r8
++    jae gm_pattern_end
++    movzbl (%rdi,%r8), %eax
++    cmp $'*', %al
++    jne 1f
++    inc %r8
++    mov %r8, %r10
++    mov %r9, %r11
++    jmp gm_loop
++1:
++    cmp %rcx, %r9
++    jae gm_back                 # text exhausted, pattern is not
++    cmp $'?', %al
++    jne 3f
++    inc %r8
++    inc %r9
++2:                              # swallow UTF-8 continuation bytes
++    cmp %rcx, %r9
++    jae gm_loop
++    movzbl (%rdx,%r9), %eax
++    and $0xC0, %al
++    cmp $0x80, %al
++    jne gm_loop
++    inc %r9
++    jmp 2b
++3:
++    cmp $0x5c, %al
++    jne 4f
++    inc %r8
++    cmp %rsi, %r8
++    jae 5f                      # trailing backslash matches itself
++    movzbl (%rdi,%r8), %eax
++4:
++    cmp %al, (%rdx,%r9)
++    jne gm_back
++    inc %r8
++    inc %r9
++    jmp gm_loop
++5:
++    cmp %al, (%rdx,%r9)
++    jne gm_back
++    inc %r9
++    jmp gm_loop
++gm_pattern_end:
++    cmp %rcx, %r9
++    je gm_yes
++gm_back:                        # let the last '*' take one more character
++    test %r10, %r10
++    js gm_no
++    cmp %rcx, %r11
++    jae gm_no
++    inc %r11
++6:
++    cmp %rcx, %r11
++    jae 7f
++    movzbl (%rdx,%r11), %eax
++    and $0xC0, %al
++    cmp $0x80, %al
++    jne 7f
++    inc %r11
++    jmp 6b
++7:
++    mov %r11, %r9
++    mov %r10, %r8
++    jmp gm_loop
++gm_yes:
++    mov $1, %eax
++    ret
++gm_no:
++    xor %eax, %eax
++    ret
++
++# key_cmp(rdi = entry a, rsi = entry b) -> rax <0, 0, >0 by key bytes
++# (byte order of UTF-8 is code point order); a prefix sorts first
++key_cmp:
++    mov E_KLEN(%rdi), %rax
++    mov E_KLEN(%rsi), %rdx
++    mov %rax, %rcx
++    cmp %rdx, %rcx
++    cmova %rdx, %rcx            # common length
++    mov E_KEY(%rdi), %rdi
++    mov E_KEY(%rsi), %rsi
++    cmp %rcx, %rcx              # ZF=1 in case the common length is 0
++    repe cmpsb
++    jne 1f
++    sub %rdx, %rax
++    ret
++1:
++    movzbl -1(%rdi), %eax
++    movzbl -1(%rsi), %ecx
++    sub %rcx, %rax
++    ret
++
++# sort_keys(rdi = array of entry pointers, rsi = count): shell sort
++sort_keys:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov %rdi, %r12
++    mov %rsi, %r13
++    mov %rsi, %r14              # gap
++1:
++    shr $1, %r14
++    jz 9f
++    mov %r14, %r15              # i
++2:
++    cmp %r13, %r15
++    jae 1b
++    mov (%r12,%r15,8), %rbp     # element being inserted
++    mov %r15, %rbx              # j
++3:
++    cmp %r14, %rbx
++    jb 4f
++    mov %rbx, %rax
++    sub %r14, %rax
++    mov (%r12,%rax,8), %rdi
++    mov %rbp, %rsi
++    call key_cmp
++    test %rax, %rax
++    jle 4f
++    mov %rbx, %rax
++    sub %r14, %rax
++    mov (%r12,%rax,8), %rcx
++    mov %rcx, (%r12,%rbx,8)
++    mov %rax, %rbx
++    jmp 3b
++4:
++    mov %rbp, (%r12,%rbx,8)
++    inc %r15
++    jmp 2b
++9:
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++# ---------------------------------------------------------------------------
++# 8. Snapshots
++#
++# File format (all integers 8 bytes, little endian):
++#   magic "STASH1\r\n", clock, number of keys,
++#   then per key: key length, value length, expiry (0 = none), key, value
++# ---------------------------------------------------------------------------
++
++# tok1_path -> rax = token 1 as a NUL-terminated path, or 0 if it contains
++# a NUL byte.  The terminator overwrites the byte after the token, which is
++# an already-consumed separator or the spare byte past the input.
++tok1_path:
++    mov 16(%r14), %rdx
++    mov 24(%r14), %rcx
++    movb $0, (%rdx,%rcx)
++    test %rcx, %rcx
++    jz 1f
++    mov %rdx, %rdi
++    xor %eax, %eax
++    repne scasb
++    jne 1f
++    xor %eax, %eax
++    ret
++1:
++    mov %rdx, %rax
++    ret
++
++cmd_save:
++    cmp $2, %r15
++    jne reply_args
++    cmpq $0, depth(%rip)
++    jne reply_intxn
++    call tok1_path
++    test %rax, %rax
++    jz reply_cantwrite
++    mov %rax, %rdi
++    mov $0x241, %esi            # O_WRONLY | O_CREAT | O_TRUNC
++    mov $0644, %edx
++    mov $SYS_open, %eax
++    syscall
++    test %rax, %rax
++    js reply_cantwrite
++    lea filew(%rip), %rbp
++    mov %rax, W_FD(%rbp)
++    movq $0, W_POS(%rbp)
++    movq $0, W_ERR(%rbp)
++    xor %edi, %edi
++    xor %esi, %esi
++    call collect_live
++    mov %rax, %r13              # count
++    sub $32, %rsp               # 24-byte scratch record
++    mov %rbp, %rdi
++    lea s_magic(%rip), %rsi
++    mov $8, %edx
++    call bw_bytes
++    mov clock(%rip), %rax
++    mov %rax, (%rsp)
++    mov %r13, 8(%rsp)
++    mov %rbp, %rdi
++    mov %rsp, %rsi
++    mov $16, %edx
++    call bw_bytes
++    mov keysbuf(%rip), %r12
++    xor %ebx, %ebx
++1:
++    cmp %r13, %rbx
++    jae 2f
++    mov (%r12,%rbx,8), %r14     # entry (the token array is done with)
++    mov E_KLEN(%r14), %rax
++    mov %rax, (%rsp)
++    mov E_VLEN(%r14), %rax
++    mov %rax, 8(%rsp)
++    mov E_EXP(%r14), %rax
++    mov %rax, 16(%rsp)
++    mov %rbp, %rdi
++    mov %rsp, %rsi
++    mov $24, %edx
++    call bw_bytes
++    mov %rbp, %rdi
++    mov E_KEY(%r14), %rsi
++    mov E_KLEN(%r14), %rdx
++    call bw_bytes
++    mov %rbp, %rdi
++    mov E_VAL(%r14), %rsi
++    mov E_VLEN(%r14), %rdx
++    call bw_bytes
++    inc %rbx
++    jmp 1b
++2:
++    add $32, %rsp
++    mov %rbp, %rdi
++    call bw_flush
++    mov W_FD(%rbp), %edi
++    mov $SYS_close, %eax
++    syscall
++    test %rax, %rax
++    js reply_cantwrite
++    cmpq $0, W_ERR(%rbp)
++    jne reply_cantwrite
++    jmp reply_ok
++
++cmd_load:
++    cmp $2, %r15
++    jne reply_args
++    cmpq $0, depth(%rip)
++    jne reply_intxn
++    call tok1_path
++    test %rax, %rax
++    jz reply_nofile
++    mov %rax, %rdi
++    xor %esi, %esi              # O_RDONLY
++    xor %edx, %edx
++    mov $SYS_open, %eax
++    syscall
++    test %rax, %rax
++    jns 1f
++    cmp $-ENOENT, %rax
++    je reply_nofile
++    cmp $-ENOTDIR, %rax
++    je reply_nofile
++    cmp $-ENAMETOOLONG, %rax
++    je reply_nofile
++    cmp $-ELOOP, %rax
++    je reply_nofile
++    jmp reply_badsnap           # exists but cannot be opened for reading
++1:
++    mov %rax, %r12              # fd
++    xor %r13d, %r13d            # bytes read
++2:
++    lea BUFSZ(%r13), %rsi
++    lea ldbuf(%rip), %rdi
++    call region_grow
++3:
++    mov %r12, %rdi
++    mov ldbuf(%rip), %rsi
++    add %r13, %rsi
++    mov ldcap(%rip), %rdx
++    sub %r13, %rdx
++    mov $SYS_read, %eax
++    syscall
++    cmp $-EINTR, %rax
++    je 3b
++    test %rax, %rax
++    jz 4f
++    js 4f
++    add %rax, %r13
++    jmp 2b
++4:
++    mov %rax, %rbx              # 0 at end of file, negative on error
++    mov %r12, %rdi
++    mov $SYS_close, %eax
+     syscall
++    test %rbx, %rbx
++    js reply_badsnap
++
++    # validate the whole file before touching the store
++    mov ldbuf(%rip), %rbx
++    cmp $24, %r13
++    jb reply_badsnap
++    mov s_magic(%rip), %rax
++    cmp %rax, (%rbx)
++    jne reply_badsnap
++    cmpq $0, 8(%rbx)            # clock
++    jl reply_badsnap
++    mov 16(%rbx), %rbp          # number of keys
++    lea 24(%rbx), %rsi          # cursor
++    lea -24(%r13), %rdx         # bytes remaining
++    mov %rbp, %rcx
++5:
++    test %rcx, %rcx
++    jz 6f
++    cmp $24, %rdx
++    jb reply_badsnap
++    sub $24, %rdx
++    mov (%rsi), %rax            # key length
++    cmp %rdx, %rax
++    ja reply_badsnap
++    sub %rax, %rdx
++    mov 8(%rsi), %r8            # value length
++    cmp %rdx, %r8
++    ja reply_badsnap
++    sub %r8, %rdx
++    cmpq $0, 16(%rsi)           # expiry
++    jl reply_badsnap
++    lea 24(%rsi,%rax), %rsi
++    add %r8, %rsi
++    dec %rcx
++    jmp 5b
++6:
++    test %rdx, %rdx
++    jnz reply_badsnap           # trailing bytes
++
++    # replace the store
++    lea buckets(%rip), %rdi
++    mov $NBUCKETS, %ecx
++    xor %eax, %eax
++    rep stosq
++    movq $0, nentries(%rip)
++    mov 8(%rbx), %rax
++    mov %rax, clock(%rip)
++    lea 24(%rbx), %r12          # cursor
++7:
++    test %rbp, %rbp
++    jz 8f
++    lea 24(%r12), %rdi
++    mov (%r12), %rsi
++    call find_or_create
++    mov %rax, %r13
++    mov %rax, %rdi
++    mov (%r12), %rax
++    lea 24(%r12,%rax), %rsi
++    mov 8(%r12), %rdx
++    call set_value
++    mov 16(%r12), %rax
++    mov %rax, E_EXP(%r13)
++    movq $1, E_LIVE(%r13)
++    mov (%r12), %rax
++    add 8(%r12), %rax
++    lea 24(%r12,%rax), %r12
++    dec %rbp
++    jmp 7b
++8:
++    jmp reply_ok
+ 
+     .section .note.GNU-stack,"",@progbits
+diff --git a/tests/bytes_fuzz.py b/tests/bytes_fuzz.py
+new file mode 100644
+index 0000000..2496460
+--- /dev/null
++++ b/tests/bytes_fuzz.py
+@@ -0,0 +1,67 @@
++#!/usr/bin/env python3
++"""Robustness fuzzing with arbitrary bytes (invalid UTF-8 included).
++
++The model is run on the latin-1 decoding of the input, which gives byte-exact
++expectations as long as no KEYS pattern uses '?' on multi-byte data; lines
++with KEYS are therefore generated without '?'.  Also checks exit code 0 and
++an empty stderr.
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from model import Model  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++WORDS = [b"SET", b"GET", b"DEL", b"EXISTS", b"INCR", b"EXPIRE", b"TTL", b"TICK", b"KEYS", b"BEGIN", b"COMMIT",
++         b"ROLLBACK", b"set", b"get", b"EX", b"ex", b"1", b"5", b"-3", b"0", b"a", b"b", b"*", b"a*", b"*\xff*",
++         b"\\", b"\"", b"\"\"", b"\"a b\"", b"\"\\n\"", b"\"\\\"\"", b"\xff", b"\xc3", b"\xc3\xa9", b"\x80",
++         b"\x00", b"\t", b"\r", b"\"x", b"x\"", b"\\\\", b"\xe6\x97\xa5", b"\xf0\x9f", b"9223372036854775807"]
++
++
++def gen(rng):
++    lines = []
++    for _ in range(rng.randint(0, 80)):
++        if rng.random() < 0.15:
++            line = bytes(rng.choice(b' "\\naSETG*\xff\x80\xc3\x00\t1') for _ in range(rng.randint(0, 20)))
++        else:
++            line = b" ".join(rng.choice(WORDS) for _ in range(rng.randint(1, 6)))
++            if rng.random() < 0.1:
++                line = b" " * rng.randint(1, 3) + line + b" " * rng.randint(1, 3)
++        lines.append(line.replace(b"\n", b"n"))
++    data = b"\n".join(lines)
++    if rng.random() < 0.8:
++        data += b"\n"
++    return data
++
++
++def main():
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 500
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    with tempfile.TemporaryDirectory() as cwd:
++        for i in range(iters):
++            rng = random.Random(seed * 7919 + i)
++            data = gen(rng)
++            p = subprocess.run([BIN], input=data, capture_output=True, cwd=cwd, timeout=30)
++            want = Model().run(data.decode("latin-1")).encode("latin-1")
++            if p.returncode != 0 or p.stderr or p.stdout != want:
++                path = os.path.join(ROOT, "build", "bytes-fail.bin")
++                with open(path, "wb") as f:
++                    f.write(data)
++                print("MISMATCH iteration %d exit %d stderr %r; input in %s" % (i, p.returncode, p.stderr, path))
++                wl, gl = want.split(b"\n"), p.stdout.split(b"\n")
++                for n, (a, b) in enumerate(zip(wl, gl)):
++                    if a != b:
++                        print("line %d: want %r got %r" % (n, a, b))
++                        break
++                return 1
++    print("ok: %d cases" % iters)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/coverage.py b/tests/coverage.py
+new file mode 100644
+index 0000000..e39abf3
+--- /dev/null
++++ b/tests/coverage.py
+@@ -0,0 +1,25 @@
++#!/usr/bin/env python3
++"""Show how often the fuzzer's generator produces each kind of response."""
++import collections
++import os
++import random
++import re
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz  # noqa: E402
++from model import Model  # noqa: E402
++
++c = collections.Counter()
++for i in range(200):
++    rng = random.Random(i)
++    m = Model(dict(junk=("junk",)))
++    for _ in range(100):
++        for o in m.run_line(fuzz.gen_line(rng)):
++            if o.startswith("("):
++                o = re.sub(r"-?\d+", "N", o)
++            elif not o.startswith(("ERR", "OK")):
++                o = "<string>"
++            c[o] += 1
++for k, v in c.most_common():
++    print(v, k)
+diff --git a/tests/eof_save.py b/tests/eof_save.py
+new file mode 100644
+index 0000000..db710dc
+--- /dev/null
++++ b/tests/eof_save.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""SAVE/LOAD as the last line without a newline; memory stays flat for overwrites."""
++import os
++import resource
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++ok = True
++
++
++def run(text, cwd):
++    p = subprocess.run([BIN], input=text if isinstance(text, bytes) else text.encode(), capture_output=True, cwd=cwd)
++    return p.stdout.decode(), p.returncode
++
++
++with tempfile.TemporaryDirectory() as cwd:
++    out = run('SET a 1\nTICK 3\nSAVE "my file"', cwd)
++    ok &= out == ("OK\n(integer) 3\nOK\n", 0)
++    out2 = run('LOAD "my file"\nGET a\nTICK 0\nSAVE x.snap', cwd)
++    ok &= out2 == ('OK\n"1"\n(integer) 3\nOK\n', 0)
++    a = open(os.path.join(cwd, "my file"), "rb").read()
++    b = open(os.path.join(cwd, "x.snap"), "rb").read()
++    ok &= a == b and sorted(os.listdir(cwd)) == ["my file", "x.snap"]
++    print(out, out2, a)
++    # truncated / extended / corrupted copies of a real snapshot must be rejected, and leave the store alone
++    snap = open(os.path.join(cwd, "x.snap"), "rb").read()
++    variants = [snap[:n] for n in range(len(snap))] + [snap + b"\0", snap + snap, b"X" + snap[1:]]
++    for i, v in enumerate(variants):
++        with open(os.path.join(cwd, "bad.snap"), "wb") as f:
++            f.write(v)
++        o = run("SET keep 1\nTICK 9\nLOAD bad.snap\nGET keep\nTICK 0\nLOAD bad.snap", cwd)
++        if o != ('OK\n(integer) 9\nERR bad snapshot\n"1"\n(integer) 9\nERR bad snapshot\n', 0):
++            ok = False
++            print("variant", i, len(v), o)
++    # overwriting a file that is longer than the new snapshot
++    with open(os.path.join(cwd, "x.snap"), "wb") as f:
++        f.write(b"z" * 5000)
++    o = run("SET q 2\nSAVE x.snap\nSET q 3\nLOAD x.snap\nGET q\n", cwd)
++    ok &= o == ('OK\nOK\nOK\nOK\n"2"\n', 0)
++    # read-only file: SAVE fails, LOAD of an unreadable file is not a crash
++    ro = os.path.join(cwd, "ro.snap")
++    open(ro, "w").close()
++    os.chmod(ro, 0)
++    print("read-only:", run("SAVE ro.snap\nLOAD ro.snap\n", cwd))
++
++# memory: a million overwrites of the same keys must not grow the heap much
++# (measured with /usr/bin/time in a fresh shell so the figure is the child's own)
++with tempfile.TemporaryDirectory() as cwd:
++    with open(os.path.join(cwd, "in.txt"), "w") as f:
++        for i in range(500000):
++            f.write("SET k%d value-%d\nINCR n\n" % (i % 5, i))
++    p = subprocess.run(["/usr/bin/time", "-f", "%M", BIN], stdin=open(os.path.join(cwd, "in.txt")),
++                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
++    kb = int(p.stderr.split()[-1])
++    print("exit", p.returncode, "maxrss KB", kb)
++    ok &= p.returncode == 0 and kb < 20000
++print("OK" if ok else "FAIL")
++sys.exit(0 if ok else 1)
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+new file mode 100644
+index 0000000..28c33f9
+--- /dev/null
++++ b/tests/fuzz.py
+@@ -0,0 +1,158 @@
++#!/usr/bin/env python3
++"""Differential fuzzing of build/stash against tests/model.py.
++
++usage: fuzz.py [iterations] [seed]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from model import Model, quote  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++
++KEYS = ["a", "b", "c", "ab", "abc", "a*", "a?c", "a\\", "", "k y", "é", "éa", "日本", "日", "\U0001F600",
++        "A", "user:1", "user:10", "user:2", 'q"t', "nl\nx", "[a]", "a\tb", "z\rz", "\\", "*", "?", "ÿ", "\x7f",
++        "aé", "a日"]
++VALUES = ["1", "0", "-1", "41", "9223372036854775807", "-9223372036854775808", "9223372036854775806",
++          "9223372036854775808", "-9223372036854775809", "007", "-0", "+5", "", " 5", "5 ", "1_000", "hello",
++          "hello world", "naïve", 'say "hi"', "C:\\temp", "two\nlines", "x" * 70, "12345678901234567890",
++          "99999999999999999999", "1.5", "0x10", "--1", "-", "00", "18446744073709551616", "٣"]
++SECS = ["1", "2", "3", "5", "10", "100", "0", "-1", "abc", "9223372036854775807", "9223372036854775806",
++        "9223372036854775800", "", "1.0", "007", "-0", "9223372036854775808"]
++PATTERNS = ["*", "a*", "*a", "?", "??", "a?", "*:*", "user:?", "user:*", "\\*", "a\\*", "a\\", "\\", "\\\\",
++            "", "*é*", "?a", "é?", "[a]", "[*]", "a*c", "*b*", "***", "*?*", "?*?", "\\?", "a\\?c", "日?",
++            "?本", "*\n*", "\\a", "a\\b", "*\\", "??*", "*??", "\\é"]
++FILES = ["s1.snap", "s2.snap", "junk.txt", "empty.txt", "missing.snap", "nodir/x.snap", "weird name.snap"]
++CMDCASE = ["%s", "%s", "%s", "lower", "mixed"]
++
++
++def tok(s, rng, force_quote=False):
++    """Render a string as a token (bare when possible, sometimes quoted anyway)."""
++    bare_ok = s != "" and " " not in s and '"' not in s and "\n" not in s
++    if bare_ok and not force_quote and rng.random() < 0.8:
++        return s
++    return quote(s)
++
++
++def cmdname(name, rng):
++    r = rng.random()
++    if r < 0.6:
++        return name
++    if r < 0.8:
++        return name.lower()
++    return "".join(c.lower() if rng.random() < 0.5 else c for c in name)
++
++
++def gen_line(rng):
++    r = rng.random()
++    k = lambda: tok(rng.choice(KEYS), rng)
++    v = lambda: tok(rng.choice(VALUES), rng)
++    if r < 0.17:
++        line = "%s %s %s" % (cmdname("SET", rng), k(), v())
++        if rng.random() < 0.4:
++            ex = rng.choice(["EX", "EX", "EX", "ex", "Ex", "eX", "PX", "E", "EXX", "", "NX"])
++            line += " %s %s" % (tok(ex, rng) if ex else '""', tok(rng.choice(SECS), rng))
++        return line
++    if r < 0.27:
++        return "%s %s" % (cmdname("GET", rng), k())
++    if r < 0.34:
++        return "%s %s" % (cmdname("DEL", rng), " ".join(k() for _ in range(rng.randint(1, 4))))
++    if r < 0.40:
++        return "%s %s" % (cmdname("EXISTS", rng), " ".join(k() for _ in range(rng.randint(1, 4))))
++    if r < 0.50:
++        line = "%s %s" % (cmdname("INCR", rng), k())
++        if rng.random() < 0.6:
++            line += " " + v()
++        return line
++    if r < 0.56:
++        return "%s %s %s" % (cmdname("EXPIRE", rng), k(), tok(rng.choice(SECS), rng))
++    if r < 0.62:
++        return "%s %s" % (cmdname("TTL", rng), k())
++    if r < 0.68:
++        return "%s %s" % (cmdname("TICK", rng), tok(rng.choice(SECS), rng))
++    if r < 0.75:
++        return "%s %s" % (cmdname("KEYS", rng), tok(rng.choice(PATTERNS), rng))
++    if r < 0.81:
++        return cmdname("BEGIN", rng)
++    if r < 0.85:
++        return cmdname("COMMIT", rng)
++    if r < 0.89:
++        return cmdname("ROLLBACK", rng)
++    if r < 0.92:
++        return "%s %s" % (cmdname("SAVE", rng), tok(rng.choice(FILES), rng))
++    if r < 0.95:
++        return "%s %s" % (cmdname("LOAD", rng), tok(rng.choice(FILES), rng))
++    # junk: wrong arity, unknown commands, malformed quoting, odd spacing
++    junk = [
++        "", " ", "    ", "\t", "PING", "GETX a", "GE a", "\"GET\" a", "\"get\" \"a\"", "GET", "GET a b", "SET a",
++        "SET a b c", "SET a b EX", "SET a b EX 1 2", "SET a b XX y", "DEL", "EXISTS", "INCR", "INCR a 1 2",
++        "EXPIRE a", "EXPIRE a 1 2", "TTL", "TTL a b", "TICK", "TICK 1 2", "KEYS", "KEYS a b", "BEGIN x",
++        "COMMIT x", "ROLLBACK x", "SAVE", "LOAD", "SAVE a b", "LOAD a b", "SET a \"unclosed", "SET a \"b\"c",
++        "SET a b\"c", "SET a \"b\\q\"", "SET a \"b\\", "SET a \"b\\\"", "GET \"a\"\"b\"", "  GET   a  ",
++        "GET\ta", "gét a", "GET a\r", "\"\"", "\"\" a", "FROB \"unclosed", "NOPE a\"b", "SET \"a\" \"b\" ",
++        "SET a \"x\ty\"", "ſet a b", "GET\u00a0a", "SET k \"\\n\\n\"", "set  k   \"a  b\"   ", "ROLLBACKS",
++        "ROLLBAC", "GET a\0", "G\0T a", "SET nul \"a\0b\"", "GET nul", "KEYS \"", "INCR a \"1\"", "INCR a \"\"",
++        "TICK \"3\"", "SET a 1 \"EX\" 5", "'GET' a", "GET 'a b'",
++    ]
++    return rng.choice(junk)
++
++
++def run_bin(text, cwd):
++    p = subprocess.run([BIN], input=text.encode(), capture_output=True, cwd=cwd, timeout=30)
++    return p.stdout.decode(errors="replace"), p.returncode, p.stderr
++
++
++def one_case(rng):
++    with tempfile.TemporaryDirectory() as cwd:
++        fs = {}
++        with open(os.path.join(cwd, "junk.txt"), "w") as f:
++            f.write(rng.choice(["this is not a snapshot\n", "STASH", "STASH1\r\n", "STASH1\r\n" + "\0" * 15,
++                                "STASH1\r\n" + "\0" * 8 + "\1" + "\0" * 7, "{}", "x" * 100000,
++                                "STASH1\r\n" + "\0" * 16 + "x"]))
++        fs["junk.txt"] = ("junk",)
++        open(os.path.join(cwd, "empty.txt"), "w").close()
++        fs["empty.txt"] = ("junk",)
++        for _run in range(rng.randint(1, 3)):
++            lines = [gen_line(rng) for _ in range(rng.randint(0, 120))]
++            text = "\n".join(lines)
++            if lines and rng.random() < 0.8:
++                text += "\n"
++            model = Model(fs)
++            want = model.run(text)
++            got, code, err = run_bin(text, cwd)
++            if got != want or code != 0 or err:
++                return text, want, got, code, err
++    return None
++
++
++def main():
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 300
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    for i in range(iters):
++        rng = random.Random(seed * 1000003 + i)
++        bad = one_case(rng)
++        if bad:
++            text, want, got, code, err = bad
++            print("MISMATCH at iteration", i, "seed", seed, "exit", code, "stderr", err)
++            wl, gl = want.split("\n"), got.split("\n")
++            for n, (a, b) in enumerate(zip(wl, gl)):
++                if a != b:
++                    print("first differing output line %d:\n  want %r\n  got  %r" % (n, a, b))
++                    break
++            else:
++                print("length differs: want %d lines, got %d" % (len(wl), len(gl)))
++            with open(os.path.join(ROOT, "build", "fuzz-fail.txt"), "w") as f:
++                f.write(text)
++            print("input written to build/fuzz-fail.txt (last run of the case)")
++            return 1
++    print("ok: %d cases" % iters)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/model.py b/tests/model.py
+new file mode 100644
+index 0000000..95211ea
+--- /dev/null
++++ b/tests/model.py
+@@ -0,0 +1,273 @@
++"""Reference model of stash, written from README.md. Works on decoded text."""
++
++I64_MIN = -(2 ** 63)
++I64_MAX = 2 ** 63 - 1
++
++
++class SyntaxErr(Exception):
++    pass
++
++
++def tokenize(line):
++    toks = []
++    i, n = 0, len(line)
++    while i < n:
++        if line[i] == " ":
++            i += 1
++            continue
++        if line[i] == '"':
++            i += 1
++            out = []
++            while True:
++                if i >= n:
++                    raise SyntaxErr()
++                c = line[i]
++                i += 1
++                if c == '"':
++                    break
++                if c == "\\":
++                    if i >= n:
++                        raise SyntaxErr()
++                    e = line[i]
++                    i += 1
++                    if e == "n":
++                        out.append("\n")
++                    elif e in '"\\':
++                        out.append(e)
++                    else:
++                        raise SyntaxErr()
++                else:
++                    out.append(c)
++            if i < n and line[i] != " ":
++                raise SyntaxErr()
++            toks.append("".join(out))
++        else:
++            j = i
++            while j < n and line[j] != " ":
++                j += 1
++            tok = line[i:j]
++            if '"' in tok:
++                raise SyntaxErr()
++            toks.append(tok)
++            i = j
++    return toks
++
++
++def parse_int(s):
++    body = s[1:] if s.startswith("-") else s
++    if not body or any(c not in "0123456789" for c in body):
++        return None
++    if body[0] == "0" and (len(body) > 1 or s.startswith("-")):
++        return None
++    v = int(s)
++    if v < I64_MIN or v > I64_MAX:
++        return None
++    return v
++
++
++def quote(s):
++    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
++
++
++def glob(pat, s):
++    # parse the pattern into items, then match with memoised recursion
++    items = []
++    i = 0
++    while i < len(pat):
++        c = pat[i]
++        if c == "*":
++            items.append(("star",))
++        elif c == "?":
++            items.append(("any",))
++        elif c == "\\":
++            if i + 1 < len(pat):
++                i += 1
++                items.append(("lit", pat[i]))
++            else:
++                items.append(("lit", "\\"))
++        else:
++            items.append(("lit", c))
++        i += 1
++    # dynamic programming over (item index, text index)
++    reach = {0}
++    for it in items:
++        nxt = set()
++        if it[0] == "star":
++            if reach:
++                nxt = set(range(min(reach), len(s) + 1))
++        else:
++            for p in reach:
++                if p < len(s) and (it[0] == "any" or s[p] == it[1]):
++                    nxt.add(p + 1)
++        reach = nxt
++    return len(s) in reach
++
++
++class Model:
++    def __init__(self, fs=None):
++        self.store = {}          # key -> (value, expiry or None)
++        self.clock = 0
++        self.txns = []           # saved copies of the store
++        self.fs = fs if fs is not None else {}   # path -> ("snap", store, clock) | ("junk",)
++
++    def alive(self, k):
++        e = self.store.get(k)
++        return e is not None and (e[1] is None or e[1] > self.clock)
++
++    def expiry_arg(self, s):
++        v = parse_int(s)
++        if v is None:
++            return "ERR not an integer"
++        if v < 1:
++            return "ERR invalid time"
++        if self.clock + v > I64_MAX:
++            return "ERR overflow"
++        return self.clock + v
++
++    def run_line(self, line):
++        """Returns the list of output lines for one input line."""
++        try:
++            t = tokenize(line)
++        except SyntaxErr:
++            return ["ERR syntax error"]
++        if not t:
++            return []
++        cmd = "".join(chr(ord(c) - 32) if "a" <= c <= "z" else c for c in t[0])
++        n = len(t)
++        counts = {"SET": (3, 5), "GET": (2,), "TTL": (2,), "TICK": (2,), "KEYS": (2,),
++                  "SAVE": (2,), "LOAD": (2,), "DEL": None, "EXISTS": None, "INCR": (2, 3),
++                  "EXPIRE": (3,), "BEGIN": (1,), "COMMIT": (1,), "ROLLBACK": (1,)}
++        if cmd not in counts:
++            return ["ERR unknown command"]
++        ok = n >= 2 if counts[cmd] is None else n in counts[cmd]
++        if not ok:
++            return ["ERR wrong number of arguments"]
++        return getattr(self, "c_" + cmd)(t)
++
++    def c_SET(self, t):
++        exp = None
++        if len(t) == 5:
++            if t[3] not in ("EX", "ex", "Ex", "eX"):
++                return ["ERR syntax error"]
++            exp = self.expiry_arg(t[4])
++            if isinstance(exp, str):
++                return [exp]
++        self.store[t[1]] = (t[2], exp)
++        return ["OK"]
++
++    def c_GET(self, t):
++        if self.alive(t[1]):
++            return [quote(self.store[t[1]][0])]
++        return ["(nil)"]
++
++    def c_DEL(self, t):
++        c = 0
++        for k in t[1:]:
++            if self.alive(k):
++                del self.store[k]
++                c += 1
++        return ["(integer) %d" % c]
++
++    def c_EXISTS(self, t):
++        return ["(integer) %d" % sum(1 for k in t[1:] if self.alive(k))]
++
++    def c_INCR(self, t):
++        delta = 1
++        if len(t) == 3:
++            delta = parse_int(t[2])
++            if delta is None:
++                return ["ERR not an integer"]
++        cur, exp = 0, None
++        if self.alive(t[1]):
++            cur = parse_int(self.store[t[1]][0])
++            exp = self.store[t[1]][1]
++            if cur is None:
++                return ["ERR not an integer"]
++        r = cur + delta
++        if r < I64_MIN or r > I64_MAX:
++            return ["ERR overflow"]
++        self.store[t[1]] = (str(r), exp)
++        return ["(integer) %d" % r]
++
++    def c_EXPIRE(self, t):
++        exp = self.expiry_arg(t[2])
++        if isinstance(exp, str):
++            return [exp]
++        if not self.alive(t[1]):
++            return ["(integer) 0"]
++        self.store[t[1]] = (self.store[t[1]][0], exp)
++        return ["(integer) 1"]
++
++    def c_TTL(self, t):
++        if not self.alive(t[1]):
++            return ["(integer) -2"]
++        exp = self.store[t[1]][1]
++        return ["(integer) %d" % (-1 if exp is None else exp - self.clock)]
++
++    def c_TICK(self, t):
++        v = parse_int(t[1])
++        if v is None:
++            return ["ERR not an integer"]
++        if v < 0:
++            return ["ERR invalid time"]
++        if self.clock + v > I64_MAX:
++            return ["ERR overflow"]
++        self.clock += v
++        return ["(integer) %d" % self.clock]
++
++    def c_KEYS(self, t):
++        ks = sorted(k for k in self.store if self.alive(k) and glob(t[1], k))
++        return ["(list) %d" % len(ks)] + [quote(k) for k in ks]
++
++    def c_BEGIN(self, t):
++        self.txns.append(dict(self.store))
++        return ["OK"]
++
++    def c_COMMIT(self, t):
++        if not self.txns:
++            return ["ERR no transaction"]
++        self.txns.pop()
++        return ["OK"]
++
++    def c_ROLLBACK(self, t):
++        if not self.txns:
++            return ["ERR no transaction"]
++        self.store = self.txns.pop()
++        return ["OK"]
++
++    def writable(self, path):
++        # the fuzzer only uses plain names (writable) and names under missing directories
++        return path != "" and "/" not in path and "\0" not in path and path not in (".", "..")
++
++    def c_SAVE(self, t):
++        if self.txns:
++            return ["ERR in transaction"]
++        if not self.writable(t[1]):
++            return ["ERR cannot write file"]
++        live = {k: v for k, v in self.store.items() if self.alive(k)}
++        self.fs[t[1]] = ("snap", live, self.clock)
++        return ["OK"]
++
++    def c_LOAD(self, t):
++        if self.txns:
++            return ["ERR in transaction"]
++        f = self.fs.get(t[1])
++        if f is None:
++            return ["ERR no such file"]
++        if f[0] != "snap":
++            return ["ERR bad snapshot"]
++        self.store = dict(f[1])
++        self.clock = f[2]
++        return ["OK"]
++
++    def run(self, text):
++        out = []
++        if text == "":
++            return ""
++        lines = text.split("\n")
++        if lines[-1] == "":
++            lines.pop()
++        for line in lines:
++            for o in self.run_line(line):
++                out.append(o + "\n")
++        return "".join(out)
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+new file mode 100644
+index 0000000..2ac6585
+--- /dev/null
++++ b/tests/run_examples.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""Run the JSON cases in examples/ (or the given directories) against build/stash."""
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++
++
++def run_step(step, cwd):
++    p = subprocess.run([BIN] + step.get("args", []), input=step.get("stdin", "").encode(),
++                       capture_output=True, cwd=cwd, timeout=20)
++    problems = []
++    if p.stdout != step["stdout"].encode():
++        problems.append("stdout: want %r got %r" % (step["stdout"], p.stdout.decode(errors="replace")))
++    if p.returncode != step["exit"]:
++        problems.append("exit: want %r got %r" % (step["exit"], p.returncode))
++    prefix = step.get("stderr_prefix")
++    if prefix is None:
++        if p.stderr:
++            problems.append("stderr not empty: %r" % p.stderr)
++    elif not p.stderr.decode(errors="replace").startswith(prefix):
++        problems.append("stderr: want prefix %r got %r" % (prefix, p.stderr))
++    return problems
++
++
++def main():
++    dirs = sys.argv[1:] or [os.path.join(ROOT, "examples")]
++    failed = total = 0
++    for d in dirs:
++        for name in sorted(os.listdir(d)):
++            if not name.endswith(".json"):
++                continue
++            case = json.load(open(os.path.join(d, name)))
++            total += 1
++            with tempfile.TemporaryDirectory() as cwd:
++                for path, content in case.get("files", {}).items():
++                    full = os.path.join(cwd, path)
++                    os.makedirs(os.path.dirname(full), exist_ok=True)
++                    with open(full, "w") as f:
++                        f.write(content)
++                problems = []
++                for step in case.get("steps", [case]):
++                    problems += run_step(step, cwd)
++            if problems:
++                failed += 1
++                print("FAIL", name)
++                for pr in problems:
++                    print("   ", pr)
++    print("%d/%d passed" % (total - failed, total))
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/stress.py b/tests/stress.py
+new file mode 100644
+index 0000000..2d75418
+--- /dev/null
++++ b/tests/stress.py
+@@ -0,0 +1,172 @@
++#!/usr/bin/env python3
++"""Large-input and edge-case checks of build/stash against tests/model.py."""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from model import Model, quote  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++fails = 0
++
++
++def check(name, text, cwd=None, fs=None, args=()):
++    global fails
++    tmp = None
++    if cwd is None:
++        tmp = tempfile.TemporaryDirectory()
++        cwd = tmp.name
++    t0 = time.time()
++    p = subprocess.run([BIN, *args], input=text.encode("utf-8", "surrogateescape"), capture_output=True,
++                       cwd=cwd, timeout=120)
++    dt = time.time() - t0
++    want = Model(fs if fs is not None else {}).run(text)
++    got = p.stdout.decode("utf-8", "surrogateescape")
++    ok = got == want and p.returncode == 0 and not p.stderr
++    print("%-4s %-40s %.2fs" % ("ok" if ok else "FAIL", name, dt))
++    if not ok:
++        fails += 1
++        wl, gl = want.split("\n"), got.split("\n")
++        for n, (a, b) in enumerate(zip(wl, gl)):
++            if a != b:
++                print("   line %d: want %r got %r" % (n, a[:200], b[:200]))
++                break
++        else:
++            print("   lengths: want %d got %d, exit %d, stderr %r" % (len(wl), len(gl), p.returncode, p.stderr[:200]))
++    if tmp:
++        tmp.cleanup()
++
++
++def main():
++    rng = random.Random(7)
++    check("empty input", "")
++    check("only newline", "\n")
++    check("only spaces, no newline", "   ")
++    check("no trailing newline", "SET a 1\nGET a")
++    check("no trailing newline, quoted", 'SET a "x y"\nGET "a"')
++
++    big = "v" * 3_000_000
++    check("3MB value", "SET a %s\nGET a\nSET b \"%s\"\nGET b\nEXISTS a b\n" % (big, big.replace("vv", '\\"')))
++    check("3MB key", "SET %s 1\nINCR %s\nKEYS *\n" % (big, big))
++    check("long blank line", " " * 2_500_000 + "\nSET a 1\n" + " " * 70000 + "GET a\n")
++    check("200k-token DEL", "SET k5 1\nDEL " + " ".join("k%d" % (i % 10) for i in range(200000)) + "\nEXISTS "
++          + " ".join("k5" for i in range(100000)) + "\n")
++    check("line of 65535/65536/65537 bytes",
++          "".join("SET a %s\nGET a\n" % ("x" * (n - 6)) for n in (65535, 65536, 65537, 131071, 131072, 1048575,
++                                                                    1048576, 1048577)))
++
++    lines = []
++    for i in range(100000):
++        lines.append("SET key:%d %d" % (rng.randrange(1 << 40), i))
++    lines.append("KEYS *")
++    lines.append("KEYS key:1*")
++    lines.append("KEYS *7")
++    check("100k keys + KEYS", "\n".join(lines) + "\n")
++
++    lines = []
++    for i in range(30000):
++        lines.append("SET k%05d v" % i)
++    lines += ["KEYS *", "BEGIN"]
++    for i in range(0, 30000, 2):
++        lines.append("DEL k%05d" % i)
++    lines += ["KEYS k0000*", "ROLLBACK", "KEYS k0000*", "SAVE big.snap", "DEL k00000", "LOAD big.snap",
++              "EXISTS k00000", "KEYS k2999?"]
++    check("sorted insert, txn, save/load", "\n".join(lines) + "\n")
++
++    lines = ["SET a 0"]
++    for i in range(50000):
++        lines.append("BEGIN")
++        lines.append("INCR a")
++    for i in range(50000):
++        lines.append(rng.choice(["COMMIT", "ROLLBACK", "ROLLBACK", "INCR a 5"]))
++    lines += ["GET a"] + ["ROLLBACK", "GET a"] * 10
++    check("deep nesting", "\n".join(lines) + "\n")
++
++    lines = []
++    for i in range(300000):
++        lines.append("INCR c%d %d" % (i % 7, i - 150000))
++    lines.append("KEYS *")
++    check("300k INCR", "\n".join(lines) + "\n")
++
++    # expiry interplay with transactions
++    check("rollback restores expired key as gone",
++          "SET a 1 EX 5\nBEGIN\nSET a 2\nTICK 5\nGET a\nROLLBACK\nGET a\nTTL a\nEXISTS a\nKEYS *\n"
++          "SET b 1 EX 5\nBEGIN\nDEL b\nTICK 4\nROLLBACK\nTTL b\nTICK 1\nTTL b\nINCR b\nTTL b\n")
++    check("incr keeps expiry, set clears",
++          "SET n 5 EX 10\nINCR n\nTTL n\nSET n 1\nTTL n\nEXPIRE n 3\nTICK 2\nINCR n -4\nTTL n\nTICK 1\nINCR n\nTTL n\n")
++    check("overflow boundaries",
++          "TICK 9223372036854775806\nSET a 1 EX 1\nTTL a\nSET a 1 EX 2\nEXPIRE a 2\nTICK 2\nTICK 1\nGET a\n"
++          "TICK 1\nTICK 0\nSET b 1 EX 1\nEXPIRE b 1\nEXPIRE nope 1\nEXPIRE nope 0\nEXPIRE nope x\n"
++          "SET n 9223372036854775807\nINCR n\nINCR n -1\nINCR n 2\nGET n\nSET m -9223372036854775808\n"
++          "INCR m -1\nINCR m 9223372036854775807\nINCR m 9223372036854775807\nINCR m 2\nGET m\n"
++          "INCR z -9223372036854775808\nINCR z -1\nINCR z 9223372036854775807\nINCR z 9223372036854775807\n"
++          "INCR z 9223372036854775807\nGET z\n")
++
++    with tempfile.TemporaryDirectory() as cwd:
++        fs = {}
++        os.mkdir(os.path.join(cwd, "adir"))
++        text = ('SET "" ""\nSET "k\\n1" "v\\"\\\\"\nSET e x EX 9\nSET gone x EX 2\nTICK 3\nSAVE one.snap\n'
++                "SET extra 1\nTICK 100\nLOAD one.snap\nKEYS *\nTTL e\nTICK 0\nGET gone\nGET extra\n"
++                "LOAD nope/one.snap\nSAVE nope/x.snap\nSAVE \"\"\nLOAD \"\"\nKEYS *\n")
++        check("save/load round trip", text, cwd=cwd, fs=fs)
++        check("load in a later run", "KEYS *\nLOAD one.snap\nKEYS *\nTTL e\nTICK 6\nKEYS *\nGET \"k\\n1\"\n"
++              "BEGIN\nLOAD one.snap\nSAVE one.snap\nLOAD nope\nSAVE\nCOMMIT\nSAVE one.snap\nLOAD one.snap\nKEYS *\n"
++              "TICK 0\n", cwd=cwd, fs=fs)
++        # paths that are directories: not part of the model, just must not crash or change state
++        p = subprocess.run([BIN], input=b"SET a 1\nSAVE adir\nLOAD adir\nSAVE .\nLOAD .\nGET a\n",
++                           capture_output=True, cwd=cwd)
++        print("dir paths ->", p.stdout.decode().split("\n"), p.returncode)
++
++    # usage errors
++    for args in (["x"], ["--help"], [""], ["a", "b"]):
++        p = subprocess.run([BIN, *args], input=b"SET a 1\n", capture_output=True)
++        ok = p.returncode == 2 and p.stdout == b"" and p.stderr.startswith(b"error: usage") \
++            and p.stderr.endswith(b"\n") and p.stderr.count(b"\n") == 1
++        print("%-4s usage %r" % ("ok" if ok else "FAIL", args))
++        if not ok:
++            global fails
++            fails += 1
++
++    # interactive use: each answer must arrive without waiting for end of input
++    p = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
++    ok = True
++    for cmd, want in ((b"SET a 1\n", b"OK\n"), (b"GET a\n", b'"1"\n'), (b"KEYS *\n", b'(list) 1\n"a"\n')):
++        p.stdin.write(cmd)
++        p.stdin.flush()
++        got = b""
++        while len(got) < len(want):
++            got += os.read(p.stdout.fileno(), 100)
++        ok = ok and got == want
++    p.stdin.write(b"GET")
++    p.stdin.flush()
++    time.sleep(0.05)
++    p.stdin.write(b" a")
++    p.stdin.close()
++    ok = ok and p.stdout.read() == b'"1"\n' and p.wait() == 0
++    print("%-4s interactive" % ("ok" if ok else "FAIL"))
++    if not ok:
++        fails += 1
++
++    # input delivered one byte at a time
++    text = 'SET "a b" "c\\nd"\nGET "a b"\nKEYS *\nFROB\n  \nTICK 5'
++    p = subprocess.Popen([BIN], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
++    for ch in text.encode():
++        p.stdin.write(bytes([ch]))
++        p.stdin.flush()
++    p.stdin.close()
++    ok = p.stdout.read().decode() == Model().run(text) and p.wait() == 0
++    print("%-4s byte-at-a-time" % ("ok" if ok else "FAIL"))
++    if not ok:
++        fails += 1
++
++    print("FAILURES: %d" % fails)
++    return 1 if fails else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

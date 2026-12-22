@@ -296,7 +296,8 @@ def report_line(meta: dict) -> str:
     g, fb, st = meta["grade"], meta["feedback"], meta["grade"]["static"]
     mc = g.get("memcheck") or {}
     flags = [k for k in ("compiler_marks", "exec_marks", "foreign_sources") if st.get(k)]
-    flags += [k for k in ("compile_c_calls", "emit_asm_calls") if fb.get(k)]
+    if meta["arm"] != "c":  # compiling C is the job in the C arm, a flag elsewhere
+        flags += [k for k in ("compile_c_calls", "emit_asm_calls") if fb.get(k)]
     return (f"  {meta['run_id']}: built={g['built']} pass={g['passed']}/{g['total']} "
             f"crash={g['crashed']} timeout={g['timed_out']} "
             f"memcheck={mc.get('with_errors', '-')}/{mc.get('checked', '-')} "

@@ -1,0 +1,2838 @@
+ build/stash             |  Bin 0 -> 56592 bytes
+ src/main.c              | 1904 ++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/all.sh            |   17 +
+ tests/coverage_stats.py |   38 +
+ tests/edge.py           |  209 ++++++
+ tests/float_repr.py     |   36 +
+ tests/fuzz.py           |  335 +++++++++
+ tests/fuzz_all.sh       |   13 +
+ tests/probe_depth.py    |   34 +
+ tests/run_examples.py   |   52 ++
+ tests/sanitize.sh       |   16 +
+ tests/show_diff.py      |   32 +
+ tests/stress.sh         |   58 ++
+ 13 files changed, 2742 insertions(+), 2 deletions(-)
+
+diff --git a/build/stash b/build/stash
+new file mode 100755
+index 0000000..388fd52
+Binary files /dev/null and b/build/stash differ
+diff --git a/src/main.c b/src/main.c
+index b274105..c39934e 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,6 +1,1906 @@
++/* stash: an in-memory key-value store driven by a line protocol.
++ *
++ * C port of reference/main.py.  The port mirrors the reference structure
++ * closely (lazy expiry, per-transaction undo logs, JSON snapshots) so that
++ * even the odd corners behave the same:
++ *
++ *   - snapshots are written in exactly the format the reference writes
++ *     (json.dump defaults) and anything the reference's json.load accepts
++ *     is accepted here, including hand-made snapshots holding non-string
++ *     keys/values, floats, booleans or huge integers;
++ *   - situations in which the reference dies with an uncaught Python
++ *     exception (invalid UTF-8 on stdin, integers of more than 4300 digits,
++ *     NUL in a SAVE path, type errors caused by odd snapshots, ...) end the
++ *     same way: nothing on stdout, a traceback header on stderr, exit 1.
++ */
++#define _POSIX_C_SOURCE 200809L
++#include <errno.h>
++#include <fcntl.h>
++#include <math.h>
++#include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
+ 
+-int main(void) {
+-    fputs("not implemented yet\n", stderr);
++#define MAX_STR_DIGITS 4300    /* Python's int <-> str conversion limit */
++#define JSON_MAX_DEPTH 9997    /* deepest container nesting json.load survives */
++#define DUMP_MAX_DEPTH 991     /* deepest value nesting json.dump survives in SAVE */
++
++/* Keeps helpers with sizeable locals out of the frames of the recursive JSON code. */
++#define NOINLINE __attribute__((noinline))
++
++typedef __int128 i128;
++typedef unsigned __int128 u128;
++
++/* ------------------------------------------------------------------ basics */
++
++static void die_oom(void) {
++    fputs("Traceback (most recent call last):\nMemoryError\n", stderr);
++    exit(1);
++}
++
++static void *xmalloc(size_t n) {
++    void *p = malloc(n ? n : 1);
++    if (!p) die_oom();
++    return p;
++}
++
++static void *xrealloc(void *q, size_t n) {
++    void *p = realloc(q, n ? n : 1);
++    if (!p) die_oom();
++    return p;
++}
++
++/* The reference died with an uncaught exception: no stdout, traceback, exit 1. */
++static void crash(const char *exc) {
++    fputs("Traceback (most recent call last):\n", stderr);
++    fputs("  File \"main.py\", line 313, in <module>\n    main()\n", stderr);
++    fputs(exc, stderr);
++    fputc('\n', stderr);
++    exit(1);
++}
++
++typedef struct Buf {
++    char *p;
++    size_t len, cap;
++} Buf;
++
++static void buf_reserve(Buf *b, size_t extra) {
++    if (b->len + extra > b->cap) {
++        size_t cap = b->cap ? b->cap * 2 : 64;
++        while (cap < b->len + extra) cap *= 2;
++        b->p = xrealloc(b->p, cap);
++        b->cap = cap;
++    }
++}
++
++static void buf_put(Buf *b, const char *s, size_t n) {
++    buf_reserve(b, n);
++    if (n) memcpy(b->p + b->len, s, n);
++    b->len += n;
++}
++
++static void buf_putc(Buf *b, char c) {
++    buf_reserve(b, 1);
++    b->p[b->len++] = c;
++}
++
++static void buf_puts(Buf *b, const char *s) { buf_put(b, s, strlen(s)); }
++
++/* Immutable, reference-counted byte string (may contain NUL bytes). */
++typedef struct Str {
++    size_t rc;
++    size_t len;
++    char d[];
++} Str;
++
++static Str *str_new(const char *p, size_t n) {
++    Str *s = xmalloc(sizeof(Str) + n + 1);
++    s->rc = 1;
++    s->len = n;
++    if (n) memcpy(s->d, p, n);
++    s->d[n] = 0;
++    return s;
++}
++
++static Str *str_cstr(const char *p) { return str_new(p, strlen(p)); }
++
++static Str *str_ref(Str *s) {
++    if (s) s->rc++;
++    return s;
++}
++
++static void str_unref(Str *s) {
++    if (s && --s->rc == 0) free(s);
++}
++
++static int str_eq(const Str *a, const Str *b) {
++    return a->len == b->len && memcmp(a->d, b->d, a->len) == 0;
++}
++
++static uint64_t hash_bytes(const char *p, size_t n) {
++    uint64_t h = 1469598103934665603ULL;
++    for (size_t i = 0; i < n; i++) {
++        h ^= (unsigned char)p[i];
++        h *= 1099511628211ULL;
++    }
++    h ^= h >> 29;
++    h *= 0xbf58476d1ce4e5b9ULL;
++    h ^= h >> 32;
++    return h;
++}
++
++/* ------------------------------------------------- signed decimal strings */
++/* Canonical form: optional '-', digits, no leading zeros, never "-0".      */
++
++static int mag_cmp(const char *a, size_t al, const char *b, size_t bl) {
++    if (al != bl) return al < bl ? -1 : 1;
++    int r = memcmp(a, b, al);
++    return r < 0 ? -1 : r > 0 ? 1 : 0;
++}
++
++static int dec_cmp(const char *a, size_t al, const char *b, size_t bl) {
++    int an = al && a[0] == '-', bn = bl && b[0] == '-';
++    if (an != bn) return an ? -1 : 1;
++    int r = mag_cmp(a + an, al - an, b + bn, bl - bn);
++    return an ? -r : r;
++}
++
++/* a + b, or a - b when negate_b is set. */
++static Str *dec_add(const char *a, size_t al, const char *b, size_t bl, int negate_b) {
++    int an = al && a[0] == '-', bn = bl && b[0] == '-';
++    a += an; al -= an;
++    b += bn; bl -= bn;
++    if (negate_b && !(bl == 1 && b[0] == '0')) bn = !bn;
++    size_t cap = (al > bl ? al : bl) + 3;
++    char *out = xmalloc(cap);
++    size_t pos = cap;
++    int neg;
++    if (an == bn) {
++        int carry = 0;
++        size_t i = al, j = bl;
++        while (i > 0 || j > 0 || carry) {
++            int d = carry;
++            if (i > 0) d += a[--i] - '0';
++            if (j > 0) d += b[--j] - '0';
++            out[--pos] = (char)('0' + d % 10);
++            carry = d / 10;
++        }
++        neg = an;
++    } else {
++        int c = mag_cmp(a, al, b, bl);
++        if (c == 0) {
++            free(out);
++            return str_cstr("0");
++        }
++        if (c < 0) {
++            const char *t = a; a = b; b = t;
++            size_t tl = al; al = bl; bl = tl;
++            neg = bn;
++        } else {
++            neg = an;
++        }
++        int borrow = 0;
++        size_t i = al, j = bl;
++        while (i > 0) {
++            int d = (a[--i] - '0') - borrow;
++            if (j > 0) d -= b[--j] - '0';
++            if (d < 0) { d += 10; borrow = 1; } else borrow = 0;
++            out[--pos] = (char)('0' + d);
++        }
++        while (pos < cap - 1 && out[pos] == '0') pos++;
++    }
++    if (pos == cap) out[--pos] = '0';
++    if (neg && !(cap - pos == 1 && out[pos] == '0')) out[--pos] = '-';
++    Str *r = str_new(out + pos, cap - pos);
++    free(out);
++    return r;
++}
++
++static size_t dec_ndigits(const Str *s) { return s->len - (s->d[0] == '-'); }
++
++/* -------------------------------------------------------------- numbers */
++/* A Python number as it can appear as the clock or as an expiry.           */
++
++enum { X_NONE, X_INT, X_BIG, X_FLOAT, X_BAD };
++
++typedef struct Num {
++    int kind;      /* X_NONE: None; X_INT: fits int64; X_BIG: other int;
++                      X_FLOAT: float; X_BAD: str/list/dict (not comparable) */
++    int is_bool;   /* X_INT holding True/False (prints as true/false in JSON) */
++    int64_t i;
++    double f;
++    Str *text;     /* X_BIG: canonical decimal text */
++} Num;
++
++static Num num_none(void) {
++    Num n = {X_NONE, 0, 0, 0.0, NULL};
++    return n;
++}
++
++static Num num_int(int64_t v) {
++    Num n = {X_INT, 0, v, 0.0, NULL};
++    return n;
++}
++
++static Num num_copy(const Num *a) {
++    Num n = *a;
++    str_ref(n.text);
++    return n;
++}
++
++static void num_free(Num *a) {
++    str_unref(a->text);
++    a->text = NULL;
++}
++
++/* Takes ownership of the canonical decimal text. */
++static Num num_from_dec(Str *t) {
++    size_t nd = dec_ndigits(t);
++    int neg = t->d[0] == '-';
++    int fits = nd < 19 ||
++               (nd == 19 && memcmp(t->d + neg, neg ? "9223372036854775808" : "9223372036854775807", 19) <= 0);
++    if (!fits) {
++        Num n = {X_BIG, 0, 0, 0.0, t};
++        return n;
++    }
++    u128 v = 0;
++    for (size_t k = (size_t)neg; k < t->len; k++) v = v * 10 + (u128)(t->d[k] - '0');
++    int64_t r = neg ? (int64_t)(-(i128)v) : (int64_t)v;
++    str_unref(t);
++    return num_int(r);
++}
++
++/* Decimal text of an integer Num; uses tmp for small values. */
++static const char *num_dec(const Num *a, char tmp[32], size_t *len) {
++    if (a->kind == X_BIG) {
++        *len = a->text->len;
++        return a->text->d;
++    }
++    *len = (size_t)snprintf(tmp, 32, "%lld", (long long)a->i);
++    return tmp;
++}
++
++/* repr(float) as Python prints it. */
++static void py_float_repr(double x, char *out) {
++    if (isnan(x)) { strcpy(out, "nan"); return; }
++    if (isinf(x)) { strcpy(out, x > 0 ? "inf" : "-inf"); return; }
++    if (x == 0.0) { strcpy(out, signbit(x) ? "-0.0" : "0.0"); return; }
++    /* Shortest digit string that reads back as x (closest to x among equals).
++     * For each length, try the correctly rounded decimal and, because the
++     * rounding interval is lopsided at powers of two, its two neighbours. */
++    int neg = signbit(x) != 0;
++    double a = fabs(x);
++    char buf[48], digits[24];
++    int nd = 0, e10 = 0;
++    for (int p = 0; p < 17 && nd == 0; p++) {
++        snprintf(buf, sizeof buf, "%.*e", p, a);
++        unsigned long long m = 0;
++        const char *q = buf;
++        for (; *q && *q != 'e'; q++)
++            if (*q != '.') m = m * 10 + (unsigned long long)(*q - '0');
++        int exp = atoi(q + 1);
++        static const int step[3] = {0, 1, -1};
++        for (int k = 0; k < 3 && nd == 0; k++) {
++            char cand[48];
++            unsigned long long mk = m + (unsigned long long)step[k];
++            snprintf(cand, sizeof cand, "%llue%d", mk, exp - p);
++            if (strtod(cand, NULL) != a) continue;
++            nd = snprintf(digits, sizeof digits, "%llu", mk);
++            e10 = exp + (nd - (p + 1));
++        }
++    }
++    while (nd > 1 && digits[nd - 1] == '0') nd--;
++    int decpt = e10 + 1;
++    char *o = out;
++    if (neg) *o++ = '-';
++    if (-4 < decpt && decpt <= 16) {
++        if (decpt <= 0) {
++            *o++ = '0';
++            *o++ = '.';
++            for (int k = 0; k < -decpt; k++) *o++ = '0';
++            memcpy(o, digits, (size_t)nd);
++            o += nd;
++        } else if (decpt >= nd) {
++            memcpy(o, digits, (size_t)nd);
++            o += nd;
++            for (int k = nd; k < decpt; k++) *o++ = '0';
++            *o++ = '.';
++            *o++ = '0';
++        } else {
++            memcpy(o, digits, (size_t)decpt);
++            o += decpt;
++            *o++ = '.';
++            memcpy(o, digits + decpt, (size_t)(nd - decpt));
++            o += nd - decpt;
++        }
++        *o = 0;
++    } else {
++        *o++ = digits[0];
++        if (nd > 1) {
++            *o++ = '.';
++            memcpy(o, digits + 1, (size_t)(nd - 1));
++            o += nd - 1;
++        }
++        int e = decpt - 1;
++        sprintf(o, "e%c%02d", e < 0 ? '-' : '+', e < 0 ? -e : e);
++    }
++}
++
++/* Exact decimal text of an integral finite double ("-0" becomes "0"). */
++static Str *double_int_text(double x) {
++    char buf[400];
++    int n = snprintf(buf, sizeof buf, "%.0f", x);
++    if (n == 2 && buf[0] == '-' && buf[1] == '0') return str_cstr("0");
++    return str_new(buf, (size_t)n);
++}
++
++/* --------------------------------------------------------- keys & entries */
++
++enum { K_STR, K_NONE, K_NUM };
++
++typedef struct Key {
++    size_t rc;
++    int kind;       /* K_STR for every key made by a command; the others only
++                       come out of hand-made snapshots */
++    uint64_t hash;
++    Str *s;         /* K_STR: the key; otherwise its JSON text */
++    Str *numtext;   /* K_NUM with an integral value: that integer in decimal */
++    double f;       /* K_NUM without numtext: the float */
++} Key;
++
++static Key *key_ref(Key *k) {
++    k->rc++;
++    return k;
++}
++
++static void key_unref(Key *k) {
++    if (k && --k->rc == 0) {
++        str_unref(k->s);
++        str_unref(k->numtext);
++        free(k);
++    }
++}
++
++static Key *key_new_str(Str *s) {
++    Key *k = xmalloc(sizeof *k);
++    k->rc = 1;
++    k->kind = K_STR;
++    k->s = str_ref(s);
++    k->numtext = NULL;
++    k->f = 0.0;
++    k->hash = hash_bytes(s->d, s->len);
++    return k;
++}
++
++static int key_eq(const Key *a, const Key *b) {
++    if (a->kind != b->kind) return 0;
++    switch (a->kind) {
++    case K_STR:
++        return str_eq(a->s, b->s);
++    case K_NONE:
++        return 1;
++    default:
++        if (a->numtext && b->numtext) return str_eq(a->numtext, b->numtext);
++        if (a->numtext || b->numtext) return 0;
++        /* every NaN json.load produces is the same object, hence the same key */
++        return (isnan(a->f) && isnan(b->f)) || a->f == b->f;
++    }
++}
++
++typedef struct Entry {
++    size_t rc;
++    int vstr;        /* value is a string (always, unless loaded from an odd snapshot) */
++    Str *value;      /* the string, or the JSON text of a non-string value */
++    long fail_off;   /* non-string value json.dump cannot write: bytes written before it dies */
++    Num exp;
++} Entry;
++
++static Entry *entry_new(Str *value, int vstr, long fail_off, Num exp) {
++    Entry *e = xmalloc(sizeof *e);
++    e->rc = 1;
++    e->vstr = vstr;
++    e->value = str_ref(value);
++    e->fail_off = fail_off;
++    e->exp = exp;
++    return e;
++}
++
++static Entry *entry_ref(Entry *e) {
++    if (e) e->rc++;
++    return e;
++}
++
++static void entry_unref(Entry *e) {
++    if (e && --e->rc == 0) {
++        str_unref(e->value);
++        num_free(&e->exp);
++        free(e);
++    }
++}
++
++/* ------------------------------------------- insertion-ordered hash map */
++
++typedef struct Node {
++    Key *key;
++    void *val;
++    struct Node *hnext, *prev, *next;
++} Node;
++
++typedef struct Map {
++    Node **b;
++    size_t nb, cnt;
++    Node *head, *tail;
++} Map;
++
++static Map *map_new(void) {
++    Map *m = xmalloc(sizeof *m);
++    m->nb = 8;
++    m->b = xmalloc(m->nb * sizeof *m->b);
++    memset(m->b, 0, m->nb * sizeof *m->b);
++    m->cnt = 0;
++    m->head = m->tail = NULL;
++    return m;
++}
++
++static Node *map_find(const Map *m, const Key *k) {
++    for (Node *n = m->b[k->hash & (m->nb - 1)]; n; n = n->hnext)
++        if (n->key->hash == k->hash && key_eq(n->key, k)) return n;
++    return NULL;
++}
++
++static void map_grow(Map *m) {
++    size_t nb = m->nb * 2;
++    Node **b = xmalloc(nb * sizeof *b);
++    memset(b, 0, nb * sizeof *b);
++    for (Node *n = m->head; n; n = n->next) {
++        size_t h = n->key->hash & (nb - 1);
++        n->hnext = b[h];
++        b[h] = n;
++    }
++    free(m->b);
++    m->b = b;
++    m->nb = nb;
++}
++
++/* Appends a new item; takes over one reference to key.  The key must be absent. */
++static Node *map_insert(Map *m, Key *key, void *val) {
++    if (m->cnt >= m->nb) map_grow(m);
++    Node *n = xmalloc(sizeof *n);
++    n->key = key;
++    n->val = val;
++    size_t h = key->hash & (m->nb - 1);
++    n->hnext = m->b[h];
++    m->b[h] = n;
++    n->next = NULL;
++    n->prev = m->tail;
++    if (m->tail) m->tail->next = n; else m->head = n;
++    m->tail = n;
++    m->cnt++;
++    return n;
++}
++
++/* Unlinks and frees the node (and its key reference); the value is the caller's. */
++static void map_remove(Map *m, Node *n) {
++    Node **pp = &m->b[n->key->hash & (m->nb - 1)];
++    while (*pp != n) pp = &(*pp)->hnext;
++    *pp = n->hnext;
++    if (n->prev) n->prev->next = n->next; else m->head = n->next;
++    if (n->next) n->next->prev = n->prev; else m->tail = n->prev;
++    m->cnt--;
++    key_unref(n->key);
++    free(n);
++}
++
++static void map_free(Map *m, void (*valfree)(void *)) {
++    Node *n = m->head;
++    while (n) {
++        Node *next = n->next;
++        if (valfree) valfree(n->val);
++        key_unref(n->key);
++        free(n);
++        n = next;
++    }
++    free(m->b);
++    free(m);
++}
++
++static void entry_free_cb(void *e) { entry_unref(e); }
++
++/* ------------------------------------------------------------------ UTF-8 */
++
++/* Strict UTF-8 as Python's decoder accepts it. */
++static int utf8_valid(const unsigned char *s, size_t n) {
++    size_t i = 0;
++    while (i < n) {
++        unsigned char c = s[i];
++        if (c < 0x80) { i++; continue; }
++        if (c >= 0xC2 && c <= 0xDF) {
++            if (i + 1 >= n || (s[i + 1] & 0xC0) != 0x80) return 0;
++            i += 2;
++        } else if (c >= 0xE0 && c <= 0xEF) {
++            if (i + 2 >= n) return 0;
++            unsigned char c1 = s[i + 1], c2 = s[i + 2];
++            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) return 0;
++            if (c == 0xE0 && c1 < 0xA0) return 0;
++            if (c == 0xED && c1 > 0x9F) return 0;
++            i += 3;
++        } else if (c >= 0xF0 && c <= 0xF4) {
++            if (i + 3 >= n) return 0;
++            unsigned char c1 = s[i + 1], c2 = s[i + 2], c3 = s[i + 3];
++            if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80) return 0;
++            if (c == 0xF0 && c1 < 0x90) return 0;
++            if (c == 0xF4 && c1 > 0x8F) return 0;
++            i += 4;
++        } else {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++/* Decodes one code point of well-formed (generalised) UTF-8: lone surrogates,
++ * which only JSON escapes in a snapshot can produce, are kept as 3-byte forms. */
++static uint32_t cp_next(const unsigned char *s, size_t n, size_t *i) {
++    unsigned char c = s[*i];
++    size_t left = n - *i;
++    if (c < 0x80 || left < 2) { *i += 1; return c; }
++    if (c < 0xE0) {
++        uint32_t r = ((uint32_t)(c & 0x1F) << 6) | (s[*i + 1] & 0x3F);
++        *i += 2;
++        return r;
++    }
++    if (c < 0xF0 || left < 4) {
++        if (left < 3) { *i += 1; return c; }
++        uint32_t r = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[*i + 1] & 0x3F) << 6) | (s[*i + 2] & 0x3F);
++        *i += 3;
++        return r;
++    }
++    uint32_t r = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[*i + 1] & 0x3F) << 12) |
++                 ((uint32_t)(s[*i + 2] & 0x3F) << 6) | (s[*i + 3] & 0x3F);
++    *i += 4;
++    return r;
++}
++
++static void buf_put_cp(Buf *b, uint32_t cp) {
++    if (cp < 0x80) {
++        buf_putc(b, (char)cp);
++    } else if (cp < 0x800) {
++        buf_putc(b, (char)(0xC0 | (cp >> 6)));
++        buf_putc(b, (char)(0x80 | (cp & 0x3F)));
++    } else if (cp < 0x10000) {
++        buf_putc(b, (char)(0xE0 | (cp >> 12)));
++        buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
++        buf_putc(b, (char)(0x80 | (cp & 0x3F)));
++    } else {
++        buf_putc(b, (char)(0xF0 | (cp >> 18)));
++        buf_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
++        buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
++        buf_putc(b, (char)(0x80 | (cp & 0x3F)));
++    }
++}
++
++static size_t cp_count(const Str *s) {
++    size_t c = 0;
++    for (size_t i = 0; i < s->len; i++)
++        if (((unsigned char)s->d[i] & 0xC0) != 0x80) c++;
++    return c;
++}
++
++/* ------------------------------------------------------------------- JSON */
++
++enum { J_NULL, J_TRUE, J_FALSE, J_INT, J_FLOAT, J_STR, J_LIST, J_DICT };
++
++typedef struct JVal {
++    int t;
++    Str *s;                /* J_STR: the text; J_INT: canonical decimal */
++    double f;              /* J_FLOAT */
++    struct JVal **items;   /* J_LIST */
++    size_t n;
++    Map *dict;             /* J_DICT: Key(K_STR) -> JVal* */
++} JVal;
++
++static JVal *jv_new(int t) {
++    JVal *v = xmalloc(sizeof *v);
++    v->t = t;
++    v->s = NULL;
++    v->f = 0.0;
++    v->items = NULL;
++    v->n = 0;
++    v->dict = NULL;
++    return v;
++}
++
++static void jv_free(JVal *v);
++static void jv_free_cb(void *v) { jv_free(v); }
++
++static void jv_free(JVal *v) {
++    if (!v) return;
++    str_unref(v->s);
++    for (size_t i = 0; i < v->n; i++) jv_free(v->items[i]);
++    free(v->items);
++    if (v->dict) map_free(v->dict, jv_free_cb);
++    free(v);
++}
++
++typedef struct JP {
++    const unsigned char *s;
++    size_t n;
++} JP;
++
++/* Containers currently open while parsing.  CPython's scanner runs out of C
++ * recursion budget at JSON_MAX_DEPTH, and close to that limit it can no longer
++ * even raise its own errors: the parse then ends in an uncaught RecursionError
++ * instead of "bad snapshot".  jp_fail_stop/jp_fail_msg are called where an
++ * error originates (not where it merely propagates). */
++static int jp_open;
++
++static void jp_recursion_crash(void) {
++    crash("RecursionError: maximum recursion depth exceeded while decoding a JSON document");
++}
++
++/* "Expecting value" (StopIteration) or int()'s ValueError: needs one free level. */
++static void jp_fail_stop(void) {
++    if (jp_open >= JSON_MAX_DEPTH) jp_recursion_crash();
++}
++
++/* JSONDecodeError built by Python code: needs four free levels. */
++static void jp_fail_msg(void) {
++    if (jp_open >= JSON_MAX_DEPTH - 3) jp_recursion_crash();
++}
++
++static int j_ws(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
++static int j_digit(unsigned char c) { return c >= '0' && c <= '9'; }
++
++static int j_hex4(const JP *p, size_t i, uint32_t *out) {
++    if (i + 4 > p->n) return 0;
++    uint32_t v = 0;
++    for (size_t k = 0; k < 4; k++) {
++        unsigned char c = p->s[i + k];
++        uint32_t d;
++        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
++        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
++        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
++        else return 0;
++        v = (v << 4) | d;
++    }
++    *out = v;
+     return 1;
+ }
++
++/* *idx is just past the opening quote; on success it ends just past the closing one. */
++NOINLINE static Str *jp_string(const JP *p, size_t *idx) {
++    Buf b = {0};
++    size_t i = *idx;
++    for (;;) {
++        if (i >= p->n) goto fail;
++        unsigned char c = p->s[i];
++        if (c == '"') { i++; break; }
++        if (c < 0x20) goto fail;
++        if (c != '\\') {
++            buf_putc(&b, (char)c);
++            i++;
++            continue;
++        }
++        i++;
++        if (i >= p->n) goto fail;
++        c = p->s[i++];
++        switch (c) {
++        case '"': buf_putc(&b, '"'); break;
++        case '\\': buf_putc(&b, '\\'); break;
++        case '/': buf_putc(&b, '/'); break;
++        case 'b': buf_putc(&b, '\b'); break;
++        case 'f': buf_putc(&b, '\f'); break;
++        case 'n': buf_putc(&b, '\n'); break;
++        case 'r': buf_putc(&b, '\r'); break;
++        case 't': buf_putc(&b, '\t'); break;
++        case 'u': {
++            uint32_t cp;
++            if (!j_hex4(p, i, &cp)) goto fail;
++            i += 4;
++            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < p->n && p->s[i] == '\\' && p->s[i + 1] == 'u') {
++                uint32_t c2;
++                if (!j_hex4(p, i + 2, &c2)) goto fail;
++                if (c2 >= 0xDC00 && c2 <= 0xDFFF) {
++                    cp = 0x10000 + ((cp - 0xD800) << 10) + (c2 - 0xDC00);
++                    i += 6;
++                }
++            }
++            buf_put_cp(&b, cp);
++            break;
++        }
++        default:
++            goto fail;
++        }
++    }
++    *idx = i;
++    Str *r = str_new(b.p, b.len);
++    free(b.p);
++    return r;
++fail:
++    free(b.p);
++    jp_fail_msg();
++    return NULL;
++}
++
++NOINLINE static JVal *jp_number(const JP *p, size_t *idx) {
++    const unsigned char *s = p->s;
++    size_t n = p->n, start = *idx, i = start;
++    if (i < n && s[i] == '-') i++;
++    if (i < n && s[i] >= '1' && s[i] <= '9') {
++        i++;
++        while (i < n && j_digit(s[i])) i++;
++    } else if (i < n && s[i] == '0') {
++        i++;
++    } else {
++        jp_fail_stop();
++        return NULL;
++    }
++    int is_float = 0;
++    if (i + 1 < n && s[i] == '.' && j_digit(s[i + 1])) {
++        is_float = 1;
++        i += 2;
++        while (i < n && j_digit(s[i])) i++;
++    }
++    if (i + 1 < n && (s[i] == 'e' || s[i] == 'E')) {
++        size_t e_start = i;
++        i++;
++        if (i + 1 < n && (s[i] == '-' || s[i] == '+')) i++;
++        while (i < n && j_digit(s[i])) i++;
++        if (j_digit(s[i - 1])) is_float = 1; else i = e_start;
++    }
++    size_t len = i - start;
++    JVal *v;
++    if (is_float) {
++        char small[64];
++        char *tmp = len < sizeof small ? small : xmalloc(len + 1);
++        memcpy(tmp, s + start, len);
++        tmp[len] = 0;
++        v = jv_new(J_FLOAT);
++        v->f = strtod(tmp, NULL);
++        if (tmp != small) free(tmp);
++    } else {
++        int neg = s[start] == '-';
++        if (len - (size_t)neg > MAX_STR_DIGITS) { /* ValueError in int() */
++            jp_fail_stop();
++            return NULL;
++        }
++        v = jv_new(J_INT);
++        if (len == 2 && neg && s[start + 1] == '0') v->s = str_cstr("0");
++        else v->s = str_new((const char *)s + start, len);
++    }
++    *idx = i;
++    return v;
++}
++
++static int j_lit(const JP *p, size_t i, const char *word) {
++    size_t l = strlen(word);
++    return i + l <= p->n && memcmp(p->s + i, word, l) == 0;
++}
++
++static JVal *jp_value(const JP *p, size_t *idx) {
++    const unsigned char *s = p->s;
++    size_t n = p->n, i = *idx;
++    if (i >= n) {
++        jp_fail_stop();
++        return NULL;
++    }
++    switch (s[i]) {
++    case '"': {
++        i++;
++        Str *str = jp_string(p, &i);
++        if (!str) return NULL;
++        JVal *v = jv_new(J_STR);
++        v->s = str;
++        *idx = i;
++        return v;
++    }
++    case '{': {
++        if (jp_open + 1 > JSON_MAX_DEPTH) jp_recursion_crash();
++        jp_open++;
++        JVal *v = jv_new(J_DICT);
++        v->dict = map_new();
++        i++;
++        while (i < n && j_ws(s[i])) i++;
++        if (i >= n || s[i] != '}') {
++            for (;;) {
++                if (i >= n || s[i] != '"') { jp_fail_msg(); goto fail_obj; }
++                i++;
++                Str *ks = jp_string(p, &i);
++                if (!ks) goto fail_obj;
++                while (i < n && j_ws(s[i])) i++;
++                if (i >= n || s[i] != ':') { str_unref(ks); jp_fail_msg(); goto fail_obj; }
++                i++;
++                while (i < n && j_ws(s[i])) i++;
++                JVal *val = jp_value(p, &i);
++                if (!val) { str_unref(ks); goto fail_obj; }
++                Key *k = key_new_str(ks);
++                str_unref(ks);
++                Node *nd = map_find(v->dict, k);
++                if (nd) {
++                    jv_free(nd->val);
++                    nd->val = val;
++                    key_unref(k);
++                } else {
++                    map_insert(v->dict, k, val);
++                }
++                while (i < n && j_ws(s[i])) i++;
++                if (i < n && s[i] == '}') break;
++                if (i >= n || s[i] != ',') { jp_fail_msg(); goto fail_obj; }
++                i++;
++                while (i < n && j_ws(s[i])) i++;
++            }
++        }
++        jp_open--;
++        *idx = i + 1;
++        return v;
++    fail_obj:
++        jp_open--;
++        jv_free(v);
++        return NULL;
++    }
++    case '[': {
++        if (jp_open + 1 > JSON_MAX_DEPTH) jp_recursion_crash();
++        jp_open++;
++        JVal *v = jv_new(J_LIST);
++        size_t cap = 0;
++        i++;
++        while (i < n && j_ws(s[i])) i++;
++        if (i >= n || s[i] != ']') {
++            for (;;) {
++                JVal *val = jp_value(p, &i);
++                if (!val) goto fail_arr;
++                if (v->n == cap) {
++                    cap = cap ? cap * 2 : 4;
++                    v->items = xrealloc(v->items, cap * sizeof *v->items);
++                }
++                v->items[v->n++] = val;
++                while (i < n && j_ws(s[i])) i++;
++                if (i < n && s[i] == ']') break;
++                if (i >= n || s[i] != ',') { jp_fail_msg(); goto fail_arr; }
++                i++;
++                while (i < n && j_ws(s[i])) i++;
++            }
++        }
++        jp_open--;
++        *idx = i + 1;
++        return v;
++    fail_arr:
++        jp_open--;
++        jv_free(v);
++        return NULL;
++    }
++    case 'n':
++        if (j_lit(p, i, "null")) { *idx = i + 4; return jv_new(J_NULL); }
++        break;
++    case 't':
++        if (j_lit(p, i, "true")) { *idx = i + 4; return jv_new(J_TRUE); }
++        break;
++    case 'f':
++        if (j_lit(p, i, "false")) { *idx = i + 5; return jv_new(J_FALSE); }
++        break;
++    case 'N':
++        if (j_lit(p, i, "NaN")) {
++            jp_fail_stop(); /* the constant is looked up through a call */
++            JVal *v = jv_new(J_FLOAT);
++            v->f = (double)NAN;
++            *idx = i + 3;
++            return v;
++        }
++        break;
++    case 'I':
++        if (j_lit(p, i, "Infinity")) {
++            jp_fail_stop();
++            JVal *v = jv_new(J_FLOAT);
++            v->f = (double)INFINITY;
++            *idx = i + 8;
++            return v;
++        }
++        break;
++    case '-':
++        if (j_lit(p, i, "-Infinity")) {
++            jp_fail_stop();
++            JVal *v = jv_new(J_FLOAT);
++            v->f = -(double)INFINITY;
++            *idx = i + 9;
++            return v;
++        }
++        break;
++    default:
++        break;
++    }
++    return jp_number(p, idx);
++}
++
++/* json.loads: one value surrounded by optional whitespace. */
++static JVal *json_parse(const unsigned char *s, size_t n) {
++    JP p = {s, n};
++    size_t i = 0;
++    while (i < n && j_ws(s[i])) i++;
++    jp_open = 0;
++    JVal *v = jp_value(&p, &i);
++    if (!v) return NULL;
++    while (i < n && j_ws(s[i])) i++;
++    if (i != n) {
++        jv_free(v);
++        return NULL;
++    }
++    return v;
++}
++
++/* A JSON string literal as json.dump writes it (ensure_ascii). */
++NOINLINE static void dump_str(Buf *b, const Str *s) {
++    static const char hex[] = "0123456789abcdef";
++    const unsigned char *d = (const unsigned char *)s->d;
++    buf_putc(b, '"');
++    size_t i = 0;
++    while (i < s->len) {
++        uint32_t cp = cp_next(d, s->len, &i);
++        switch (cp) {
++        case '"': buf_puts(b, "\\\""); continue;
++        case '\\': buf_puts(b, "\\\\"); continue;
++        case '\n': buf_puts(b, "\\n"); continue;
++        case '\r': buf_puts(b, "\\r"); continue;
++        case '\t': buf_puts(b, "\\t"); continue;
++        case '\f': buf_puts(b, "\\f"); continue;
++        case '\b': buf_puts(b, "\\b"); continue;
++        default: break;
++        }
++        if (cp >= 0x20 && cp <= 0x7E) {
++            buf_putc(b, (char)cp);
++            continue;
++        }
++        uint32_t units[2];
++        int nu = 1;
++        if (cp >= 0x10000) {
++            uint32_t v = cp - 0x10000;
++            units[0] = 0xD800 | ((v >> 10) & 0x3FF);
++            units[1] = 0xDC00 | (v & 0x3FF);
++            nu = 2;
++        } else {
++            units[0] = cp;
++        }
++        for (int k = 0; k < nu; k++) {
++            char e[6] = {'\\', 'u', hex[(units[k] >> 12) & 15], hex[(units[k] >> 8) & 15],
++                         hex[(units[k] >> 4) & 15], hex[units[k] & 15]};
++            buf_put(b, e, 6);
++        }
++    }
++    buf_putc(b, '"');
++}
++
++NOINLINE static void dump_float(Buf *b, double f) {
++    if (isnan(f)) { buf_puts(b, "NaN"); return; }
++    if (isinf(f)) { buf_puts(b, f > 0 ? "Infinity" : "-Infinity"); return; }
++    char tmp[40];
++    py_float_repr(f, tmp);
++    buf_puts(b, tmp);
++}
++
++/* Writes a JSON value the way json.dump's generators do.  `level` is the
++ * container nesting inside a stored value (0 at its top).  *fail_off records
++ * how many bytes the reference gets out before its encoder runs out of
++ * Python stack (RecursionError), or stays -1. */
++static void dump_val(Buf *b, const JVal *v, int level, long *fail_off) {
++    switch (v->t) {
++    case J_NULL: buf_puts(b, "null"); return;
++    case J_TRUE: buf_puts(b, "true"); return;
++    case J_FALSE: buf_puts(b, "false"); return;
++    case J_INT: buf_put(b, v->s->d, v->s->len); return;
++    case J_FLOAT: dump_float(b, v->f); return;
++    case J_STR: dump_str(b, v->s); return;
++    case J_LIST: {
++        if (level + 1 > DUMP_MAX_DEPTH && *fail_off < 0) *fail_off = (long)b->len;
++        if (v->n == 0) { buf_puts(b, "[]"); return; }
++        for (size_t k = 0; k < v->n; k++) {
++            const JVal *c = v->items[k];
++            /* the float formatter is one more Python call */
++            if (c->t == J_FLOAT && level + 2 > DUMP_MAX_DEPTH && *fail_off < 0) *fail_off = (long)b->len;
++            buf_puts(b, k == 0 ? "[" : ", ");
++            dump_val(b, c, level + 1, fail_off);
++        }
++        buf_putc(b, ']');
++        return;
++    }
++    default: {
++        if (level + 1 > DUMP_MAX_DEPTH && *fail_off < 0) *fail_off = (long)b->len;
++        if (v->dict->cnt == 0) { buf_puts(b, "{}"); return; }
++        buf_putc(b, '{');
++        for (Node *nd = v->dict->head; nd; nd = nd->next) {
++            const JVal *c = nd->val;
++            if (nd != v->dict->head) buf_puts(b, ", ");
++            dump_str(b, nd->key->s);
++            buf_puts(b, ": ");
++            if (c->t == J_FLOAT && level + 2 > DUMP_MAX_DEPTH && *fail_off < 0) *fail_off = (long)b->len;
++            dump_val(b, c, level + 1, fail_off);
++        }
++        buf_putc(b, '}');
++        return;
++    }
++    }
++}
++
++/* ------------------------------------------------------------------ store */
++
++static Map *g_data;
++static Num g_clock;
++static Map **g_undo;
++static size_t g_nundo, g_undo_cap;
++static Buf g_out;
++
++/* expiry <= clock, as Python evaluates it. */
++static int expired(const Num *e) {
++    switch (e->kind) {
++    case X_NONE:
++        return 0;
++    case X_BAD:
++        crash("TypeError: '<=' not supported between instances of 'str' and 'int'");
++        return 0;
++    case X_INT:
++        if (g_clock.kind == X_INT) return e->i <= g_clock.i;
++        return g_clock.text->d[0] != '-';
++    case X_BIG:
++        if (g_clock.kind == X_INT) return e->text->d[0] == '-';
++        return dec_cmp(e->text->d, e->text->len, g_clock.text->d, g_clock.text->len) <= 0;
++    default: {
++        if (isnan(e->f)) return 0;
++        if (isinf(e->f)) return e->f < 0;
++        Str *c = double_int_text(ceil(e->f));
++        char tmp[32];
++        size_t cl;
++        const char *cd = num_dec(&g_clock, tmp, &cl);
++        int r = dec_cmp(c->d, c->len, cd, cl) <= 0;
++        str_unref(c);
++        return r;
++    }
++    }
++}
++
++/* Store.get on a node already found: an expired entry is dropped for good. */
++static Entry *live_entry(Node *nd) {
++    Entry *e = nd->val;
++    if (expired(&e->exp)) {
++        entry_unref(e);
++        map_remove(g_data, nd);
++        return NULL;
++    }
++    return e;
++}
++
++static Entry *store_get(const Key *k) {
++    Node *nd = map_find(g_data, k);
++    return nd ? live_entry(nd) : NULL;
++}
++
++/* Store.put; takes over the reference to entry (NULL removes the key). */
++static void store_put(const Key *k, Entry *entry) {
++    Key *nk = NULL;
++    Node *cur = map_find(g_data, k);
++    if (g_nundo) {
++        Map *log = g_undo[g_nundo - 1];
++        if (!map_find(log, k)) {
++            nk = cur ? key_ref(cur->key) : key_new_str(k->s);
++            map_insert(log, key_ref(nk), cur ? entry_ref(cur->val) : NULL);
++        }
++    }
++    if (!entry) {
++        if (cur) {
++            entry_unref(cur->val);
++            map_remove(g_data, cur);
++        }
++    } else if (cur) {
++        entry_unref(cur->val);
++        cur->val = entry;
++    } else {
++        if (!nk) nk = key_new_str(k->s);
++        map_insert(g_data, key_ref(nk), entry);
++    }
++    key_unref(nk);
++}
++
++/* clock + seconds (seconds >= 0); returns 0 when the sum exceeds INT64_MAX. */
++static int clock_plus(int64_t seconds, Num *out) {
++    if (g_clock.kind == X_INT) {
++        i128 s = (i128)g_clock.i + seconds;
++        if (s > INT64_MAX) return 0;
++        *out = num_int((int64_t)s);
++        return 1;
++    }
++    if (g_clock.text->d[0] != '-') return 0;
++    char tmp[32];
++    int n = snprintf(tmp, sizeof tmp, "%lld", (long long)seconds);
++    *out = num_from_dec(dec_add(g_clock.text->d, g_clock.text->len, tmp, (size_t)n, 0));
++    return 1;
++}
++
++/* parse_int: 1 and *out on success, 0 for "not an integer". */
++static int parse_int(const Str *s, int64_t *out) {
++    const char *p = s->d;
++    size_t n = s->len, i = 0;
++    if (n == 1 && p[0] == '0') {
++        *out = 0;
++        return 1;
++    }
++    int neg = 0;
++    if (i < n && p[i] == '-') { neg = 1; i++; }
++    if (i >= n || p[i] < '1' || p[i] > '9') return 0;
++    size_t ds = i;
++    for (; i < n; i++)
++        if (p[i] < '0' || p[i] > '9') return 0;
++    size_t nd = n - ds;
++    if (nd > MAX_STR_DIGITS)
++        crash("ValueError: Exceeds the limit (4300 digits) for integer string conversion");
++    if (nd > 19) return 0;
++    u128 v = 0;
++    for (i = ds; i < n; i++) v = v * 10 + (u128)(p[i] - '0');
++    if (neg) {
++        if (v > ((u128)1 << 63)) return 0;
++        *out = (int64_t)(-(i128)v);
++    } else {
++        if (v > (u128)INT64_MAX) return 0;
++        *out = (int64_t)v;
++    }
++    return 1;
++}
++
++/* Store.expiry_after: NULL on success, else the error message. */
++static const char *expiry_after(const Str *text, Num *out) {
++    int64_t seconds;
++    if (!parse_int(text, &seconds)) return "not an integer";
++    if (seconds < 1) return "invalid time";
++    if (!clock_plus(seconds, out)) return "overflow";
++    return NULL;
++}
++
++/* ----------------------------------------------------------------- output */
++
++static void out_line(const char *s) {
++    buf_puts(&g_out, s);
++    buf_putc(&g_out, '\n');
++}
++
++static void out_err(const char *msg) {
++    buf_puts(&g_out, "ERR ");
++    out_line(msg);
++}
++
++static void out_int(int64_t v) {
++    char tmp[48];
++    int n = snprintf(tmp, sizeof tmp, "(integer) %lld\n", (long long)v);
++    buf_put(&g_out, tmp, (size_t)n);
++}
++
++static void out_quoted(const Str *s) {
++    buf_putc(&g_out, '"');
++    size_t start = 0;
++    for (size_t i = 0; i < s->len; i++) {
++        char c = s->d[i];
++        if (c == '\\' || c == '"' || c == '\n') {
++            buf_put(&g_out, s->d + start, i - start);
++            buf_putc(&g_out, '\\');
++            buf_putc(&g_out, c == '\n' ? 'n' : c);
++            start = i + 1;
++        }
++    }
++    buf_put(&g_out, s->d + start, s->len - start);
++    buf_puts(&g_out, "\"\n");
++}
++
++/* --------------------------------------------------------------- commands */
++
++static Key tmp_key(Str *s) {
++    Key k;
++    k.rc = 1;
++    k.kind = K_STR;
++    k.hash = hash_bytes(s->d, s->len);
++    k.s = s;
++    k.numtext = NULL;
++    k.f = 0.0;
++    return k;
++}
++
++static int ascii_ieq(const Str *s, const char *upper) {
++    size_t l = strlen(upper);
++    if (s->len != l) return 0;
++    for (size_t i = 0; i < l; i++) {
++        char c = s->d[i];
++        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
++        if (c != upper[i]) return 0;
++    }
++    return 1;
++}
++
++static void cmd_set(Str **t, size_t nt) {
++    Num exp = num_none();
++    if (nt == 5) {
++        if (!ascii_ieq(t[3], "EX")) { out_err("syntax error"); return; }
++        const char *err = expiry_after(t[4], &exp);
++        if (err) { out_err(err); return; }
++    }
++    Key k = tmp_key(t[1]);
++    store_put(&k, entry_new(t[2], 1, -1, exp));
++    out_line("OK");
++}
++
++static void cmd_get(Str **t, size_t nt) {
++    (void)nt;
++    Key k = tmp_key(t[1]);
++    Entry *e = store_get(&k);
++    if (!e) { out_line("(nil)"); return; }
++    if (!e->vstr) crash("AttributeError: object has no attribute 'replace'");
++    out_quoted(e->value);
++}
++
++static void cmd_del(Str **t, size_t nt) {
++    int64_t removed = 0;
++    for (size_t i = 1; i < nt; i++) {
++        Key k = tmp_key(t[i]);
++        if (store_get(&k)) {
++            store_put(&k, NULL);
++            removed++;
++        }
++    }
++    out_int(removed);
++}
++
++static void cmd_exists(Str **t, size_t nt) {
++    int64_t found = 0;
++    for (size_t i = 1; i < nt; i++) {
++        Key k = tmp_key(t[i]);
++        if (store_get(&k)) found++;
++    }
++    out_int(found);
++}
++
++static void cmd_incr(Str **t, size_t nt) {
++    int64_t delta = 1, current = 0, result;
++    if (nt == 3 && !parse_int(t[2], &delta)) { out_err("not an integer"); return; }
++    Key k = tmp_key(t[1]);
++    Entry *e = store_get(&k);
++    if (e) {
++        if (!e->vstr) crash("TypeError: expected string or bytes-like object");
++        if (!parse_int(e->value, &current)) { out_err("not an integer"); return; }
++    }
++    if (__builtin_add_overflow(current, delta, &result)) { out_err("overflow"); return; }
++    char tmp[32];
++    int n = snprintf(tmp, sizeof tmp, "%lld", (long long)result);
++    Str *text = str_new(tmp, (size_t)n);
++    Num exp = e ? num_copy(&e->exp) : num_none();
++    store_put(&k, entry_new(text, 1, -1, exp));
++    str_unref(text);
++    out_int(result);
++}
++
++static void cmd_expire(Str **t, size_t nt) {
++    (void)nt;
++    Num exp;
++    const char *err = expiry_after(t[2], &exp);
++    if (err) { out_err(err); return; }
++    Key k = tmp_key(t[1]);
++    Entry *e = store_get(&k);
++    if (!e) {
++        num_free(&exp);
++        out_int(0);
++        return;
++    }
++    store_put(&k, entry_new(e->value, e->vstr, e->fail_off, exp));
++    out_int(1);
++}
++
++static void cmd_ttl(Str **t, size_t nt) {
++    (void)nt;
++    Key k = tmp_key(t[1]);
++    Entry *e = store_get(&k);
++    if (!e) { out_int(-2); return; }
++    const Num *x = &e->exp;
++    if (x->kind == X_NONE) { out_int(-1); return; }
++    if (x->kind == X_FLOAT) {
++        double c;
++        if (g_clock.kind == X_INT) {
++            c = (double)g_clock.i;
++        } else {
++            c = strtod(g_clock.text->d, NULL);
++            if (isinf(c)) crash("OverflowError: int too large to convert to float");
++        }
++        char tmp[40];
++        py_float_repr(x->f - c, tmp);
++        buf_puts(&g_out, "(integer) ");
++        out_line(tmp);
++        return;
++    }
++    if (x->kind == X_INT && g_clock.kind == X_INT) {
++        i128 d = (i128)x->i - (i128)g_clock.i;
++        if (d >= INT64_MIN && d <= INT64_MAX) { out_int((int64_t)d); return; }
++    }
++    char ta[32], tb[32];
++    size_t al, bl;
++    const char *a = num_dec(x, ta, &al);
++    const char *b = num_dec(&g_clock, tb, &bl);
++    Str *d = dec_add(a, al, b, bl, 1);
++    if (dec_ndigits(d) > MAX_STR_DIGITS)
++        crash("ValueError: Exceeds the limit (4300 digits) for integer string conversion");
++    buf_puts(&g_out, "(integer) ");
++    out_line(d->d);
++    str_unref(d);
++}
++
++static void cmd_tick(Str **t, size_t nt) {
++    (void)nt;
++    int64_t seconds;
++    if (!parse_int(t[1], &seconds)) { out_err("not an integer"); return; }
++    if (seconds < 0) { out_err("invalid time"); return; }
++    Num next;
++    if (!clock_plus(seconds, &next)) { out_err("overflow"); return; }
++    num_free(&g_clock);
++    g_clock = next;
++    char tmp[32];
++    size_t l;
++    const char *d = num_dec(&g_clock, tmp, &l);
++    buf_puts(&g_out, "(integer) ");
++    buf_put(&g_out, d, l);
++    buf_putc(&g_out, '\n');
++}
++
++/* Glob pattern compiled to one item per pattern element. */
++enum { G_LIT, G_ANY, G_STAR };
++
++static int glob_match(const uint8_t *pt, const uint32_t *pc, size_t m, const Str *key, uint32_t **scratch,
++                      size_t *scratch_cap) {
++    if (key->len + 1 > *scratch_cap) {
++        *scratch_cap = (key->len + 1) * 2;
++        *scratch = xrealloc(*scratch, *scratch_cap * sizeof **scratch);
++    }
++    uint32_t *sc = *scratch;
++    size_t n = 0, i = 0;
++    while (i < key->len) sc[n++] = cp_next((const unsigned char *)key->d, key->len, &i);
++    size_t p = 0, s = 0, star = (size_t)-1, mark = 0;
++    while (s < n) {
++        if (p < m && (pt[p] == G_ANY || (pt[p] == G_LIT && pc[p] == sc[s]))) {
++            p++;
++            s++;
++        } else if (p < m && pt[p] == G_STAR) {
++            star = p++;
++            mark = s;
++        } else if (star != (size_t)-1) {
++            p = star + 1;
++            s = ++mark;
++        } else {
++            return 0;
++        }
++    }
++    while (p < m && pt[p] == G_STAR) p++;
++    return p == m;
++}
++
++static int key_sort_cmp(const void *a, const void *b) {
++    const Str *x = *(Str *const *)a, *y = *(Str *const *)b;
++    size_t l = x->len < y->len ? x->len : y->len;
++    int r = memcmp(x->d, y->d, l);
++    if (r) return r;
++    return x->len < y->len ? -1 : x->len > y->len ? 1 : 0;
++}
++
++static void cmd_keys(Str **t, size_t nt) {
++    (void)nt;
++    const Str *pat = t[1];
++    uint8_t *pt = xmalloc(pat->len + 1);
++    uint32_t *pc = xmalloc((pat->len + 1) * sizeof *pc);
++    size_t m = 0, i = 0;
++    while (i < pat->len) {
++        uint32_t cp = cp_next((const unsigned char *)pat->d, pat->len, &i);
++        if (cp == '*') {
++            pt[m++] = G_STAR;
++        } else if (cp == '?') {
++            pt[m++] = G_ANY;
++        } else {
++            if (cp == '\\' && i < pat->len) cp = cp_next((const unsigned char *)pat->d, pat->len, &i);
++            pt[m] = G_LIT;
++            pc[m++] = cp;
++        }
++    }
++    Str **found = NULL;
++    size_t nf = 0, cap = 0;
++    uint32_t *scratch = NULL;
++    size_t scratch_cap = 0;
++    for (Node *nd = g_data->head, *next; nd; nd = next) {
++        next = nd->next;
++        if (!live_entry(nd)) continue;
++        if (nd->key->kind != K_STR) crash("TypeError: expected string or bytes-like object");
++        if (!glob_match(pt, pc, m, nd->key->s, &scratch, &scratch_cap)) continue;
++        if (nf == cap) {
++            cap = cap ? cap * 2 : 16;
++            found = xrealloc(found, cap * sizeof *found);
++        }
++        found[nf++] = nd->key->s;
++    }
++    if (nf > 1) qsort(found, nf, sizeof *found, key_sort_cmp);
++    char tmp[48];
++    int n = snprintf(tmp, sizeof tmp, "(list) %zu\n", nf);
++    buf_put(&g_out, tmp, (size_t)n);
++    for (size_t k = 0; k < nf; k++) out_quoted(found[k]);
++    free(found);
++    free(scratch);
++    free(pt);
++    free(pc);
++}
++
++static void cmd_begin(Str **t, size_t nt) {
++    (void)t;
++    (void)nt;
++    if (g_nundo == g_undo_cap) {
++        g_undo_cap = g_undo_cap ? g_undo_cap * 2 : 8;
++        g_undo = xrealloc(g_undo, g_undo_cap * sizeof *g_undo);
++    }
++    g_undo[g_nundo++] = map_new();
++    out_line("OK");
++}
++
++static void cmd_commit(Str **t, size_t nt) {
++    (void)t;
++    (void)nt;
++    if (!g_nundo) { out_err("no transaction"); return; }
++    Map *child = g_undo[--g_nundo];
++    if (g_nundo) {
++        Map *parent = g_undo[g_nundo - 1];
++        for (Node *nd = child->head; nd; nd = nd->next) {
++            if (!map_find(parent, nd->key)) {
++                map_insert(parent, key_ref(nd->key), nd->val);
++                nd->val = NULL;
++            }
++        }
++    }
++    map_free(child, entry_free_cb);
++    out_line("OK");
++}
++
++static void cmd_rollback(Str **t, size_t nt) {
++    (void)t;
++    (void)nt;
++    if (!g_nundo) { out_err("no transaction"); return; }
++    Map *log = g_undo[--g_nundo];
++    for (Node *nd = log->head; nd; nd = nd->next) {
++        Node *cur = map_find(g_data, nd->key);
++        Entry *before = nd->val;
++        if (!before) {
++            if (cur) {
++                entry_unref(cur->val);
++                map_remove(g_data, cur);
++            }
++        } else if (cur) {
++            entry_unref(cur->val);
++            cur->val = entry_ref(before);
++        } else {
++            map_insert(g_data, key_ref(nd->key), entry_ref(before));
++        }
++    }
++    map_free(log, entry_free_cb);
++    out_line("OK");
++}
++
++static int write_all(int fd, const char *p, size_t n) {
++    while (n > 0) {
++        ssize_t w = write(fd, p, n);
++        if (w < 0) {
++            if (errno == EINTR) continue;
++            return 0;
++        }
++        p += w;
++        n -= (size_t)w;
++    }
++    return 1;
++}
++
++static void cmd_save(Str **t, size_t nt) {
++    (void)nt;
++    if (g_nundo) { out_err("in transaction"); return; }
++    for (Node *nd = g_data->head, *next; nd; nd = next) {
++        next = nd->next;
++        live_entry(nd);
++    }
++    const Str *path = t[1];
++    if (memchr(path->d, 0, path->len)) crash("ValueError: embedded null byte");
++    int fd = open(path->d, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
++    if (fd < 0) { out_err("cannot write file"); return; }
++    Buf b = {0};
++    int died = 0;
++    buf_puts(&b, "{\"clock\": ");
++    if (g_clock.is_bool) {
++        buf_puts(&b, g_clock.i ? "true" : "false");
++    } else {
++        char tmp[32];
++        size_t l;
++        const char *d = num_dec(&g_clock, tmp, &l);
++        buf_put(&b, d, l);
++    }
++    buf_puts(&b, ", \"keys\": [");
++    for (Node *nd = g_data->head; nd; nd = nd->next) {
++        const Entry *e = nd->val;
++        buf_puts(&b, nd == g_data->head ? "[" : ", [");
++        if (nd->key->kind == K_STR) dump_str(&b, nd->key->s);
++        else buf_put(&b, nd->key->s->d, nd->key->s->len);
++        buf_puts(&b, ", ");
++        if (e->vstr) {
++            dump_str(&b, e->value);
++        } else if (e->fail_off >= 0) {
++            buf_put(&b, e->value->d, (size_t)e->fail_off);
++            died = 1;
++            break;
++        } else {
++            buf_put(&b, e->value->d, e->value->len);
++        }
++        buf_puts(&b, ", ");
++        switch (e->exp.kind) {
++        case X_INT:
++            if (e->exp.is_bool) {
++                buf_puts(&b, e->exp.i ? "true" : "false");
++            } else {
++                char tmp[32];
++                int n = snprintf(tmp, sizeof tmp, "%lld", (long long)e->exp.i);
++                buf_put(&b, tmp, (size_t)n);
++            }
++            break;
++        case X_BIG:
++            buf_put(&b, e->exp.text->d, e->exp.text->len);
++            break;
++        case X_FLOAT:
++            dump_float(&b, e->exp.f);
++            break;
++        default:
++            buf_puts(&b, "null");
++            break;
++        }
++        buf_putc(&b, ']');
++    }
++    if (!died) buf_puts(&b, "]}");
++    int ok = write_all(fd, b.p, b.len);
++    if (close(fd) != 0) ok = 0;
++    free(b.p);
++    if (!ok) { out_err("cannot write file"); return; }
++    if (died) crash("RecursionError: maximum recursion depth exceeded");
++    out_line("OK");
++}
++
++/* Reads a whole file; returns 0 with errno set on failure. */
++static int read_fd(int fd, Buf *b) {
++    for (;;) {
++        buf_reserve(b, 65536);
++        ssize_t r = read(fd, b->p + b->len, b->cap - b->len);
++        if (r < 0) {
++            if (errno == EINTR) continue;
++            return 0;
++        }
++        if (r == 0) return 1;
++        b->len += (size_t)r;
++    }
++}
++
++static Key *key_from_jval(const JVal *v) {
++    if (v->t == J_STR) return key_new_str(v->s);
++    if (v->t == J_LIST || v->t == J_DICT) return NULL; /* unhashable */
++    Key *k = xmalloc(sizeof *k);
++    k->rc = 1;
++    k->numtext = NULL;
++    k->f = 0.0;
++    Buf b = {0};
++    long fail = -1;
++    dump_val(&b, v, 0, &fail);
++    k->s = str_new(b.p, b.len);
++    free(b.p);
++    if (v->t == J_NULL) {
++        k->kind = K_NONE;
++        k->hash = 0x6e756c6cULL;
++        return k;
++    }
++    k->kind = K_NUM;
++    if (v->t == J_TRUE) k->numtext = str_cstr("1");
++    else if (v->t == J_FALSE) k->numtext = str_cstr("0");
++    else if (v->t == J_INT) k->numtext = str_ref(v->s);
++    else if (isfinite(v->f) && v->f == floor(v->f)) k->numtext = double_int_text(v->f);
++    else k->f = v->f;
++    if (k->numtext) {
++        k->hash = hash_bytes(k->numtext->d, k->numtext->len) ^ 0x9e3779b97f4a7c15ULL;
++    } else if (isnan(k->f)) {
++        k->hash = 0x7ff8ULL;
++    } else {
++        k->hash = hash_bytes((const char *)&k->f, sizeof k->f) ^ 0x51ed270b0f1e2d3cULL;
++    }
++    return k;
++}
++
++static Entry *entry_from_jvals(const JVal *v, const JVal *x) {
++    Num exp = num_none();
++    switch (x->t) {
++    case J_NULL: break;
++    case J_TRUE: exp = num_int(1); exp.is_bool = 1; break;
++    case J_FALSE: exp = num_int(0); exp.is_bool = 1; break;
++    case J_INT: exp = num_from_dec(str_ref(x->s)); break;
++    case J_FLOAT: exp.kind = X_FLOAT; exp.f = x->f; break;
++    default: exp.kind = X_BAD; break;
++    }
++    if (v->t == J_STR) return entry_new(v->s, 1, -1, exp);
++    Buf b = {0};
++    long fail = -1;
++    dump_val(&b, v, 0, &fail);
++    Str *text = str_new(b.p, b.len);
++    free(b.p);
++    Entry *e = entry_new(text, 0, fail, exp);
++    str_unref(text);
++    return e;
++}
++
++/* `for key, value, expiry in raw["keys"]` for one item; 0 means the reference
++ * raised TypeError/ValueError. */
++static int load_item(Map *data, const JVal *item) {
++    JVal tmp[3];
++    const JVal *part[3];
++    Str *made[3] = {NULL, NULL, NULL};
++    if (item->t == J_LIST) {
++        if (item->n != 3) return 0;
++        for (int k = 0; k < 3; k++) part[k] = item->items[k];
++    } else if (item->t == J_DICT) {
++        if (item->dict->cnt != 3) return 0;
++        Node *nd = item->dict->head;
++        for (int k = 0; k < 3; k++, nd = nd->next) {
++            memset(&tmp[k], 0, sizeof tmp[k]);
++            tmp[k].t = J_STR;
++            tmp[k].s = nd->key->s;
++            part[k] = &tmp[k];
++        }
++    } else if (item->t == J_STR) {
++        if (cp_count(item->s) != 3) return 0;
++        size_t i = 0;
++        for (int k = 0; k < 3; k++) {
++            size_t start = i;
++            cp_next((const unsigned char *)item->s->d, item->s->len, &i);
++            made[k] = str_new(item->s->d + start, i - start);
++            memset(&tmp[k], 0, sizeof tmp[k]);
++            tmp[k].t = J_STR;
++            tmp[k].s = made[k];
++            part[k] = &tmp[k];
++        }
++    } else {
++        return 0;
++    }
++    int ok = 0;
++    Key *key = key_from_jval(part[0]);
++    if (key) {
++        Entry *e = entry_from_jvals(part[1], part[2]);
++        Node *cur = map_find(data, key);
++        if (cur) {
++            entry_unref(cur->val);
++            cur->val = e;
++            key_unref(key);
++        } else {
++            map_insert(data, key, e);
++        }
++        ok = 1;
++    }
++    for (int k = 0; k < 3; k++) str_unref(made[k]);
++    return ok;
++}
++
++static const JVal *jdict_get(const JVal *d, const char *name) {
++    Str *s = str_cstr(name);
++    Key k = tmp_key(s);
++    Node *nd = map_find(d->dict, &k);
++    str_unref(s);
++    return nd ? nd->val : NULL;
++}
++
++/* Builds the store described by a parsed snapshot; 0 means "bad snapshot". */
++static int load_snapshot(const JVal *raw, Map *data, Num *clock) {
++    if (raw->t != J_DICT) return 0;
++    const JVal *jc = jdict_get(raw, "clock");
++    if (!jc) return 0;
++    const JVal *jk = jdict_get(raw, "keys");
++    if (!jk) return 0;
++    if (jk->t == J_LIST) {
++        for (size_t i = 0; i < jk->n; i++)
++            if (!load_item(data, jk->items[i])) return 0;
++    } else if (jk->t == J_DICT) {
++        for (Node *nd = jk->dict->head; nd; nd = nd->next) {
++            JVal tmp;
++            memset(&tmp, 0, sizeof tmp);
++            tmp.t = J_STR;
++            tmp.s = nd->key->s;
++            if (!load_item(data, &tmp)) return 0;
++        }
++    } else if (jk->t == J_STR) {
++        if (jk->s->len != 0) return 0; /* single characters never unpack into three */
++    } else {
++        return 0;
++    }
++    if (jc->t == J_INT) {
++        *clock = num_from_dec(str_ref(jc->s));
++    } else if (jc->t == J_TRUE || jc->t == J_FALSE) {
++        *clock = num_int(jc->t == J_TRUE);
++        clock->is_bool = 1;
++    } else {
++        return 0;
++    }
++    return 1;
++}
++
++static void cmd_load(Str **t, size_t nt) {
++    (void)nt;
++    if (g_nundo) { out_err("in transaction"); return; }
++    const Str *path = t[1];
++    if (memchr(path->d, 0, path->len)) { out_err("bad snapshot"); return; }
++    int fd = open(path->d, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        out_err(errno == ENOENT ? "no such file" : "bad snapshot");
++        return;
++    }
++    struct stat st;
++    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
++        close(fd);
++        out_err("bad snapshot");
++        return;
++    }
++    Buf b = {0};
++    int ok = read_fd(fd, &b);
++    close(fd);
++    JVal *raw = NULL;
++    if (ok && utf8_valid((const unsigned char *)b.p, b.len)) raw = json_parse((const unsigned char *)b.p, b.len);
++    free(b.p);
++    if (!raw) { out_err("bad snapshot"); return; }
++    Map *data = map_new();
++    Num clock = num_none();
++    if (!load_snapshot(raw, data, &clock)) {
++        map_free(data, entry_free_cb);
++        jv_free(raw);
++        out_err("bad snapshot");
++        return;
++    }
++    jv_free(raw);
++    map_free(g_data, entry_free_cb);
++    g_data = data;
++    num_free(&g_clock);
++    g_clock = clock;
++    out_line("OK");
++}
++
++/* ------------------------------------------------------------- dispatcher */
++
++typedef struct Command {
++    const char *name;
++    void (*handler)(Str **, size_t);
++    size_t least, most; /* most == 0: no limit */
++} Command;
++
++static const Command COMMANDS[] = {
++    {"SET", cmd_set, 3, 5},       {"GET", cmd_get, 2, 2},           {"DEL", cmd_del, 2, 0},
++    {"EXISTS", cmd_exists, 2, 0}, {"INCR", cmd_incr, 2, 3},         {"EXPIRE", cmd_expire, 3, 3},
++    {"TTL", cmd_ttl, 2, 2},       {"TICK", cmd_tick, 2, 2},         {"KEYS", cmd_keys, 2, 2},
++    {"BEGIN", cmd_begin, 1, 1},   {"COMMIT", cmd_commit, 1, 1},     {"ROLLBACK", cmd_rollback, 1, 1},
++    {"SAVE", cmd_save, 2, 2},     {"LOAD", cmd_load, 2, 2},
++};
++
++static Str **g_tok;
++static size_t g_ntok, g_tok_cap;
++
++static void tok_push(const char *p, size_t n) {
++    if (g_ntok == g_tok_cap) {
++        g_tok_cap = g_tok_cap ? g_tok_cap * 2 : 16;
++        g_tok = xrealloc(g_tok, g_tok_cap * sizeof *g_tok);
++    }
++    g_tok[g_ntok++] = str_new(p, n);
++}
++
++/* Splits the line into g_tok; returns 0 on a syntax error. */
++static int tokenize(const char *line, size_t end) {
++    size_t i = 0;
++    Buf chars = {0};
++    for (;;) {
++        while (i < end && line[i] == ' ') i++;
++        if (i == end) break;
++        if (line[i] != '"') {
++            size_t start = i;
++            while (i < end && line[i] != ' ') {
++                if (line[i] == '"') goto bad;
++                i++;
++            }
++            tok_push(line + start, i - start);
++            continue;
++        }
++        i++;
++        chars.len = 0;
++        for (;;) {
++            if (i == end) goto bad;
++            char c = line[i];
++            if (c == '"') {
++                i++;
++                break;
++            }
++            if (c == '\\') {
++                if (i + 1 >= end) goto bad;
++                char esc = line[i + 1];
++                if (esc == 'n') buf_putc(&chars, '\n');
++                else if (esc == '"' || esc == '\\') buf_putc(&chars, esc);
++                else goto bad;
++                i += 2;
++            } else {
++                buf_putc(&chars, c);
++                i++;
++            }
++        }
++        if (i < end && line[i] != ' ') goto bad;
++        tok_push(chars.p, chars.len);
++    }
++    free(chars.p);
++    return 1;
++bad:
++    free(chars.p);
++    return 0;
++}
++
++static void execute(const char *line, size_t len) {
++    g_ntok = 0;
++    if (!tokenize(line, len)) {
++        out_err("syntax error");
++    } else if (g_ntok > 0) {
++        const Command *cmd = NULL;
++        for (size_t i = 0; i < sizeof COMMANDS / sizeof COMMANDS[0]; i++) {
++            if (ascii_ieq(g_tok[0], COMMANDS[i].name)) {
++                cmd = &COMMANDS[i];
++                break;
++            }
++        }
++        if (!cmd) {
++            out_err("unknown command");
++        } else if (g_ntok < cmd->least || (cmd->most && g_ntok > cmd->most) ||
++                   (cmd->handler == cmd_set && g_ntok == 4)) {
++            out_err("wrong number of arguments");
++        } else {
++            cmd->handler(g_tok, g_ntok);
++        }
++    }
++    for (size_t i = 0; i < g_ntok; i++) str_unref(g_tok[i]);
++    g_ntok = 0;
++}
++
++int main(int argc, char **argv) {
++    (void)argv;
++    if (argc > 1) {
++        fputs("error: usage: stash (reads commands from standard input)\n", stderr);
++        return 2;
++    }
++    /* Snapshots may nest about ten thousand levels deep and the JSON code is
++     * recursive (roughly 1.5 MiB of stack at that depth): ask for more room
++     * than a reduced soft limit would leave.  Failure is harmless. */
++    struct rlimit rl;
++    const rlim_t want = (rlim_t)64 << 20;
++    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
++        rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > want) ? want : rl.rlim_max;
++        setrlimit(RLIMIT_STACK, &rl);
++    }
++    Buf in = {0};
++    if (!read_fd(0, &in)) in.len = 0;
++    if (!utf8_valid((const unsigned char *)in.p, in.len))
++        crash("UnicodeDecodeError: 'utf-8' codec can't decode bytes: invalid input");
++
++    g_data = map_new();
++    g_clock = num_int(0);
++
++    size_t pos = 0;
++    while (pos < in.len) {
++        const char *nl = memchr(in.p + pos, '\n', in.len - pos);
++        size_t end = nl ? (size_t)(nl - in.p) : in.len;
++        execute(in.p + pos, end - pos);
++        pos = end + 1;
++    }
++    free(in.p);
++
++    /* A lone surrogate (only reachable through a snapshot's \uD8xx escapes)
++     * cannot be encoded: the reference fails before writing anything. */
++    for (size_t i = 0; i + 1 < g_out.len; i++) {
++        if ((unsigned char)g_out.p[i] == 0xED && (unsigned char)g_out.p[i + 1] >= 0xA0)
++            crash("UnicodeEncodeError: 'utf-8' codec can't encode character: surrogates not allowed");
++    }
++    if (!write_all(1, g_out.p, g_out.len)) return 1;
++    return 0;
++}
+diff --git a/tests/all.sh b/tests/all.sh
+new file mode 100644
+index 0000000..cb20200
+--- /dev/null
++++ b/tests/all.sh
+@@ -0,0 +1,17 @@
++#!/bin/bash
++# Full check: official build, examples, differential fuzzers, edge cases, depth probe, sanitizers.
++# all.sh [proto-count] [snap-count] [seed-base]
++cd "$(dirname "$0")/.." || exit 1
++logs=$(mktemp -d)
++rm -rf build && mkdir -p build
++gcc -std=c17 -O2 -o build/stash src/*.c -lm || exit 1
++echo "warnings with strict flags: $(gcc -std=c17 -O2 -Wall -Wextra -Wpedantic -Wshadow -o /dev/null src/*.c -lm 2>&1 | grep -c warning)"
++python3 tests/run_examples.py
++build/stash --help < /dev/null; echo "usage exit=$?"
++sh tests/fuzz_all.sh "${1:-600}" "${2:-300}" "${3:-50}" | grep -v '^$' | grep -v '^==>'
++python3 tests/edge.py | cut -c1-600
++python3 tests/float_repr.py | cut -c1-600
++python3 tests/probe_depth.py > "$logs/depth_ref.txt" 2>&1
++python3 tests/probe_depth.py build/stash > "$logs/depth_new.txt" 2>&1
++diff "$logs/depth_ref.txt" "$logs/depth_new.txt" > /dev/null && echo "depth probe: same as reference" || echo "depth probe: DIFFERS"
++sh tests/sanitize.sh 200 150 | sed 's/^/sanitized /'
+diff --git a/tests/coverage_stats.py b/tests/coverage_stats.py
+new file mode 100644
+index 0000000..873a763
+--- /dev/null
++++ b/tests/coverage_stats.py
+@@ -0,0 +1,38 @@
++#!/usr/bin/env python3
++"""How varied are the fuzzer's cases?  Counts reference outcomes per generated input."""
++import collections
++import os
++import random
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz
++
++mode = sys.argv[1] if len(sys.argv) > 1 else "snap"
++count = int(sys.argv[2]) if len(sys.argv) > 2 else 150
++stats = collections.Counter()
++for index in range(count):
++    rng = random.Random(77_000_003 + index)
++    with tempfile.TemporaryDirectory() as tmp:
++        if mode == "snap":
++            fuzz.prepare(tmp, {"f.snap": fuzz.gen_snapshot(rng)})
++            for probe in rng.sample(fuzz.PROBES, 6):
++                code, out, err = fuzz.run(fuzz.REF, ("LOAD f.snap\n" + probe + "\n").encode(), tmp)
++                if code:
++                    stats["crash"] += 1
++                else:
++                    stats["load " + out.split(b"\n", 1)[0].decode()] += 1
++                    for line in out.split(b"\n")[1:]:
++                        if b"." in line or b"inf" in line or b"nan" in line or len(line) > 40:
++                            stats["float/big answers"] += 1
++        else:
++            fuzz.prepare(tmp, {"pre.snap": b'{"clock": 5, "keys": [["a", "1", null]]}', "bad.snap": b"x", "empty.snap": b""})
++            code, out, err = fuzz.run(fuzz.REF, fuzz.gen_script(rng), tmp)
++            if code:
++                stats["crash"] += 1
++            for line in out.split(b"\n"):
++                stats[line.decode("utf-8", "replace")[:24] if line.startswith((b"ERR", b"OK", b"(nil)")) else
++                      line.decode("utf-8", "replace").split(" ")[0][:10]] += 1
++for name, number in stats.most_common(45):
++    print(number, repr(name))
+diff --git a/tests/edge.py b/tests/edge.py
+new file mode 100644
+index 0000000..2baffa4
+--- /dev/null
++++ b/tests/edge.py
+@@ -0,0 +1,209 @@
++#!/usr/bin/env python3
++"""Hand-picked corner cases, compared against the reference (see fuzz.compare)."""
++import os
++import subprocess
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz
++
++
++def snap(clock: str, *entries: str) -> bytes:
++    return ('{"clock": %s, "keys": [%s]}' % (clock, ", ".join(entries))).encode()
++
++
++def nest(depth: int, inner: str = "", opener: str = "[", closer: str = "]") -> str:
++    return opener * depth + inner + closer * depth
++
++
++def dnest(depth: int, inner: str) -> str:
++    return '{"a": ' * depth + inner + "}" * depth
++
++
++CASES: list[tuple[str, dict[str, bytes], list[bytes]]] = []
++
++
++def add(label: str, files: dict[str, bytes], *steps: bytes | str) -> None:
++    CASES.append((label, files, [s.encode() if isinstance(s, str) else s for s in steps]))
++
++
++# --- input framing
++add("empty input", {}, b"")
++add("only newline", {}, b"\n")
++add("no final newline", {}, b"SET a 1\nGET a")
++add("blank lines", {}, b"\n\n  \nSET a 1\n\n\nGET a\n\n")
++add("crlf", {}, b"SET a 1\r\nGET a\r\nGET a\n")
++add("nul bytes", {}, b"SET a\x00b v\x00w\nGET a\x00b\nKEYS a?b\nKEYS *\x00*\nGET a\n\x00\n")
++add("bad utf8", {}, b"SET a 1\nSAVE s.snap\nGET \xff\n")
++add("bad utf8 truncated", {}, b"SET a \xe2\x82")
++add("utf8 surrogate", {}, b"SET a \xed\xa0\x80\n")
++add("utf8 overlong", {}, b"SET a \xc0\xaf\n")
++add("utf8 too big", {}, b"SET a \xf4\x90\x80\x80\n")
++add("utf8 max", {}, "SET a \U0010ffff\nGET a\nKEYS ?\nSET \U0010ffff \ud7ff\nKEYS ?\n")
++add("bom", {}, b"\xef\xbb\xbfSET a 1\nGET a\n")
++
++# --- integers
++for text in ["9" * 4300, "9" * 4301, "-" + "9" * 4300, "-" + "9" * 4301, "0" * 4301, "1" + "a" * 4400, "-",
++             "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809"]:
++    add(f"tick {text[:12]} {len(text)}", {}, f"SET a 1\nSAVE s.snap\nTICK {text}\nGET a\n")
++    add(f"incr delta {text[:12]} {len(text)}", {}, f"INCR a {text}\nGET a\nINCR a {text}\nGET a\n")
++    add(f"incr value {text[:12]} {len(text)}", {}, f"SET a {text}\nINCR a\nINCR a -1\nGET a\n")
++    add(f"ex {text[:12]} {len(text)}", {}, f"SET a 1 EX {text}\nTTL a\nEXPIRE a {text}\nTTL a\nTICK 1\nEXPIRE a {text}\n")
++add("incr edges", {}, "SET a 9223372036854775806\nINCR a\nINCR a\nGET a\nINCR a -9223372036854775808\n"
++    "INCR a -9223372036854775808\nINCR b -9223372036854775808\nINCR b -1\nINCR b 9223372036854775807\n"
++    "INCR b 9223372036854775807\nINCR b 2\nGET b\nINCR c 0\nGET c\n")
++add("clock edges", {}, "TICK 9223372036854775806\nSET a 1 EX 1\nSET b 1 EX 2\nTTL a\nTICK 1\nTTL a\nTICK 1\nTICK 0\n"
++    "EXPIRE a 1\nSET c 1\nEXPIRE c 1\nSAVE s.snap\nLOAD s.snap\nTICK 0\nKEYS *\n")
++
++# --- transactions
++add("nested tx", {}, "SET a 1\nBEGIN\nSET a 2\nBEGIN\nSET a 3\nSET b 1 EX 5\nDEL a\nCOMMIT\nGET a\nTTL b\nROLLBACK\n"
++    "GET a\nGET b\nROLLBACK\nCOMMIT\nBEGIN\nBEGIN\nSET c 1\nROLLBACK\nSET d 1\nCOMMIT\nKEYS *\nSAVE s.snap\n")
++add("tx expiry", {}, "SET a 1 EX 5\nBEGIN\nTICK 3\nSET a 2\nEXPIRE a 100\nROLLBACK\nTTL a\nTICK 2\nGET a\nBEGIN\nSET a 3\n"
++    "ROLLBACK\nGET a\nEXISTS a\nSAVE s.snap\n")
++add("tx expired restore", {}, "SET a 1 EX 2\nBEGIN\nDEL a\nTICK 5\nROLLBACK\nGET a\nKEYS *\nTTL a\nSET a 9\nBEGIN\nSET a 8 EX 1\n"
++    "TICK 1\nBEGIN\nSET a 7\nCOMMIT\nROLLBACK\nGET a\nSAVE s.snap\n")
++add("tx save load", {"p.snap": snap("4", '["z", "1", null]')}, "BEGIN\nSAVE s.snap\nLOAD p.snap\nLOAD nope\nSAVE no/dir\nCOMMIT\n"
++    "LOAD p.snap\nGET z\nTICK 0\n")
++add("deep tx", {}, "BEGIN\n" * 3000 + "SET a 1\n" + "COMMIT\n" * 2999 + "ROLLBACK\nGET a\nROLLBACK\n")
++add("open tx at end", {}, "SET a 1\nBEGIN\nSET a 2\nBEGIN\nDEL a\n")
++
++# --- files
++add("save errors", {}, "SET a 1\nSAVE dir\nSAVE .\nSAVE \"\"\nSAVE nodir/x\nSAVE dir/x\nLOAD dir\nLOAD .\nLOAD \"\"\n"
++    "LOAD nodir/x\nLOAD dir/x\nLOAD dir/x/y\nLOAD dir/nope\nSAVE dir/x/y\nSAVE " + "n" * 300 + "\nLOAD " + "n" * 300 + "\nGET a\n")
++add("save nul path", {}, b"SET a 1 EX 1\nTICK 1\nSAVE a\x00b\n")
++add("load nul path", {}, b"SET a 1\nLOAD a\x00b\nGET a\n")
++add("save overwrites", {"s.snap": b"x" * 5000}, "SET a 1\nSAVE s.snap\n", "LOAD s.snap\nKEYS *\n")
++add("save expired", {}, "SET a 1 EX 1\nSET b 2 EX 5\nSET c 3\nTICK 1\nSAVE s.snap\n", "LOAD s.snap\nKEYS *\nTTL b\nTICK 0\n")
++add("roundtrip odd strings", {}, 'SET "a\\nb" "\\"q\\"\\\\"\nSET é 😀\nSET "" ""\n'.encode() + b"SET \x7f \x01\x1f\nSET t\tb \r\nSAVE s.snap\n",
++    "LOAD s.snap\nKEYS *\nGET é\nGET \"a\\nb\"\nGET \"\"\n")
++add("load keeps state on error", {"bad": b"{", "ok": snap("3", '["x", "y", 9]')},
++    "SET a 1\nTICK 2\nLOAD bad\nGET a\nTICK 0\nLOAD ok\nGET a\nTTL x\nLOAD bad\nTTL x\n")
++
++# --- snapshot parsing depth (json.load) and writing depth (json.dump)
++for depth in (9993, 9994, 9995, 9996):
++    add(f"load list depth {depth}", {"f": snap("0", '["k", %s, null]' % nest(depth))}, "LOAD f\nTTL k\n")
++    add(f"load dict depth {depth}", {"f": snap("0", '["k", %s, null]' % dnest(depth, "1"))}, "LOAD f\nTTL k\n")
++    add(f"load mixed depth {depth}", {"f": snap("0", '["k", %s, null]' % nest(depth // 2, dnest(depth - depth // 2, "[]")[:-0] if False else dnest(depth - depth // 2 - 1, "[]")))}, "LOAD f\nTTL k\n")
++add("load deep then syntax error", {"f": b"[" * 9997 + b"x"}, "LOAD f\nTICK 0\n")
++add("load too deep before syntax error", {"f": b"[" * 9998 + b"x"}, "LOAD f\nTICK 0\n")
++add("load top-level depth ok", {"f": b"[" * 9997 + b"]" * 9997}, "LOAD f\nTICK 0\n")
++add("load top-level too deep", {"f": b"[" * 9998 + b"]" * 9998}, "LOAD f\nTICK 0\n")
++for depth in (989, 990, 991, 992, 993):
++    for inner in ("", "1", "1.5", '"s"', "null, 2.5", "[], 1.5", '{"a": 1.5}', '{"a": 1, "b": 2.5}', "{}", '{"a": []}'):
++        add(f"save list depth {depth} {inner}", {"f": snap("0", '["j", "1", null]', '["k", %s, 7]' % nest(depth, inner), '["l", "2", null]')},
++            "LOAD f\nSAVE o\nTTL k\n", "LOAD o\nKEYS *\n")
++        add(f"save dict depth {depth} {inner}", {"f": snap("0", '["k", %s, null]' % dnest(depth, "[%s]" % inner))},
++            "LOAD f\nSAVE o\nTTL k\n", "LOAD o\nKEYS *\n")
++add("save deep but unwritable", {"f": snap("0", '["k", %s, null]' % nest(995))}, "LOAD f\nSAVE nodir/o\nSAVE o\n")
++add("deep value dropped", {"f": snap("0", '["k", %s, 3]' % nest(995))}, "LOAD f\nTICK 3\nSAVE o\n", "LOAD o\nKEYS *\n")
++add("deep value overwritten", {"f": snap("0", '["k", %s, 3]' % nest(995))}, "LOAD f\nEXPIRE k 9\nSET k 1\nSAVE o\n")
++add("deep value expire kept", {"f": snap("0", '["k", %s, 3]' % nest(995))}, "LOAD f\nEXPIRE k 9\nTTL k\nSAVE o\n")
++
++# --- odd snapshots: key identity, shapes, types
++add("numeric key identity", {"f": snap("0", '[1, "a", null]', '[1.0, "b", null]', '[true, "c", null]', '[0, "d", null]',
++                                       '[-0.0, "e", null]', '[false, "f", null]', '[NaN, "g", null]', '[NaN, "h", null]',
++                                       '[1e22, "i", null]', '[10000000000000000000000, "j", null]', '[null, "k", null]',
++                                       '[null, "l", null]', '[Infinity, "m", null]', '[Infinity, "n", null]', '[-Infinity, "o", null]',
++                                       '[2.5, "p", null]', '[2.5, "q", null]', '["1", "r", null]', '[9223372036854775808, "s", null]',
++                                       '[9223372036854775808.0, "t", null]', '[1e400, "u", null]', '[0.1, "v", null]',
++                                       '[1e-400, "w", null]', '["1", "x", 4]')},
++    "LOAD f\nSAVE o\nGET 1\nTTL 1\n", "LOAD o\nSAVE o2\nGET 1\n", "LOAD f\nKEYS *\n")
++add("odd keys expire away", {"f": snap("0", '[1, "a", 2]', '[null, "b", 2.5]', '["x", "y", null]')},
++    "LOAD f\nTICK 2\nSAVE o\n", "LOAD f\nTICK 3\nKEYS *\nSAVE o\n", "LOAD f\nKEYS x\n")
++add("string and dict items", {"f": b'{"clock": 2, "keys": ["abc", {"k": 1, "v": 2, "e": 3}, "x\\u00e9\\ud83d\\ude00"]}'},
++    "LOAD f\nSAVE o\nGET a\n", "LOAD f\nGET k\n", "LOAD f\nGET x\n", "LOAD f\nKEYS *\n", "LOAD f\nTTL a\n")
++add("keys as dict", {"f": b'{"clock": 2, "keys": {"abc": 1, "xyz": [], "abc": 3}}'}, "LOAD f\nSAVE o\nGET a\n", "LOAD f\nGET x\n")
++add("keys as dict bad", {"f": b'{"clock": 2, "keys": {"abc": 1, "xy": []}}'}, "LOAD f\nTICK 0\n")
++add("keys as empty string", {"f": b'{"clock": 2, "keys": ""}'}, "LOAD f\nTICK 0\nKEYS *\n")
++add("keys as string", {"f": b'{"clock": 2, "keys": "abc"}'}, "LOAD f\nTICK 0\n")
++add("unhashable key", {"f": snap("1", '[[], "a", null]')}, "LOAD f\nTICK 0\n")
++add("unhashable key 2", {"f": snap("1", '[{}, "a", null]')}, "LOAD f\nTICK 0\n")
++add("duplicate members", {"f": b'{"clock": 1, "keys": [], "clock": 9, "keys": [["a", "b", null], ["a", "c", 20], ["z", "1", null], ["a", "d", 30]]}'},
++    "LOAD f\nTICK 0\nGET a\nTTL a\nSAVE o\n")
++add("surrogate output", {"f": snap("0", '["a", "\\ud800", null]', '["\\udfff", "v", null]', '["p", "\\ud83d\\ude00", null]')},
++    "LOAD f\nSAVE o\nGET p\n", "LOAD f\nSAVE o2\nGET a\n", "LOAD f\nKEYS *\n", "LOAD f\nKEYS p\n", "LOAD o\nSAVE o3\nGET p\nKEYS ?\n",
++    "LOAD f\nKEYS ?\n", "LOAD f\nINCR a\nTTL a\nEXISTS a\n")
++add("bool clock", {"f": snap("true", '["a", "1", true]', '["b", "1", false]', '["c", "1", 2]')},
++    "LOAD f\nSAVE o\nTTL a\nTTL b\nTTL c\nEXPIRE c 5\nTTL c\nSAVE o2\nTICK 0\nSAVE o3\nTTL c\n", "LOAD o\nSAVE o4\nTICK 1\nTTL c\n")
++add("bool clock false", {"f": snap("false", '["a", "1", true]', '["b", "1", false]', '["c", "1", 0.5]')},
++    "LOAD f\nSAVE o\nTTL a\nTTL b\nTTL c\nINCR a\nSAVE o2\nTICK 1\nTTL a\nTTL c\n")
++add("bad expiry types", {"f": snap("0", '["a", "1", "5"]', '["b", "1", []]', '["c", "1", {}]', '["d", "1", null]')},
++    "LOAD f\nGET d\nSET a 2\nGET a\nBEGIN\nSET b 1\nROLLBACK\nGET d\n", "LOAD f\nGET a\n", "LOAD f\nKEYS d\n", "LOAD f\nSAVE o\n",
++    "LOAD f\nDEL d\nEXISTS b\n", "LOAD f\nBEGIN\nSET b 2\nSET c 3\nSET a 1\nCOMMIT\nKEYS *\nSAVE o\n",
++    "LOAD f\nBEGIN\nSET b 2\nSET c 3\nSET a 1\nROLLBACK\nGET d\nGET c\n")
++add("non-string values", {"f": snap("0", '["a", 5, null]', '["b", null, null]', '["c", [1, 2.50, "x"], 9]', '["d", {"k": 1e5}, null]')},
++    "LOAD f\nTTL a\nEXISTS a b c d\nEXPIRE a 4\nTTL a\nSAVE o\nDEL b\nKEYS *\n", "LOAD o\nSAVE o2\nGET a\n", "LOAD f\nINCR a\n",
++    "LOAD f\nINCR a x\nINCR c\n", "LOAD f\nGET b\n", "LOAD f\nSET a 1\nINCR a\nGET a\nGET d\n")
++big = "1" + "0" * 4299
++add("huge clock", {"f": snap(big, '["a", "1", %s]' % ("2" + "0" * 4299), '["b", "1", -%s]' % big, '["c", "1", 5]', '["d", "1", 2.5]')},
++    "LOAD f\nTICK 0\nSET x 1 EX 1\nEXPIRE a 1\nTTL a\nSAVE o\nTTL b\nTTL c\n", "LOAD f\nKEYS *\nTTL d\n")
++add("huge negative clock", {"f": snap("-" + big, '["a", "1", %s]' % big, '["b", "1", -%s]' % ("2" + "0" * 4299), '["c", "1", 5]',
++                                      '["d", "1", 2.5]', '["e", "1", -1e300]')},
++    "LOAD f\nTICK 0\nTICK 5\nSET x 1 EX 1\nTTL x\nEXPIRE c 1\nTTL c\nSAVE o\nKEYS *\nTTL b\nTTL c\n", "LOAD f\nTTL a\n",
++    "LOAD f\nTTL d\n", "LOAD f\nTTL e\n", "LOAD f\nTICK 9223372036854775807\nTICK 9223372036854775807\nSAVE o\n")
++add("negative clock", {"f": snap("-9223372036854775808", '["a", "1", 9223372036854775807]', '["b", "1", -9223372036854775808]',
++                                 '["c", "1", -9223372036854775807]', '["d", "1", 0.5]', '["e", "1", 9223372036854775808]')},
++    "LOAD f\nTTL a\nTTL b\nTTL c\nTTL d\nTTL e\nTICK 9223372036854775807\nTICK 9223372036854775807\nTICK 2\nTICK 0\nSAVE o\n")
++add("mid clock", {"f": snap("-10000000000000000000", '["a", "1", -9999999999999999999]', '["c", "1", 1e19]', '["d", "1", -1e19]',
++                            '["e", "1", -9999999999999999000.0]')},
++    "LOAD f\nTTL a\nTTL c\nTTL d\nTTL e\nSET n 1 EX 9223372036854775807\nTTL n\nTICK 9223372036854775807\nTICK 0\nTTL n\nSAVE o\n")
++floats = ['0.1', '2.5', '1e16', '9999999999999998.0', '1e22', '1.5e300', '5e-324', '0.0001', '0.00001', '123456789.125', '1e400',
++          'NaN', '-1e400', '-2.5', '4.000000000000001', '3.0', '7.999999999999999', '9007199254740993.0', '1e15', '1.2345e-7',
++          '0.30000000000000004', '2.2250738585072014e-308', '1.7976931348623157e308', '8.41e21', '5e-5', '123456.789e3', '1E5']
++for clock in ("0", "3", "8", "-7", "9007199254740993", "-9223372036854775808"):
++    entries = ['["k%d", "1", %s]' % (i, f) for i, f in enumerate(floats)]
++    add(f"float expiries clock {clock}", {"f": snap(clock, *entries)},
++        "LOAD f\n" + "".join(f"TTL k{i}\n" for i in range(len(floats))) + "KEYS *\nSAVE o\nTICK 1\nKEYS *\nINCR k1\nTTL k1\nSAVE o2\n")
++add("float keys and values", {"f": snap("0", *['[%s, [%s], null]' % (f, f) for f in floats])}, "LOAD f\nSAVE o\n", "LOAD o\nSAVE o2\n")
++add("json escapes", {"f": snap("0", '["a\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20ac\\ud83d\\ude00\\"\\\\", "\\u0000\\u001f\\u007f\\u0080\\uffff", null]')},
++    "LOAD f\nKEYS *\nSAVE o\n", "LOAD o\nKEYS *\nGET \"a/\\b\\f\"\n")
++add("json whitespace", {"f": b' \n\r\t{ "clock" \n:\t7 , "keys" : [ [ "a" , "b" , null ] , [ "c" ,"d", 9 ]\r\n] }\n \t'}, "LOAD f\nKEYS *\nTICK 0\n")
++for bad in [b'{"clock": 0, "keys": []}\x00', b'{"clock": 0, "keys": []}\x0c', b'\xa0{"clock": 0, "keys": []}', b'{"clock": 0, "keys": [["a", "b\x7f", null]]}',
++            b'{"clock": 0, "keys": [["a", "b\x1f", null]]}', b'{"clock": 0.0, "keys": []}', b'{"clock": "0", "keys": []}', b'{"clock": null, "keys": []}',
++            b'{"clock": 0, "keys": [["a", "b"]]}', b'{"clock": 0, "keys": [["a", "b", null, 1]]}', b'{"clock": 0, "keys": [5]}', b'{"clock": 0, "keys": [null]}',
++            b'{"clock": 0, "keys": [true]}', b'{"clock": 0, "keys": [1.5]}', b'{"clock": 0, "keys": 5}', b'{"clock": 0, "keys": true}', b'{"clock": 0, "keys": null}',
++            b'{"clock": 0, "keys": 1.5}', b'"clock"', b'["clock", "keys"]', b'true', b'{"Clock": 0, "keys": []}', b'{"clock": 0, "keys": [["a", "b", null]],}',
++            b'{"clock": 0, "keys": [["a", "b", null]] "x": 1}', b'{"clock": 0, "keys": [["a", "\\ud800\\udc00", null]]}', b'{"clock": 0, "keys": [["a", "\\uD83D\\uDE00\\uDE00\\uD83D", null]]}',
++            b'{"clock": 0, "keys": [["a", "\\ud83d\\u0041", null]]}', b'{"clock": 0, "keys": [["a", "\\ud83d\\", null]]}', b'{"clock": 0, "keys": [["a", "\\ud83d\\u", null]]}',
++            b'{"clock": 0, "keys": [["a", "\\ud83d\\ude0", null]]}', b'{"clock": 0, "keys": [["a", "\\u+123", null]]}', b'{"clock": 0, "keys": [["a", "x', b'{"clock": 0, "keys": [["a", "x\\',
++            b'{"clock": 0, "keys": [["a", "x\\u12', b'{"clock": 0, "keys": [["a", "\\ud83d\\ude', b'{"clock": 0, "keys": [["a", 1.5e, null]]}', b'{"clock": 0, "keys": [["a", 1.5e+, null]]}',
++            b'{"clock": 0, "keys": [["a", 1.e5, null]]}', b'{"clock": 0, "keys": [["a", 0123, null]]}', b'{"clock": 0, "keys": [["a", -, null]]}', b'{"clock": 0, "keys": [["a", -I, null]]}',
++            b'{"clock": 0, "keys": [["a", -NaN, null]]}', b'{"clock": 0, "keys": [["a", +Infinity, null]]}', b'{"clock": 0, "keys": [["a", nan, null]]}', b'{"clock": 0, "keys": [["a", TRUE, null]]}',
++            b'{"clock": 0, "keys": [["a", 1e5, 1E-2]]}', b'{"clock": 0, "keys": [["a", 0e0, 0E+0]]}', b'{"clock": 0, "keys": [["a", -0e-0, -0]]}', b'{"clock": -0, "keys": [["a", "1", -0]]}',
++            b'-', b'-1', b'0', b'{', b'[', b'{"clock"', b'{"clock":', b'{"clock": 0,', b'n', b'nul', b'N', b'I', b'-Infinit', b'1e', b'1.', b'"',
++            b'{"clock": 0, "keys": [["a", ' + b"9" * 4301 + b', null]]}', b'{"clock": 0, "keys": [["a", -' + b"9" * 4301 + b', null]]}',
++            b'{"clock": 0, "keys": [["a", ' + b"9" * 4301 + b'.0, null]]}', b'{"clock": 0, "keys": [["a", ' + b"9" * 4301 + b'e1, null]]}', b'{"other": ' + b"9" * 4301 + b', "clock": 0, "keys": []}']:
++    add(f"snapshot text {bad[:60]!r}", {"f": bad}, "SET q 1\nLOAD f\nTICK 0\nKEYS *\nTTL a\nSAVE o\n")
++
++# --- glob
++add("glob basics", {}, 'SET abc 1\nSET a*c 1\nSET a?c 1\nSET "a\\\\c" 1\nSET a[c 1\nSET "a\\nc" 1\nSET ac 1\nSET "" 1\nSET é 1\nSET 😀 1\nSET e\u0301 1\n'
++    'KEYS a\\*c\nKEYS a\\?c\nKEYS "a\\\\\\\\c"\nKEYS a?c\nKEYS a*c\nKEYS a[c\nKEYS a[*\nKEYS "a\\\\"\nKEYS "a\\\\c"\nKEYS "\\\\"\nKEYS ""\nKEYS ?\nKEYS ??\n'
++    'KEYS *\nKEYS **\nKEYS *?*\nKEYS ?*?\nKEYS "\\\\é"\nKEYS "\\\\😀"\nKEYS a.c\nKEYS a.*\nKEYS "*\\\\"\nKEYS "*\\\\c"\nKEYS "\\\\a\\\\b\\\\c"\n')
++# (kept mild: the reference's regex goes exponential on many stars against a long key)
++add("glob backtracking", {}, "SET " + "a" * 300 + " 1\nSET " + "a" * 299 + "b 1\nKEYS *a*a*b\nKEYS " + "a*" * 3 + "\nKEYS *" + "?" * 299 + "b\nKEYS *a*a*c\nKEYS a*a*a*a\n")
++add("sort order", {}, "SET b 1\nSET a 1\nSET ab 1\nSET B 1\nSET é 1\nSET z 1\nSET 😀 1\nSET \uffff 1\nSET \ue000 1\nSET 10 1\nSET 9 1\nSET \"\" 1\nSET \"a b\" 1\nSET a\x00 1\nKEYS *\n")
++
++# --- misc protocol
++add("usage ignored stdin", {}, "SET a 1\n")
++add("many keys", {}, "".join(f"SET key{i} {i} EX {i % 7 + 1}\n" for i in range(3000)) + "TICK 3\nKEYS *1\nDEL " + " ".join(f"key{i}" for i in range(0, 3000, 3))
++    + "\nEXISTS " + " ".join(f"key{i}" for i in range(3000)) + "\nSAVE s.snap\n", "LOAD s.snap\nKEYS key2?\nTICK 4\nKEYS *\n")
++
++
++def main() -> None:
++    failures = 0
++    only = sys.argv[1] if len(sys.argv) > 1 else ""
++    for label, files, steps in CASES:
++        if only not in label:
++            continue
++        try:
++            if not fuzz.compare(files, steps, label):
++                failures += 1
++        except subprocess.TimeoutExpired as error:
++            failures += 1
++            print(f"TIMEOUT {label}: {error.cmd[-1]}", flush=True)
++    print(f"edge: {len(CASES)} cases, {failures} mismatches")
++    sys.exit(1 if failures else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/float_repr.py b/tests/float_repr.py
+new file mode 100644
+index 0000000..ee1a63d
+--- /dev/null
++++ b/tests/float_repr.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""Float expiries (only possible in hand-made snapshots) must print exactly like Python's repr.
++
++Powers of two are the risky values for shortest-round-trip printing, so all of them are
++tried, plus their neighbours and a batch of random doubles.
++"""
++import math
++import os
++import random
++import struct
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz
++
++rng = random.Random(9)
++values = []
++for exponent in range(-1074, 1024):
++    power = math.ldexp(1.0, exponent)
++    values += [power, math.nextafter(power, math.inf), math.nextafter(power, 0.0), -power]
++for _ in range(6000):
++    value = struct.unpack("<d", rng.randbytes(8))[0]
++    if math.isfinite(value):
++        values.append(value)
++values += [float(f"{rng.randrange(1, 10**rng.randrange(1, 18))}e{rng.randrange(-30, 30)}") for _ in range(3000)]
++
++failures = 0
++for start in range(0, len(values), 2000):
++    chunk = values[start:start + 2000]
++    entries = ", ".join('["k%d", "v", %r]' % (i, v) for i, v in enumerate(chunk))
++    snapshot = ('{"clock": 0, "keys": [%s]}' % entries).encode()
++    script = "LOAD f\n" + "".join(f"TTL k{i}\n" for i in range(len(chunk))) + "SAVE o\n"
++    if not fuzz.compare({"f": snapshot}, [script.encode()], f"float repr chunk {start}"):
++        failures += 1
++print(f"float repr: {len(values)} values, {failures} mismatching chunks")
++sys.exit(1 if failures else 0)
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+new file mode 100644
+index 0000000..f195ac1
+--- /dev/null
++++ b/tests/fuzz.py
+@@ -0,0 +1,335 @@
++#!/usr/bin/env python3
++"""Differential fuzzer: reference/main.py versus build/stash.
++
++Usage: fuzz.py [mode] [iterations] [seed]
++  mode "proto" (default): random command scripts, several runs sharing a directory
++  mode "snap":            hand-made / mutated snapshot files followed by probing commands
++
++Compared per run: stdout, exit code, whether stderr is empty, the first stderr line,
++and the bytes of every file left in the working directory.
++"""
++import json
++import os
++import pathlib
++import random
++import shutil
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parent.parent
++REF = [sys.executable, str(ROOT / "reference" / "main.py")]
++NEW = [os.environ.get("STASH_BIN") or str(ROOT / "build" / "stash")]
++
++KEYS = ["a", "b", "c", "k1", "k2", "user:1", "user:2", "user:10", "", "A", "ключ", "键", "a b", "x\\y",
++        'q"t', "new\nline", "*", "?", "[a]", "a*", "😀", "tab\there", "\r", "é", "e\u0301", "\x00", "\x7f",
++        "\ufeff", "\U0010ffff", "\ud7ff", "\ue000"]
++VALUES = ["1", "0", "-1", "41", "007", "-0", "+5", "1_000", " 5", "5 ", "", "hello", "hello world",
++          "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809",
++          "9223372036854775806", "12345678901234567890123", "naïve", 'say "hi"', "C:\\temp", "a\nb", "١٢٣",
++          "１２", "1e3", "0x10", "1.0", "--1", "-", "00", "10", "100", "\x00", "5\x00", "4611686018427387904"]
++INTS = ["0", "1", "2", "3", "5", "10", "100", "-1", "-5", "007", "-0", "+1", "abc", "", "1.5",
++        "9223372036854775807", "9223372036854775806", "9223372036854775808", "-9223372036854775808",
++        "-9223372036854775809", "4611686018427387904", "99999999999999999999", "1 ", "١", "0x1", "1e2",
++        "9" * 4300, "9" * 4301, "-" + "9" * 4301]
++PATTERNS = ["*", "?", "??", "a*", "*a", "*:*", "user:?", "user:*", "\\*", "\\?", "\\", "a\\", "\\a", "[a]",
++            "[ab]", "", "*\n*", "?*?", "**", "*\\\\*", "k?", "*1", "*é*", "?\u0301", "😀", "*😀*", "a?b",
++            "*b*", "\\\\", "*\\", ".", ".*", "a.c", "(a)", "a|b", "^a", "a$", "{", "+", "*\x00*", "\\\x00"]
++FILES = ["s1.snap", "s2.snap", "dir/s.snap", "nodir/s.snap", "", ".", "dir", "bad.snap", "pre.snap",
++         "s 1.snap", "ünï.snap", "empty.snap", "s1.snap/x", "x\x00y", "a" * 300]
++CMDS = ["SET", "GET", "DEL", "EXISTS", "INCR", "EXPIRE", "TTL", "TICK", "KEYS", "BEGIN", "COMMIT",
++        "ROLLBACK", "SAVE", "LOAD"]
++
++
++def quote(text: str) -> str:
++    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
++
++
++def tok(rng: random.Random, text: str) -> str:
++    bare_ok = text != "" and not any(ch in text for ch in ' "\n')
++    if bare_ok and rng.random() < 0.8:
++        return text
++    return quote(text)
++
++
++def case_mix(rng: random.Random, word: str) -> str:
++    roll = rng.random()
++    if roll < 0.6:
++        return word
++    if roll < 0.8:
++        return word.lower()
++    return "".join(ch.lower() if rng.random() < 0.5 else ch for ch in word)
++
++
++def gen_command(rng: random.Random) -> str:
++    roll = rng.random()
++    key = lambda: tok(rng, rng.choice(KEYS[:8] if rng.random() < 0.7 else KEYS))
++    val = lambda: tok(rng, rng.choice(VALUES))
++    num = lambda: tok(rng, rng.choice(INTS[:12] if rng.random() < 0.8 else
++                                      (INTS if rng.random() < 0.02 else INTS[:-2])))
++    sep = lambda: " " * rng.choice([1, 1, 1, 1, 2, 3])
++    if roll < 0.04:  # malformed lines
++        return rng.choice([
++            'SET a "unclosed', 'SET a "bad\\q"', 'SET a "x"y', 'SET a b"c', 'GET "a"b', '"GET" a', '"get" "a"',
++            "", "   ", "\t", "GET\ta", "PING", "set", "GET a b", "SET a", "SET a b c", "SET a b EX", "SET a b XX 5",
++            "SET a b ex 5", "SET a b eX 5", "SET a b EX 0", "SET a b EX -1", "SET a b EX x", "SET a b EX 5 6",
++            "ＧＥＴ a", "gEt a", "GET\r", "GET a\r", "BEGIN x", "COMMIT x", "ROLLBACK 1", "DEL", "EXISTS", "INCR",
++            "INCR a 1 2", "EXPIRE a", "TTL", "TICK", "KEYS", "KEYS a b", "SAVE", "LOAD", "SAVE a b", 'SET a "\\',
++            'SET a "\\"', 'SET "" ""', '""', '"" a', "ſet a b", "SET a b İX 5", "set a b ex 9223372036854775807",
++            'SET a "tab\\t"', 'SET "a"" b"', 'SET a "\\n\\\\\\""', " GET a ", "GET  a", 'GET"a"', 'KEYS "*',
++            "SET a b EX 5 ", "SET a b  EX  5", "TICK 9223372036854775807", "TICK -0", "TICK 00",
++            "INCR a 9223372036854775807", "INCR a -9223372036854775808", "EXPIRE a 9223372036854775807",
++        ])
++    name = rng.choice(CMDS + ["BEGIN", "BEGIN"]) if rng.random() < 0.5 else rng.choice(
++        ["SET", "GET", "INCR", "EXPIRE", "TTL", "TICK", "KEYS", "DEL", "EXISTS"])
++    word = case_mix(rng, name)
++    if name == "SET":
++        line = [word, key(), val()]
++        if rng.random() < 0.35:
++            line += [case_mix(rng, "EX") if rng.random() < 0.95 else rng.choice(["XX", "E", "EXX", "ĒX"]), num()]
++    elif name in ("GET", "TTL"):
++        line = [word, key()]
++    elif name in ("DEL", "EXISTS"):
++        line = [word] + [key() for _ in range(rng.choice([1, 1, 2, 3]))]
++    elif name == "INCR":
++        line = [word, key()] + ([num()] if rng.random() < 0.5 else [])
++    elif name == "EXPIRE":
++        line = [word, key(), num()]
++    elif name == "TICK":
++        line = [word, num()]
++    elif name == "KEYS":
++        line = [word, tok(rng, rng.choice(PATTERNS))]
++    elif name in ("SAVE", "LOAD"):
++        line = [word, tok(rng, rng.choice(FILES[:3] if rng.random() < 0.6 else
++                                          (FILES if rng.random() < 0.03 else FILES[:-2] + FILES[-1:])))]
++    else:
++        line = [word]
++    if rng.random() < 0.03:
++        line.append(key())
++    if rng.random() < 0.03 and len(line) > 1:
++        line.pop()
++    text = line[0]
++    for part in line[1:]:
++        text += sep() + part
++    if rng.random() < 0.05:
++        text = " " * rng.randint(1, 3) + text
++    if rng.random() < 0.05:
++        text += " " * rng.randint(1, 3)
++    return text
++
++
++def gen_script(rng: random.Random) -> bytes:
++    lines = [gen_command(rng) for _ in range(rng.randint(1, 60))]
++    text = "\n".join(lines)
++    if rng.random() < 0.9:
++        text += "\n"
++    data = text.encode("utf-8", "surrogatepass")
++    if rng.random() < 0.004:
++        cut = rng.randrange(len(data) + 1)
++        data = data[:cut] + rng.choice([b"\xff", b"\xc3", b"\xed\xa0\x80", b"\xc0\x80", b"\xf4\x90\x80\x80"]) + data[cut:]
++    return data
++
++
++# --- snapshot generation -----------------------------------------------------------------------
++
++SCALARS = ['null', 'true', 'false', '0', '1', '-1', '5', '7', '-0', '1.0', '0.0', '-0.0', '2.5', '1e2', '1E+2',
++           '1e-5', '1e16', '1e22', '123456789012345678', '0.1', '1e400', '-1e400', 'NaN', 'Infinity', '-Infinity',
++           '9223372036854775807', '9223372036854775808', '-9223372036854775808', '-9223372036854775809',
++           '18446744073709551616', '1e19', '9223372036854775808.0', '"x"', '"abc"', '""', '"5"', '"a\\nb"',
++           '"\\u00e9"', '"\\ud83d\\ude00"', '"\\ud800"', '"\\udc00x"', '"é"', '"\\/"', '"\\b\\f\\r\\t"',
++           '"\\u0000"', '"\\u007f"', '5e-324', '1.7976931348623157e308', '4.9e-324', '0.30000000000000004',
++           '100.0', '1234567890123456.0', '12345678901234567.0', '0.0001', '0.00001', '-2.5e-7', '3.0e10',
++           "9" * 400, "-" + "9" * 400, '1.5e300', "9" * 4300, "-" + "9" * 4300, "9" * 4301, "1" + "0" * 308, "1" + "0" * 309]
++
++
++def gen_json(rng: random.Random, depth: int = 0) -> str:
++    roll = rng.random()
++    if depth > 3 or roll < 0.6:
++        return rng.choice(SCALARS[:60] if rng.random() < 0.97 else SCALARS)
++    if roll < 0.8:
++        return "[" + ", ".join(gen_json(rng, depth + 1) for _ in range(rng.randint(0, 4))) + "]"
++    items = []
++    for _ in range(rng.randint(0, 4)):
++        items.append(rng.choice(['"a"', '"b"', '"abc"', '"clock"', '"keys"', '"\\u00e9"', '""']) + ": "
++                     + gen_json(rng, depth + 1))
++    return "{" + ", ".join(items) + "}"
++
++
++def gen_entry(rng: random.Random) -> str:
++    roll = rng.random()
++    key = rng.choice(['"a"', '"b"', '"c"', '"k1"', '"user:1"']) if rng.random() < 0.7 else gen_json(rng, 2)
++    value = rng.choice(['"1"', '"v"', '"41"', '"hello"']) if rng.random() < 0.6 else gen_json(rng, 2)
++    expiry = rng.choice(['null', '5', '10', '100', '0', '1']) if rng.random() < 0.6 else gen_json(rng, 3)
++    if roll < 0.85:
++        return f"[{key}, {value}, {expiry}]"
++    if roll < 0.9:
++        return rng.choice(['"abc"', '"ab"', '"abcd"', '"a\\u00e9\\ud83d\\ude00"', '"\\ud800\\ud800\\ud800"', '""'])
++    if roll < 0.95:
++        return rng.choice(['{"a": 1, "b": 2, "c": 3}', '{"a": 1, "b": 2}', '{"a": 1, "a": 2, "b": 3, "c": 4}', '{}'])
++    return gen_json(rng, 1)
++
++
++NUMS = ['0', '1', '2', '3', '5', '7', '10', '100', '-1', '-5', 'true', 'false', 'null', 'null', '2.5', '0.5', '7.0',
++        '-0.0', '1e2', '1e16', '1e22', '1.5e300', '1e400', '-1e400', 'NaN', 'Infinity', '-Infinity', '0.1',
++        '9223372036854775807', '9223372036854775808', '-9223372036854775808', '-9223372036854775809',
++        '9223372036854775806', '9007199254740993', '9223372036854775808.0', '18446744073709551616',
++        '123456789012345678901234567890', '-123456789012345678901234567890', '5e-324', '6.02e23', '-2.5e-7',
++        '0.30000000000000004', '1234567890123456.0', '12345678901234567.0', '0.0001', '0.00001', '4.35', '99.99',
++        '1' + '0' * 308, '1' + '0' * 309, '-1' + '0' * 400, '9' * 4300, '-' + '9' * 4300, '1' + '0' * 4299,
++        '4611686018427387904.0', '1e18', '1e19', '-1e19', '3.0', '6.5', '10.0', '1.7976931348623157e308']
++INT_CLOCKS = [n for n in NUMS if not any(ch in n for ch in '.eNI') and n != 'null']
++ODD_VALUES = ['[1, 2.0, {"a": NaN, "b": [true, null, "\\u00e9\\ud83d\\ude00\\u007f"]}]', '{}', '[]',
++              '{"x": 1.0, "x": 2, "y": [1e22, -0.0, 1e-7]}', '"\\ud800"', '"\\u00e9\\n\\"q\\\\"']
++
++
++def gen_numeric_snapshot(rng: random.Random) -> bytes:
++    clock = rng.choice(INT_CLOCKS[:10] if rng.random() < 0.6 else INT_CLOCKS)
++    entries = []
++    for name in rng.sample(['"a"', '"b"', '"c"', '"k1"', '"user:1"'], rng.randint(1, 5)):
++        value = rng.choice(['"1"', '"v"', '"41"', '"-7"', '"9223372036854775807"'])
++        if rng.random() < 0.1:
++            value = rng.choice(NUMS + ODD_VALUES)
++        if rng.random() < 0.08:
++            name = rng.choice(NUMS + ['"\\udfff"', '"a\\u0000b"'])
++        entries.append(f"[{name}, {value}, {rng.choice(NUMS)}]")
++    return ('{"clock": %s, "keys": [%s]}' % (clock, ", ".join(entries))).encode()
++
++
++def gen_snapshot(rng: random.Random) -> bytes:
++    if rng.random() < 0.6:
++        return gen_numeric_snapshot(rng)
++    roll = rng.random()
++    clock = rng.choice(['0', '3', '7', '10']) if rng.random() < 0.7 else gen_json(rng, 3)
++    if rng.random() < 0.9:
++        keys = "[" + ", ".join(gen_entry(rng) for _ in range(rng.randint(0, 5))) + "]"
++    else:
++        keys = rng.choice(['""', '"abc"', '{}', '{"abc": 1}', '{"abc": 1, "xyz": 2, "ab": 3}', 'null', '5',
++                           '[[]]', '[null]', '["abc", "xyz"]'])
++    if roll < 0.8:
++        text = '{"clock": %s, "keys": %s}' % (clock, keys)
++    elif roll < 0.85:
++        text = '{"keys": %s, "clock": %s, "clock": %s}' % (keys, clock, rng.choice(['1', '2', 'null']))
++    elif roll < 0.9:
++        text = rng.choice(['{"clock": %s}' % clock, '{"keys": %s}' % keys, '[]', '{}', '"clock"', '5', 'null',
++                           '[%s, %s]' % (clock, keys), '', ' ', '{"clock": 0, "keys": []} x', '\ufeff{"clock": 0, "keys": []}',
++                           ' \t\r\n{"clock": 0, "keys": []}\n\n', '{"clock":0,"keys":[]}', "{'clock': 0, 'keys': []}",
++                           '{"clock": 0, "keys": [],}', '{"clock": 0, "keys": [["a", "b", null],]}',
++                           '{"clock": 01, "keys": []}', '{"clock": 1., "keys": []}', '{"clock": .5, "keys": []}',
++                           '{"clock": 1e, "keys": []}', '{"clock": +1, "keys": []}', '{"clock": - 1, "keys": []}',
++                           '{"clock": 0, "keys": [["a", "b\tc", null]]}', '{"clock": 0, "keys": [["a", "\\x41", null]]}',
++                           '{"clock": 0, "keys": [["a", "\\u12g4", null]]}', '{"clock": 0, "keys": [["a", "\\ud800\\u12", null]]}',
++                           '{"clock": 0, "keys": [["a", "\\ud800\\ug000", null]]}', '{"clock": 0, "keys": [["a", nul, null]]}',
++                           '{"clock": 0, "keys": [["a", -Infinit, null]]}', '{"clock": 0, "keys": [["a", -, null]]}',
++                           '{"clock": 0 "keys": []}', '{"clock" 0, "keys": []}', '{clock: 0, "keys": []}',
++                           '{"clock": 0, "keys": [["a", "b", null]', '{"clock": 0, "keys": [["a", "b", null]]',
++                           '{"clock": 0, "keys": [["a", "b" null]]}', '{"clock": 1E5, "keys": []}', '{"clock": true, "keys": []}',
++                           '{"clock": -0, "keys": []}', '{"clock": 0, "keys": [["a", "b", 1e5]]}'])
++    else:
++        text = '{"clock": %s, "keys": %s}' % (clock, keys)
++        chars = list(text)
++        for _ in range(rng.randint(1, 3)):
++            pos = rng.randrange(len(chars) + 1)
++            action = rng.random()
++            if action < 0.4 and chars:
++                del chars[min(pos, len(chars) - 1)]
++            elif action < 0.8:
++                chars.insert(pos, rng.choice(list('{}[],:" \\u0123456789eE.-+ntfNI\n\t\x00é')))
++            elif chars:
++                chars[min(pos, len(chars) - 1)] = rng.choice(list('{}[],:" \\0123456789eE.-'))
++        text = "".join(chars)
++    data = text.encode("utf-8")
++    if rng.random() < 0.02:
++        data += rng.choice([b"\xff", b"\xc3", b"\xed\xa0\x80"])
++    if rng.random() < 0.02:
++        data = data.replace(b"\n", b"\r\n").replace(b" ", b"\r", 1)
++    return data
++
++
++PROBES = [
++    "GET a", "TTL a", "KEYS *", "INCR a", "INCR a x", "EXPIRE a 5", "EXPIRE a 5\nTTL a\nGET a", "DEL a b c", "EXISTS a b c k1",
++    "TICK 0", "TICK 5", "TICK 5\nTTL a\nTTL b", "SAVE out.snap", "SAVE out.snap\nLOAD out.snap\nSAVE out2.snap",
++    "TTL b", "TTL c", "GET b", "GET c", "KEYS a", "SET a 1\nGET a\nTTL a", "SET a 1 EX 5\nTTL a", "TICK 100\nKEYS *",
++    "TICK 9223372036854775807", "BEGIN\nSET a 1\nDEL b\nROLLBACK\nSAVE out.snap", "BEGIN\nEXPIRE a 3\nINCR b\nCOMMIT\nSAVE out.snap",
++    "TTL a\nTTL b\nTTL c\nTTL k1\nTTL user:1", "EXISTS a\nEXISTS b\nEXISTS c", "TICK 6\nSAVE out.snap", "INCR b 5\nSAVE out.snap",
++    "TICK 1\nSAVE out.snap\nTICK 0", "DEL a\nKEYS *", "TICK 10\nEXISTS a b c k1 user:1\nSAVE out.snap",
++    "SET z 1 EX 3\nTTL z\nEXPIRE b 2\nTTL b\nSAVE out.snap", "GET k1", "GET user:1", "TICK 4\nGET a\nGET b\nGET c",
++]
++
++
++def run(cmd: list[str], stdin: bytes, cwd: str):
++    proc = subprocess.run(cmd, input=stdin, capture_output=True, cwd=cwd, timeout=60)
++    first = proc.stderr.split(b"\n", 1)[0]
++    return proc.returncode, proc.stdout, first
++
++
++def tree(path: str) -> dict:
++    found = {}
++    for base, dirs, files in os.walk(path):
++        for name in files:
++            full = os.path.join(base, name)
++            found[os.path.relpath(full, path)] = pathlib.Path(full).read_bytes()
++        for name in dirs:
++            found[os.path.relpath(os.path.join(base, name), path) + "/"] = b""
++    return found
++
++
++def prepare(path: str, files: dict[str, bytes]) -> None:
++    os.mkdir(os.path.join(path, "dir"))
++    for name, content in files.items():
++        pathlib.Path(path, name).write_bytes(content)
++
++
++def compare(files: dict[str, bytes], steps: list[bytes], label: str) -> bool:
++    with tempfile.TemporaryDirectory() as ref_dir, tempfile.TemporaryDirectory() as new_dir:
++        prepare(ref_dir, files)
++        prepare(new_dir, files)
++        for number, stdin in enumerate(steps):
++            want = run(REF, stdin, ref_dir)
++            got = run(NEW, stdin, new_dir)
++            same = want[:2] == got[:2] and (want[2] == got[2] or (
++                want[2].startswith(b"Traceback") and got[2].startswith(b"Traceback")))
++            want_tree, got_tree = tree(ref_dir), tree(new_dir)
++            if not same or want_tree != got_tree:
++                dump = pathlib.Path(tempfile.mkdtemp(prefix="stash-fail-", dir=os.environ.get("TMPDIR")))
++                for name, content in files.items():
++                    (dump / name).write_bytes(content)
++                for index, data in enumerate(steps):
++                    (dump / f"stdin{index}").write_bytes(data)
++                print(f"MISMATCH {label} step {number}; inputs kept in {dump}", flush=True)
++                print("  want:", want[0], want[1][:400], want[2][:200])
++                print("  got: ", got[0], got[1][:400], got[2][:200])
++                if want_tree != got_tree:
++                    for name in sorted(set(want_tree) | set(got_tree)):
++                        if want_tree.get(name) != got_tree.get(name):
++                            print("  file", name, (want_tree.get(name) or b"<none>")[:300], "!=",
++                                  (got_tree.get(name) or b"<none>")[:300])
++                return False
++    return True
++
++
++def main() -> None:
++    mode = sys.argv[1] if len(sys.argv) > 1 else "proto"
++    count = int(sys.argv[2]) if len(sys.argv) > 2 else 300
++    seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
++    failures = 0
++    for index in range(count):
++        rng = random.Random(seed * 1_000_003 + index)
++        if mode == "proto":
++            files = {"bad.snap": rng.choice([b"garbage", b"", b"{}", b"[]", b'{"clock": 0}', b"\xff\xfe", b"null"]),
++                     "empty.snap": b"",
++                     "pre.snap": b'{"clock": 5, "keys": [["a", "1", null], ["b", "x", 9], ["old", "y", 3]]}'}
++            steps = [gen_script(rng) for _ in range(rng.randint(1, 3))]
++        else:
++            files = {"f.snap": gen_snapshot(rng)}
++            probes = rng.sample(PROBES, 6)
++            steps = [("LOAD f.snap\n" + probe + "\n").encode() for probe in probes]
++        if not compare(files, steps, f"{mode} seed={seed} index={index}"):
++            failures += 1
++            if failures >= 5:
++                break
++    print(f"{mode}: {count} cases, {failures} mismatches")
++    sys.exit(1 if failures else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/fuzz_all.sh b/tests/fuzz_all.sh
+new file mode 100644
+index 0000000..a0e3dd3
+--- /dev/null
++++ b/tests/fuzz_all.sh
+@@ -0,0 +1,13 @@
++#!/bin/sh
++# Runs several fuzz batches in parallel: fuzz_all.sh [proto-count] [snap-count] [seed-base]
++cd "$(dirname "$0")/.." || exit 1
++proto=${1:-1500}
++snap=${2:-700}
++base=${3:-10}
++logs=$(mktemp -d)
++for i in 1 2 3 4; do
++    python3 tests/fuzz.py proto "$proto" $((base + i)) > "$logs/proto_$i.log" 2>&1 &
++    python3 tests/fuzz.py snap "$snap" $((base + 10 + i)) > "$logs/snap_$i.log" 2>&1 &
++done
++wait
++tail -n 12 "$logs"/*.log
+diff --git a/tests/probe_depth.py b/tests/probe_depth.py
+new file mode 100644
+index 0000000..a951d11
+--- /dev/null
++++ b/tests/probe_depth.py
+@@ -0,0 +1,34 @@
++"""Where does the reference crash (RecursionError) instead of answering, near the nesting limit?
++
++Usage: probe_depth.py [command]   (default: the reference; pass build/stash to see the port)
++"""
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
++CMD = [os.path.abspath(sys.argv[1])] if len(sys.argv) > 1 else [sys.executable, os.path.join(ROOT, "reference", "main.py")]
++# name -> (text after the opening brackets, close the brackets afterwards?)
++TAILS = {
++    "x": (b"x", False), "eof": (b"", False), "1 x": (b"1 x", False), "1,": (b"1,", False), '"abc': (b'"abc', False),
++    '"\\q"': (b'"\\q"', False), "raw tab": (b'"a\tb"', False), "-": (b"-", False), "{": (b"{", False), '{"a"': (b'{"a"', False),
++    '{"a":': (b'{"a":', False), '{"a":1 x': (b'{"a":1 x', False), "[": (b"[", False), "big": (b"9" * 4301, False),
++    "]x": (b"]x", False), "[]x": (b"[]x", False), '{"a":[': (b'{"a":[', False), '{"a":{': (b'{"a":{', False),
++    "ok empty": (b"", True), "ok 1": (b"1", True), "ok 1.5": (b"1.5", True), 'ok "s"': (b'"s"', True), "ok NaN": (b"NaN", True),
++    "ok Infinity": (b"Infinity", True), "ok -Infinity": (b"-Infinity", True), "ok null": (b"null", True), "ok true": (b"true", True),
++    "ok big": (b"9" * 4300, True), 'ok {"a":1}': (b'{"a":1}', True), "ok {}": (b"{}", True), "ok [NaN]": (b"[NaN]", True),
++    'ok {"a":NaN}': (b'{"a":NaN}', True), "ok 1,NaN": (b"1,NaN", True), 'ok "\\ud83d\\ude00"': (b'"\\ud83d\\ude00"', True),
++    "ok then x": (b"", None),
++}
++DEPTHS = (9990, 9991, 9992, 9993, 9994, 9995, 9996, 9997, 9998)
++print(" " * 18, " ".join(str(d) for d in DEPTHS))
++with tempfile.TemporaryDirectory() as tmp:
++    for name, (tail, close) in TAILS.items():
++        row = []
++        for depth in DEPTHS:
++            with open(os.path.join(tmp, "f"), "wb") as handle:
++                handle.write(b"[" * depth + tail + (b"]" * depth if close is not False else b"") + (b"x" if close is None else b""))
++            proc = subprocess.run(CMD, input=b"LOAD f\n", capture_output=True, cwd=tmp)
++            row.append("CRASH" if proc.returncode else "bad  " if proc.stdout.startswith(b"ERR bad") else "ok   ")
++        print(f"{name[:18]:18}", "".join(row))
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+new file mode 100644
+index 0000000..a301792
+--- /dev/null
++++ b/tests/run_examples.py
+@@ -0,0 +1,52 @@
++#!/usr/bin/env python3
++"""Run examples/*.json against build/stash (or the command given as argv[1:])."""
++import json
++import pathlib
++import subprocess
++import sys
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parent.parent
++CMD = sys.argv[1:] or [str(ROOT / "build" / "stash")]
++
++
++def run_case(case: dict) -> list[str]:
++    problems = []
++    steps = case.get("steps") or [case]
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, content in (case.get("files") or {}).items():
++            path = pathlib.Path(tmp) / name
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_bytes(content.encode("utf-8"))
++        for number, step in enumerate(steps):
++            proc = subprocess.run(CMD + step["args"], input=step["stdin"].encode("utf-8"),
++                                  capture_output=True, cwd=tmp)
++            if proc.stdout != step["stdout"].encode("utf-8"):
++                problems.append(f"step {number}: stdout {proc.stdout!r} != {step['stdout']!r}")
++            if proc.returncode != step["exit"]:
++                problems.append(f"step {number}: exit {proc.returncode} != {step['exit']}")
++            prefix = step.get("stderr_prefix")
++            if prefix is None:
++                if proc.stderr:
++                    problems.append(f"step {number}: unexpected stderr {proc.stderr!r}")
++            elif not proc.stderr.decode("utf-8", "replace").startswith(prefix):
++                problems.append(f"step {number}: stderr {proc.stderr!r} lacks prefix {prefix!r}")
++    return problems
++
++
++def main() -> None:
++    failed = 0
++    cases = sorted((ROOT / "examples").glob("*.json"))
++    for path in cases:
++        problems = run_case(json.loads(path.read_text(encoding="utf-8")))
++        if problems:
++            failed += 1
++            print(f"FAIL {path.name}")
++            for problem in problems:
++                print("   ", problem)
++    print(f"{len(cases) - failed}/{len(cases)} examples passed")
++    sys.exit(1 if failed else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/sanitize.sh b/tests/sanitize.sh
+new file mode 100644
+index 0000000..aa4bf8e
+--- /dev/null
++++ b/tests/sanitize.sh
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# Builds with ASan+UBSan and runs the differential suites against that binary.
++cd "$(dirname "$0")/.." || exit 1
++out=$(mktemp -d)
++gcc -std=c17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
++    -o "$out/stash_asan" src/*.c -lm || exit 1
++STASH_BIN="$out/stash_asan"
++ASAN_OPTIONS=detect_leaks=0
++export STASH_BIN ASAN_OPTIONS
++python3 tests/fuzz.py proto "${1:-500}" 31 > "$out/proto.log" 2>&1 &
++python3 tests/fuzz.py snap "${2:-400}" 32 > "$out/snap.log" 2>&1 &
++python3 tests/edge.py "${3:-}" > "$out/edge.log" 2>&1 &
++wait
++for name in proto snap edge; do
++    cut -c1-700 "$out/$name.log" | tail -n 8
++done
+diff --git a/tests/show_diff.py b/tests/show_diff.py
+new file mode 100644
+index 0000000..7daa8c8
+--- /dev/null
++++ b/tests/show_diff.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++"""show_diff.py DIR: rerun a kept failing case (see fuzz.compare) and print the differing lines."""
++import os
++import pathlib
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz
++
++kept = pathlib.Path(sys.argv[1])
++files = {p.name: p.read_bytes() for p in kept.iterdir() if not p.name.startswith("stdin")}
++steps = [p.read_bytes() for p in sorted(kept.glob("stdin*"))]
++with tempfile.TemporaryDirectory() as ref_dir, tempfile.TemporaryDirectory() as new_dir:
++    fuzz.prepare(ref_dir, files)
++    fuzz.prepare(new_dir, files)
++    shown = 0
++    for number, stdin in enumerate(steps):
++        want = fuzz.run(fuzz.REF, stdin, ref_dir)
++        got = fuzz.run(fuzz.NEW, stdin, new_dir)
++        print(f"step {number}: exit {want[0]} / {got[0]}, stderr {want[2][:60]!r} / {got[2][:60]!r}")
++        commands = stdin.split(b"\n")
++        for index, (a, b) in enumerate(zip(want[1].split(b"\n"), got[1].split(b"\n"))):
++            if a != b and shown < 25:
++                shown += 1
++                print(f"  line {index} ({commands[index][:40] if index < len(commands) else b''!r}): want {a[:120]!r} got {b[:120]!r}")
++        want_tree, got_tree = fuzz.tree(ref_dir), fuzz.tree(new_dir)
++        for name in sorted(set(want_tree) | set(got_tree)):
++            a, b = want_tree.get(name), got_tree.get(name)
++            if a != b:
++                pos = next((i for i, (x, y) in enumerate(zip(a or b"", b or b"")) if x != y), min(len(a or b""), len(b or b"")))
++                print(f"  file {name}: first difference at byte {pos}: want {(a or b'')[max(0, pos - 40):pos + 40]!r} got {(b or b'')[max(0, pos - 40):pos + 40]!r}")
+diff --git a/tests/stress.sh b/tests/stress.sh
+new file mode 100644
+index 0000000..ebc495a
+--- /dev/null
++++ b/tests/stress.sh
+@@ -0,0 +1,58 @@
++#!/bin/bash
++# Stack headroom for the deepest snapshots, a leak check, and throughput on a big script.
++cd "$(dirname "$0")/.." || exit 1
++root=$(pwd)
++work=$(mktemp -d)
++cd "$work" || exit 1
++
++python3 - <<'EOF'
++import random
++depth = 9994
++open("deep.snap", "w").write('{"clock": 0, "keys": [["k", ' + "[" * depth + "]" * depth + ', null], ["d", '
++                             + '{"a": ' * depth + "1" + "}" * depth + ", null]]}")
++rng = random.Random(5)
++lines = []
++for i in range(400000):
++    roll = rng.random()
++    key = f"key{rng.randrange(20000)}"
++    if roll < 0.35:
++        lines.append(f"SET {key} {rng.randrange(1000)}" + (f" EX {rng.randrange(1, 50)}" if rng.random() < 0.3 else ""))
++    elif roll < 0.55:
++        lines.append(f"GET {key}")
++    elif roll < 0.7:
++        lines.append(f"INCR {key} {rng.randrange(-5, 5)}")
++    elif roll < 0.78:
++        lines.append(f"DEL {key} key{rng.randrange(20000)}")
++    elif roll < 0.84:
++        lines.append(f"TTL {key}")
++    elif roll < 0.88:
++        lines.append(f"EXPIRE {key} {rng.randrange(1, 30)}")
++    elif roll < 0.9:
++        lines.append("TICK 1")
++    elif roll < 0.93:
++        lines.append("BEGIN" if rng.random() < 0.45 else "COMMIT")
++    elif roll < 0.955:
++        lines.append(rng.choice(["COMMIT", "ROLLBACK"]))
++    elif roll < 0.9555:
++        lines.append(f"KEYS key{rng.randrange(10)}*")
++    elif roll < 0.956:
++        lines.append(rng.choice(["SAVE big.snap", "LOAD big.snap"]))
++    else:
++        lines.append(f"EXISTS {key} {key}")
++open("big.txt", "w").write("\n".join(lines) + "\n")
++EOF
++
++echo "== deepest loadable snapshot under reduced soft stack limits (the port raises its own)"
++for kb in 256 512 1024 4096; do (ulimit -S -s $kb; echo "stack ${kb}K:"; printf 'LOAD deep.snap\nTTL k\nTTL d\nEXPIRE k 5\nTTL k\n' | "$root/build/stash"; echo "exit=$?"); done 2>&1
++
++echo "== throughput (400k commands): port, then reference"
++time "$root/build/stash" < big.txt > new.out
++cp big.snap new.snap 2>/dev/null
++time python3 "$root/reference/main.py" < big.txt > ref.out
++cmp new.out ref.out && echo "outputs identical ($(wc -l < new.out) lines)"
++cmp new.snap big.snap && echo "snapshots identical"
++
++echo "== leak check"
++gcc -std=c17 -O1 -g -fsanitize=address -o stash_asan "$root"/src/*.c -lm
++head -n 60000 big.txt | ASAN_OPTIONS=detect_leaks=1 ./stash_asan > /dev/null 2> leak.log
++echo "exit=$?"; grep -c "Direct leak" leak.log; grep "SUMMARY" leak.log
