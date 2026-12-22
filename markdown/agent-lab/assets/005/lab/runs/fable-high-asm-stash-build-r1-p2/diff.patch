@@ -1,0 +1,1533 @@
+ src/main.s          | 746 ++++++++++++++++++++++++++++++++++++++++++++++------
+ tests/bytes_fuzz.py |   3 +-
+ tests/fuzz.py       |  41 ++-
+ tests/hash_fuzz.py  | 159 +++++++++++
+ tests/hash_snap.py  |  98 +++++++
+ tests/model.py      |  96 ++++++-
+ 6 files changed, 1057 insertions(+), 86 deletions(-)
+
+diff --git a/src/main.s b/src/main.s
+index 28bc2ef..d82ae6c 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -6,9 +6,9 @@
+ #   2. entry point, input loop, tokenizer, command dispatch
+ #   3. output (buffered writers, number/string formatting)
+ #   4. memory (brk bump allocator, growable mmap regions)
+-#   5. the store (hash table, undo log)
+-#   6. command handlers
+-#   7. KEYS support (glob matching, sorting)
++#   5. the store (hash tables, hash values, undo log)
++#   6. command handlers (strings, then hashes)
++#   7. KEYS / HGETALL support (glob matching, sorting)
+ #   8. snapshots (SAVE / LOAD)
+ #
+ # Conventions: functions take arguments in rdi, rsi, rdx, rcx and return in
+@@ -43,16 +43,29 @@
+     .equ W_BUF, 24
+     .equ W_SIZE, W_BUF + BUFSZ
+ 
+-    # hash table entry (the key bytes follow the entry header)
+-    .equ NBUCKETS, 16384
++    # hash table: the store itself is one, and so is every hash value
++    # (mapping its fields to their values)
++    .equ T_BUCKETS, 0           # bucket array
++    .equ T_NB, 8                # number of buckets, a power of two
++    .equ T_NENT, 16             # entries in the table (live or not)
++    .equ T_COUNT, 24            # live fields (hash values only)
++    .equ T_SIZE, 32
++    .equ NBUCKETS, 16384        # initial size of the store
++    .equ HASH_NB0, 8            # initial size of a hash value
++    .equ HASH_REUSE_MAX, 64     # largest table worth clearing for reuse
++
++    # hash table entry (the key bytes follow the entry header); the same
++    # layout serves keys of the store and fields of a hash value
+     .equ E_NEXT, 0
+     .equ E_KEY, 8
+     .equ E_KLEN, 16
+-    .equ E_VAL, 24
+-    .equ E_VLEN, 32
+-    .equ E_EXP, 40              # absolute expiry, 0 = none
+-    .equ E_LIVE, 48             # 0 = deleted / never set
+-    .equ E_SIZE, 56
++    .equ E_VAL, 24              # string bytes, or the table of a hash value
++    .equ E_VLEN, 32             # string length; 0 for a hash value
++    .equ E_EXP, 40              # absolute expiry, 0 = none (always 0 in fields)
++    .equ E_LIVE, 48             # bit 0: exists; bit 1: E_VAL is a hash value
++    .equ E_HASH, 56             # hash of the key bytes
++    .equ E_OWNER, 64            # field: the hash value it is in; key: 0
++    .equ E_SIZE, 72
+ 
+     # undo log record; a BEGIN marker has U_ENTRY = 0 and keeps the
+     # previous marker in U_LIVE
+@@ -74,8 +87,13 @@ s_intpfx:
+ s_listpfx:
+     .ascii "(list) "
+     .set s_listpfx_len, . - s_listpfx
++s_hashpfx:
++    .ascii "(hash) "
++    .set s_hashpfx_len, . - s_hashpfx
+ s_magic:
+-    .ascii "STASH1\r\n"         # 8 bytes
++    .ascii "STASH2\r\n"         # 8 bytes
++s_magic1:
++    .ascii "STASH1\r\n"         # the format before hashes, still loadable
+ 
+     # command table: name packed into 8 bytes (zero padded), handler
+     .balign 8
+@@ -108,6 +126,18 @@ cmdtab:
+     .quad cmd_save
+     .ascii "LOAD\0\0\0\0"
+     .quad cmd_load
++    .ascii "HSET\0\0\0\0"
++    .quad cmd_hset
++    .ascii "HGET\0\0\0\0"
++    .quad cmd_hget
++    .ascii "HDEL\0\0\0\0"
++    .quad cmd_hdel
++    .ascii "HLEN\0\0\0\0"
++    .quad cmd_hlen
++    .ascii "HGETALL\0"
++    .quad cmd_hgetall
++    .ascii "HINCR\0\0\0"
++    .quad cmd_hincr
+     .quad 0
+     .quad 0
+ 
+@@ -120,6 +150,8 @@ tokbuf:     .skip 8             # token array for the current line
+ tokcap:     .skip 8
+ keysbuf:    .skip 8             # entry pointers for KEYS / SAVE
+ keyscap:    .skip 8
++fldbuf:     .skip 8             # entry pointers for HGETALL / SAVE
++fldcap:     .skip 8
+ ldbuf:      .skip 8             # file contents for LOAD
+ ldcap:      .skip 8
+ 
+@@ -135,9 +167,9 @@ clock:      .skip 8
+ depth:      .skip 8             # number of open transactions
+ undo_head:  .skip 8             # newest undo record
+ top_marker: .skip 8             # marker of the innermost transaction
+-nentries:   .skip 8             # entries in the hash table (live or not)
+ 
+-buckets:    .skip NBUCKETS * 8
++store:      .skip T_SIZE        # the table of keys
++buckets:    .skip NBUCKETS * 8  # its first bucket array
+ outw:       .skip W_SIZE        # stdout writer
+ filew:      .skip W_SIZE        # SAVE writer
+ 
+@@ -161,6 +193,9 @@ _start:
+     syscall
+ 1:
+     movq $1, outw+W_FD(%rip)
++    lea buckets(%rip), %rax
++    mov %rax, store+T_BUCKETS(%rip)
++    movq $NBUCKETS, store+T_NB(%rip)
+     lea inbuf(%rip), %rdi
+     mov $0x100000, %esi
+     call region_grow
+@@ -417,6 +452,7 @@ reply_\name:
+     REPLY nofile, "ERR no such file"
+     REPLY badsnap, "ERR bad snapshot"
+     REPLY cantwrite, "ERR cannot write file"
++    REPLY wrongtype, "ERR wrong type"
+ 
+ # write_all(edi = fd, rsi = ptr, rdx = len) -> rax = 0, or -1 on error
+ write_all:
+@@ -576,6 +612,13 @@ out_number_line:
+ 
+ # out_quoted_line(rsi = ptr, rdx = len): the string in quoted form, newline
+ out_quoted_line:
++    call out_quoted
++    lea outw(%rip), %rdi
++    mov $10, %esi
++    jmp bw_byte
++
++# out_quoted(rsi = ptr, rdx = len): the string in quoted form
++out_quoted:
+     push %rbx
+     push %r12
+     push %r13
+@@ -606,8 +649,6 @@ out_quoted_line:
+ 4:
+     mov $0x22, %esi
+     call bw_byte
+-    mov $10, %esi
+-    call bw_byte
+     pop %r13
+     pop %r12
+     pop %rbx
+@@ -705,37 +746,42 @@ region_grow:
+ # 5. The store
+ # ---------------------------------------------------------------------------
+ 
+-# lookup(rdi = key, rsi = len) -> rax = entry or 0 (live or not),
+-#                                 rdx = address of the key's bucket
++# lookup(rdi = key, rsi = len, rdx = table)
++# -> rax = entry or 0 (live or not), rdx = hash of the key
+ lookup:
+     push %rbx
+     push %r12
+     push %r13
++    push %r14
+     mov %rdi, %r12
+     mov %rsi, %r13
++    mov %rdx, %r14
+     # FNV-1a
+     mov $0xcbf29ce484222325, %rax
+-    mov $0x100000001b3, %r8
++    mov $0x100000001b3, %r9
+     xor %ecx, %ecx
+ 1:
+     cmp %r13, %rcx
+     jae 2f
+     movzbl (%r12,%rcx), %edx
+     xor %rdx, %rax
+-    imul %r8, %rax
++    imul %r9, %rax
+     inc %rcx
+     jmp 1b
+ 2:
+-    mov %rax, %rdx
+-    shr $32, %rdx
+-    xor %rdx, %rax
+-    and $(NBUCKETS - 1), %eax
+-    lea buckets(%rip), %rdx
+-    lea (%rdx,%rax,8), %rdx
+-    mov (%rdx), %rbx
++    mov %rax, %r8
++    shr $32, %rax
++    xor %rax, %r8               # the key's hash
++    mov T_NB(%r14), %rcx
++    dec %rcx
++    and %r8, %rcx
++    mov T_BUCKETS(%r14), %rdx
++    mov (%rdx,%rcx,8), %rbx
+ 3:
+     test %rbx, %rbx
+     jz 5f
++    cmp %r8, E_HASH(%rbx)
++    jne 4f
+     cmp %r13, E_KLEN(%rbx)
+     jne 4f
+     mov E_KEY(%rbx), %rsi
+@@ -749,6 +795,8 @@ lookup:
+     jmp 3b
+ 5:
+     mov %rbx, %rax
++    mov %r8, %rdx
++    pop %r14
+     pop %r13
+     pop %r12
+     pop %rbx
+@@ -756,11 +804,16 @@ lookup:
+ 
+ # find_live(rdi = key, rsi = len) -> rax = entry if the key exists, else 0
+ find_live:
++    lea store(%rip), %rdx
++    # fall through
++# find_live_in(rdi = key, rsi = len, rdx = table) -> rax = entry if it
++# exists in that table (a field of a hash value never has an expiry)
++find_live_in:
+     call lookup
+     test %rax, %rax
+     jz 2f
+-    cmpq $0, E_LIVE(%rax)
+-    je 1f
++    testb $1, E_LIVE(%rax)
++    jz 1f
+     mov E_EXP(%rax), %rcx
+     test %rcx, %rcx
+     jz 2f
+@@ -773,16 +826,28 @@ find_live:
+ 
+ # find_or_create(rdi = key, rsi = len) -> rax = entry (possibly not live)
+ find_or_create:
++    lea store(%rip), %rdx
++    # fall through
++# tbl_find_or_create(rdi = key, rsi = len, rdx = table) -> rax = entry
++tbl_find_or_create:
+     push %rbx
+     push %r12
+     push %r13
+     push %r14
++    push %r15
+     mov %rdi, %r12
+     mov %rsi, %r13
++    mov %rdx, %r14
+     call lookup
+     test %rax, %rax
+     jnz 9f
+-    mov %rdx, %r14              # bucket address
++    mov %rdx, %r15              # hash
++    mov T_NENT(%r14), %rax
++    cmp T_NB(%r14), %rax
++    jb 1f
++    mov %r14, %rdi
++    call tbl_grow
++1:
+     lea E_SIZE(%r13), %rdi
+     call alloc
+     mov %rax, %rbx
+@@ -797,12 +862,160 @@ find_or_create:
+     mov %rax, E_VLEN(%rbx)
+     mov %rax, E_EXP(%rbx)
+     mov %rax, E_LIVE(%rbx)
+-    mov (%r14), %rax
++    mov %rax, E_OWNER(%rbx)
++    mov %r15, E_HASH(%rbx)
++    mov T_NB(%r14), %rcx
++    dec %rcx
++    and %r15, %rcx
++    mov T_BUCKETS(%r14), %rdx
++    lea (%rdx,%rcx,8), %rdx     # the key's bucket
++    mov (%rdx), %rax
+     mov %rax, E_NEXT(%rbx)
+-    mov %rbx, (%r14)
+-    incq nentries(%rip)
++    mov %rbx, (%rdx)
++    incq T_NENT(%r14)
+     mov %rbx, %rax
+ 9:
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# tbl_grow(rdi = table): four times as many buckets.  The old bucket array
++# is abandoned (all of them together are a third of the new one).
++tbl_grow:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rdi, %rbx
++    mov T_NB(%rbx), %r12        # old number of buckets
++    mov T_BUCKETS(%rbx), %r13   # old array
++    mov %r12, %rdi
++    shl $5, %rdi                # 4 * 8 bytes per old bucket
++    call alloc
++    mov %rax, %r8               # new array
++    mov %rax, %rdi
++    lea (,%r12,4), %rcx
++    xor %eax, %eax
++    rep stosq
++    lea -1(,%r12,4), %r9        # new mask
++    xor %ecx, %ecx              # old bucket index
++1:
++    mov (%r13,%rcx,8), %rax
++2:
++    test %rax, %rax
++    jz 3f
++    mov E_NEXT(%rax), %rdx
++    mov E_HASH(%rax), %rsi
++    and %r9, %rsi
++    mov (%r8,%rsi,8), %rdi
++    mov %rdi, E_NEXT(%rax)
++    mov %rax, (%r8,%rsi,8)
++    mov %rdx, %rax
++    jmp 2b
++3:
++    inc %rcx
++    cmp %r12, %rcx
++    jb 1b
++    mov %r8, T_BUCKETS(%rbx)
++    shl $2, %r12
++    mov %r12, T_NB(%rbx)
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# new_hash -> rax = a new, empty hash value (table header, then buckets)
++new_hash:
++    mov $T_SIZE + HASH_NB0 * 8, %edi
++    call alloc
++    mov %rax, %rdx
++    mov %rax, %rdi
++    mov $(T_SIZE + HASH_NB0 * 8) / 8, %ecx
++    xor %eax, %eax
++    rep stosq
++    lea T_SIZE(%rdx), %rax
++    mov %rax, T_BUCKETS(%rdx)
++    movq $HASH_NB0, T_NB(%rdx)
++    mov %rdx, %rax
++    ret
++
++# hash_create(rdi = key, rsi = len) -> rax = the key's entry, now holding an
++# empty hash value with no expiry.  For a key that does not exist; the
++# caller must add a field.
++hash_create:
++    push %rbx
++    call find_or_create
++    mov %rax, %rbx
++    mov %rax, %rdi
++    call log_undo
++    # Outside a transaction nothing else refers to a hash value this entry
++    # held before, so it is emptied and used again if that is cheap.
++    cmpq $0, depth(%rip)
++    jne 4f
++    testb $2, E_LIVE(%rbx)
++    jz 4f
++    mov E_VAL(%rbx), %rdx
++    cmpq $0, T_COUNT(%rdx)
++    je 5f
++    cmpq $HASH_REUSE_MAX, T_NENT(%rdx)
++    ja 4f
++    mov T_BUCKETS(%rdx), %rsi
++    mov T_NB(%rdx), %rcx
++1:
++    mov -8(%rsi,%rcx,8), %rax
++2:
++    test %rax, %rax
++    jz 3f
++    andq $-2, E_LIVE(%rax)
++    mov E_NEXT(%rax), %rax
++    jmp 2b
++3:
++    dec %rcx
++    jnz 1b
++    movq $0, T_COUNT(%rdx)
++    jmp 5f
++4:
++    call new_hash
++    mov %rax, E_VAL(%rbx)
++5:
++    movq $0, E_VLEN(%rbx)
++    movq $0, E_EXP(%rbx)
++    movq $3, E_LIVE(%rbx)
++    mov %rbx, %rax
++    pop %rbx
++    ret
++
++# field_set(rdi = hash value, rsi = field, rdx = len, rcx = value, r8 = len)
++# -> rax = 1 if the field did not exist, else 0
++field_set:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    mov %rdi, %r14
++    mov %rcx, %r12
++    mov %r8, %r13
++    mov %rsi, %rdi
++    mov %rdx, %rsi
++    mov %r14, %rdx
++    call tbl_find_or_create
++    mov %rax, %rbx
++    mov %r14, E_OWNER(%rbx)
++    mov %rax, %rdi
++    call log_undo
++    mov %rbx, %rdi
++    mov %r12, %rsi
++    mov %r13, %rdx
++    call set_value
++    xor %eax, %eax
++    testb $1, E_LIVE(%rbx)
++    jnz 1f
++    movq $1, E_LIVE(%rbx)
++    incq T_COUNT(%r14)
++    mov $1, %eax
++1:
+     pop %r14
+     pop %r13
+     pop %r12
+@@ -1002,6 +1215,8 @@ cmd_get:
+     call find_live
+     test %rax, %rax
+     jz reply_nil
++    testb $2, E_LIVE(%rax)
++    jnz reply_wrongtype
+     mov E_VAL(%rax), %rsi
+     mov E_VLEN(%rax), %rdx
+     jmp out_quoted_line
+@@ -1022,7 +1237,7 @@ cmd_del:
+     mov %rax, %rbx
+     mov %rax, %rdi
+     call log_undo
+-    movq $0, E_LIVE(%rbx)
++    andq $-2, E_LIVE(%rbx)      # gone; bit 1 still describes E_VAL
+     inc %r12
+ 2:
+     inc %r13
+@@ -1072,6 +1287,8 @@ cmd_incr:
+     xor %eax, %eax
+     test %rbx, %rbx
+     jz 3f
++    testb $2, E_LIVE(%rbx)
++    jnz reply_wrongtype
+     mov E_VAL(%rbx), %rdi
+     mov E_VLEN(%rbx), %rsi
+     call parse_int
+@@ -1211,6 +1428,17 @@ cmd_rollback:
+     test %rcx, %rcx
+     jz 2f                       # marker of a committed inner transaction
+     mov U_LIVE(%rax), %rsi
++    mov E_OWNER(%rcx), %rdi
++    test %rdi, %rdi
++    jz 4f
++    # a field: keep its hash value's count of live fields right
++    mov %rsi, %r8
++    and $1, %r8
++    add %r8, T_COUNT(%rdi)
++    mov E_LIVE(%rcx), %r8
++    and $1, %r8
++    sub %r8, T_COUNT(%rdi)
++4:
+     mov %rsi, E_LIVE(%rcx)
+     mov U_VAL(%rax), %rsi
+     mov %rsi, E_VAL(%rcx)
+@@ -1234,6 +1462,8 @@ cmd_keys:
+     jne reply_args
+     mov 16(%r14), %rdi
+     mov 24(%r14), %rsi
++    lea store(%rip), %rdx
++    lea keysbuf(%rip), %rcx
+     call collect_live
+     mov %rax, %r13              # count
+     lea s_listpfx(%rip), %rsi
+@@ -1255,12 +1485,235 @@ cmd_keys:
+ 2:
+     ret
+ 
++# --- hash commands ---
++
++# hash_key: look token 1 up as a key -> rax = entry, or 0 if the key does
++# not exist; CF set (and the error reply written) if it holds a string
++hash_key:
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    test %rax, %rax             # clears CF
++    jz 1f
++    testb $2, E_LIVE(%rax)      # clears CF
++    jnz 1f
++    call reply_wrongtype
++    xor %eax, %eax
++    stc
++1:
++    ret
++
++cmd_hset:
++    cmp $4, %r15
++    jb reply_args
++    test $1, %r15
++    jnz reply_args
++    call hash_key
++    jc 9f
++    test %rax, %rax
++    jnz 1f
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call hash_create
++1:
++    mov E_VAL(%rax), %rbp       # the hash value
++    xor %r12d, %r12d            # new fields
++    mov $2, %r13d               # token index
++2:
++    mov %r13, %rax
++    shl $4, %rax
++    mov %rbp, %rdi
++    mov (%r14,%rax), %rsi
++    mov 8(%r14,%rax), %rdx
++    mov 16(%r14,%rax), %rcx
++    mov 24(%r14,%rax), %r8
++    call field_set
++    add %rax, %r12
++    add $2, %r13
++    cmp %r15, %r13
++    jb 2b
++    mov %r12, %rdi
++    jmp out_integer
++9:
++    ret
++
++cmd_hget:
++    cmp $3, %r15
++    jne reply_args
++    call hash_key
++    jc 9f
++    test %rax, %rax
++    jz reply_nil
++    mov E_VAL(%rax), %rdx
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call find_live_in
++    test %rax, %rax
++    jz reply_nil
++    mov E_VAL(%rax), %rsi
++    mov E_VLEN(%rax), %rdx
++    jmp out_quoted_line
++9:
++    ret
++
++cmd_hdel:
++    cmp $3, %r15
++    jb reply_args
++    call hash_key
++    jc 9f
++    xor %r12d, %r12d            # removed
++    test %rax, %rax
++    jz 4f
++    mov %rax, %rbx              # the key's entry
++    mov E_VAL(%rax), %rbp       # the hash value
++    mov $2, %r13d               # token index
++1:
++    mov %r13, %rax
++    shl $4, %rax
++    mov (%r14,%rax), %rdi
++    mov 8(%r14,%rax), %rsi
++    mov %rbp, %rdx
++    call find_live_in
++    test %rax, %rax
++    jz 2f
++    push %rax
++    mov %rax, %rdi
++    call log_undo
++    pop %rax
++    andq $-2, E_LIVE(%rax)
++    decq T_COUNT(%rbp)
++    inc %r12
++2:
++    inc %r13
++    cmp %r15, %r13
++    jb 1b
++    cmpq $0, T_COUNT(%rbp)
++    jne 4f
++    mov %rbx, %rdi              # no field left: the key goes too
++    call log_undo
++    andq $-2, E_LIVE(%rbx)
++4:
++    mov %r12, %rdi
++    jmp out_integer
++9:
++    ret
++
++cmd_hlen:
++    cmp $2, %r15
++    jne reply_args
++    call hash_key
++    jc 9f
++    xor %edi, %edi
++    test %rax, %rax
++    jz out_integer
++    mov E_VAL(%rax), %rax
++    mov T_COUNT(%rax), %rdi
++    jmp out_integer
++9:
++    ret
++
++cmd_hgetall:
++    cmp $2, %r15
++    jne reply_args
++    call hash_key
++    jc 9f
++    xor %r13d, %r13d            # number of fields
++    test %rax, %rax
++    jz 1f
++    xor %edi, %edi
++    xor %esi, %esi
++    mov E_VAL(%rax), %rdx
++    lea fldbuf(%rip), %rcx
++    call collect_live
++    mov %rax, %r13
++1:
++    lea s_hashpfx(%rip), %rsi
++    mov $s_hashpfx_len, %edx
++    call out_bytes
++    mov %r13, %rdi
++    call out_number_line
++    mov fldbuf(%rip), %r12
++    xor %ebx, %ebx
++2:
++    cmp %r13, %rbx
++    jae 9f
++    mov (%r12,%rbx,8), %rbp
++    mov E_KEY(%rbp), %rsi
++    mov E_KLEN(%rbp), %rdx
++    call out_quoted
++    lea outw(%rip), %rdi
++    mov $0x20, %esi
++    call bw_byte
++    mov E_VAL(%rbp), %rsi
++    mov E_VLEN(%rbp), %rdx
++    call out_quoted_line
++    inc %rbx
++    jmp 2b
++9:
++    ret
++
++cmd_hincr:
++    cmp $4, %r15
++    jne reply_args
++    mov 48(%r14), %rdi
++    mov 56(%r14), %rsi
++    call parse_int
++    test %edx, %edx
++    jz reply_notint
++    mov %rax, %r12              # delta
++    call hash_key
++    jc 9f
++    mov %rax, %rbx              # the key's entry, or 0 for a missing key
++    xor %eax, %eax
++    test %rbx, %rbx
++    jz 1f
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    mov E_VAL(%rbx), %rdx
++    call find_live_in
++    mov %rax, %rcx
++    xor %eax, %eax
++    test %rcx, %rcx
++    jz 1f                       # a missing field counts as 0
++    mov E_VAL(%rcx), %rdi
++    mov E_VLEN(%rcx), %rsi
++    call parse_int
++    test %edx, %edx
++    jz reply_notint
++1:
++    add %r12, %rax
++    jo reply_overflow
++    mov %rax, %r12              # result
++    test %rbx, %rbx
++    jnz 2f
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call hash_create
++    mov %rax, %rbx
++2:
++    sub $32, %rsp
++    mov %r12, %rdi
++    mov %rsp, %rsi
++    call fmt_int
++    mov %rax, %rcx
++    mov %rdx, %r8
++    mov E_VAL(%rbx), %rdi
++    mov 32(%r14), %rsi
++    mov 40(%r14), %rdx
++    call field_set
++    add $32, %rsp
++    mov %r12, %rdi
++    jmp out_integer
++9:
++    ret
++
+ # ---------------------------------------------------------------------------
+-# 7. KEYS support
++# 7. KEYS / HGETALL support
+ # ---------------------------------------------------------------------------
+ 
+-# collect_live(rdi = pattern or 0 for every key, rsi = pattern length)
+-# -> rax = count; the matching existing entries are in keysbuf, sorted
++# collect_live(rdi = pattern or 0 for every key, rsi = pattern length,
++#              rdx = table, rcx = region to fill: keysbuf or fldbuf)
++# -> rax = count; the matching existing entries are in the region, sorted
+ collect_live:
+     push %rbx
+     push %rbp
+@@ -1270,20 +1723,25 @@ collect_live:
+     push %r15
+     mov %rdi, %r14
+     mov %rsi, %r15
+-    mov nentries(%rip), %rsi
++    mov %rdx, %rbp
++    mov %rcx, %r12
++    mov T_NENT(%rbp), %rsi
+     lea 8(,%rsi,8), %rsi
+-    lea keysbuf(%rip), %rdi
++    mov %r12, %rdi
+     call region_grow
+-    mov keysbuf(%rip), %r12
++    mov (%r12), %r12
+     xor %r13d, %r13d
+-    lea buckets(%rip), %rbp
++    mov T_NB(%rbp), %rax
++    mov T_BUCKETS(%rbp), %rbp
++    lea (%rbp,%rax,8), %rax
++    push %rax                   # end of the bucket array
+ 1:
+     mov (%rbp), %rbx
+ 2:
+     test %rbx, %rbx
+     jz 6f
+-    cmpq $0, E_LIVE(%rbx)
+-    je 5f
++    testb $1, E_LIVE(%rbx)
++    jz 5f
+     mov E_EXP(%rbx), %rax
+     test %rax, %rax
+     jz 3f
+@@ -1307,9 +1765,9 @@ collect_live:
+     jmp 2b
+ 6:
+     add $8, %rbp
+-    lea buckets + NBUCKETS * 8(%rip), %rax
+-    cmp %rax, %rbp
++    cmp (%rsp), %rbp
+     jb 1b
++    pop %rax
+     mov %r12, %rdi
+     mov %r13, %rsi
+     call sort_keys
+@@ -1478,8 +1936,14 @@ sort_keys:
+ # 8. Snapshots
+ #
+ # File format (all integers 8 bytes, little endian):
+-#   magic "STASH1\r\n", clock, number of keys,
+-#   then per key: key length, value length, expiry (0 = none), key, value
++#   magic "STASH2\r\n", clock, number of keys,
++#   then per key: key length, value length or number of fields,
++#                 expiry (0 = none), type (0 = string, 1 = hash), key,
++#                 and the value or, for a hash, per field:
++#                 field length, value length, field, value
++# Keys and fields are written in sorted order, so equal stores give equal
++# files.  The older "STASH1\r\n" format, with no type word and strings
++# only, is still loaded.
+ # ---------------------------------------------------------------------------
+ 
+ # tok1_path -> rax = token 1 as a NUL-terminated path, or 0 if it contains
+@@ -1522,9 +1986,11 @@ cmd_save:
+     movq $0, W_ERR(%rbp)
+     xor %edi, %edi
+     xor %esi, %esi
++    lea store(%rip), %rdx
++    lea keysbuf(%rip), %rcx
+     call collect_live
+     mov %rax, %r13              # count
+-    sub $32, %rsp               # 24-byte scratch record
++    sub $32, %rsp               # scratch record
+     mov %rbp, %rdi
+     lea s_magic(%rip), %rsi
+     mov $8, %edx
+@@ -1542,24 +2008,44 @@ cmd_save:
+     cmp %r13, %rbx
+     jae 2f
+     mov (%r12,%rbx,8), %r14     # entry (the token array is done with)
++    mov E_VLEN(%r14), %r15      # value length, or number of fields
++    testb $2, E_LIVE(%r14)
++    jz 3f
++    xor %edi, %edi
++    xor %esi, %esi
++    mov E_VAL(%r14), %rdx
++    lea fldbuf(%rip), %rcx
++    call collect_live
++    mov %rax, %r15
++3:
+     mov E_KLEN(%r14), %rax
+     mov %rax, (%rsp)
+-    mov E_VLEN(%r14), %rax
+-    mov %rax, 8(%rsp)
++    mov %r15, 8(%rsp)
+     mov E_EXP(%r14), %rax
+     mov %rax, 16(%rsp)
++    mov E_LIVE(%r14), %rax
++    shr $1, %rax
++    and $1, %eax
++    mov %rax, 24(%rsp)
+     mov %rbp, %rdi
+     mov %rsp, %rsi
+-    mov $24, %edx
++    mov $32, %edx
+     call bw_bytes
+     mov %rbp, %rdi
+     mov E_KEY(%r14), %rsi
+     mov E_KLEN(%r14), %rdx
+     call bw_bytes
+     mov %rbp, %rdi
++    testb $2, E_LIVE(%r14)
++    jnz 4f
+     mov E_VAL(%r14), %rsi
+-    mov E_VLEN(%r14), %rdx
++    mov %r15, %rdx
+     call bw_bytes
++    jmp 5f
++4:
++    mov %r15, %rsi
++    call save_fields
++5:
+     inc %rbx
+     jmp 1b
+ 2:
+@@ -1575,6 +2061,47 @@ cmd_save:
+     jne reply_cantwrite
+     jmp reply_ok
+ 
++# save_fields(rdi = writer, rsi = count): write the fields in fldbuf
++save_fields:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    sub $24, %rsp               # 16-byte scratch record
++    mov %rdi, %r12
++    mov %rsi, %r13
++    xor %ebx, %ebx
++1:
++    cmp %r13, %rbx
++    jae 2f
++    mov fldbuf(%rip), %rax
++    mov (%rax,%rbx,8), %r14
++    mov E_KLEN(%r14), %rax
++    mov %rax, (%rsp)
++    mov E_VLEN(%r14), %rax
++    mov %rax, 8(%rsp)
++    mov %r12, %rdi
++    mov %rsp, %rsi
++    mov $16, %edx
++    call bw_bytes
++    mov %r12, %rdi
++    mov E_KEY(%r14), %rsi
++    mov E_KLEN(%r14), %rdx
++    call bw_bytes
++    mov %r12, %rdi
++    mov E_VAL(%r14), %rsi
++    mov E_VLEN(%r14), %rdx
++    call bw_bytes
++    inc %rbx
++    jmp 1b
++2:
++    add $24, %rsp
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
+ cmd_load:
+     cmp $2, %r15
+     jne reply_args
+@@ -1633,69 +2160,128 @@ cmd_load:
+     mov ldbuf(%rip), %rbx
+     cmp $24, %r13
+     jb reply_badsnap
+-    mov s_magic(%rip), %rax
+-    cmp %rax, (%rbx)
++    mov (%rbx), %rax
++    mov $32, %r15d              # size of a key's header
++    cmp s_magic(%rip), %rax
++    je 5f
++    mov $24, %r15d              # old format: no type word
++    cmp s_magic1(%rip), %rax
+     jne reply_badsnap
++5:
+     cmpq $0, 8(%rbx)            # clock
+     jl reply_badsnap
+     mov 16(%rbx), %rbp          # number of keys
+     lea 24(%rbx), %rsi          # cursor
+     lea -24(%r13), %rdx         # bytes remaining
+     mov %rbp, %rcx
+-5:
++ld_check:
+     test %rcx, %rcx
+-    jz 6f
+-    cmp $24, %rdx
++    jz ld_checked
++    cmp %r15, %rdx
+     jb reply_badsnap
+-    sub $24, %rdx
++    sub %r15, %rdx
+     mov (%rsi), %rax            # key length
+     cmp %rdx, %rax
+     ja reply_badsnap
+     sub %rax, %rdx
+-    mov 8(%rsi), %r8            # value length
++    cmpq $0, 16(%rsi)           # expiry
++    jl reply_badsnap
++    mov 8(%rsi), %r8            # value length or number of fields
++    xor %r10d, %r10d            # type
++    cmp $24, %r15
++    je 1f
++    mov 24(%rsi), %r10
++    cmp $1, %r10
++    ja reply_badsnap
++1:
++    add %r15, %rsi
++    add %rax, %rsi              # past the key
++    test %r10, %r10
++    jnz 2f
+     cmp %rdx, %r8
+     ja reply_badsnap
+     sub %r8, %rdx
+-    cmpq $0, 16(%rsi)           # expiry
+-    jl reply_badsnap
+-    lea 24(%rsi,%rax), %rsi
+     add %r8, %rsi
++    jmp 4f
++2:
++    test %r8, %r8
++    jz reply_badsnap            # a hash has at least one field
++3:
++    cmp $16, %rdx
++    jb reply_badsnap
++    sub $16, %rdx
++    mov (%rsi), %rax            # field length
++    cmp %rdx, %rax
++    ja reply_badsnap
++    sub %rax, %rdx
++    mov 8(%rsi), %r11           # value length
++    cmp %rdx, %r11
++    ja reply_badsnap
++    sub %r11, %rdx
++    lea 16(%rsi,%rax), %rsi
++    add %r11, %rsi
++    dec %r8
++    jnz 3b
++4:
+     dec %rcx
+-    jmp 5b
+-6:
++    jmp ld_check
++ld_checked:
+     test %rdx, %rdx
+     jnz reply_badsnap           # trailing bytes
+ 
+     # replace the store
+-    lea buckets(%rip), %rdi
+-    mov $NBUCKETS, %ecx
++    mov store+T_BUCKETS(%rip), %rdi
++    mov store+T_NB(%rip), %rcx
+     xor %eax, %eax
+     rep stosq
+-    movq $0, nentries(%rip)
++    movq $0, store+T_NENT(%rip)
+     mov 8(%rbx), %rax
+     mov %rax, clock(%rip)
+     lea 24(%rbx), %r12          # cursor
+-7:
++ld_key:
+     test %rbp, %rbp
+-    jz 8f
+-    lea 24(%r12), %rdi
++    jz reply_ok
++    lea (%r12,%r15), %rdi
+     mov (%r12), %rsi
+     call find_or_create
+     mov %rax, %r13
+-    mov %rax, %rdi
+-    mov (%r12), %rax
+-    lea 24(%r12,%rax), %rsi
+-    mov 8(%r12), %rdx
+-    call set_value
+     mov 16(%r12), %rax
+     mov %rax, E_EXP(%r13)
++    mov (%r12), %rax            # key length
++    mov 8(%r12), %r14           # value length or number of fields
++    xor %ecx, %ecx              # type
++    cmp $24, %r15
++    je 1f
++    mov 24(%r12), %rcx
++1:
++    add %r15, %r12
++    add %rax, %r12              # past the key
++    test %rcx, %rcx
++    jnz 2f
++    mov %r13, %rdi
++    mov %r12, %rsi
++    mov %r14, %rdx
++    call set_value
+     movq $1, E_LIVE(%r13)
+-    mov (%r12), %rax
+-    add 8(%r12), %rax
+-    lea 24(%r12,%rax), %r12
++    add %r14, %r12
++    jmp 4f
++2:
++    call new_hash
++    mov %rax, E_VAL(%r13)
++    movq $0, E_VLEN(%r13)
++    movq $3, E_LIVE(%r13)
++3:
++    mov E_VAL(%r13), %rdi
++    lea 16(%r12), %rsi
++    mov (%r12), %rdx
++    lea (%rsi,%rdx), %rcx
++    mov 8(%r12), %r8
++    lea (%rcx,%r8), %r12
++    call field_set
++    dec %r14
++    jnz 3b
++4:
+     dec %rbp
+-    jmp 7b
+-8:
+-    jmp reply_ok
++    jmp ld_key
+ 
+     .section .note.GNU-stack,"",@progbits
+diff --git a/tests/bytes_fuzz.py b/tests/bytes_fuzz.py
+index 2496460..e1dfc37 100644
+--- a/tests/bytes_fuzz.py
++++ b/tests/bytes_fuzz.py
+@@ -18,7 +18,8 @@ from model import Model  # noqa: E402
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ BIN = os.path.join(ROOT, "build", "stash")
+ WORDS = [b"SET", b"GET", b"DEL", b"EXISTS", b"INCR", b"EXPIRE", b"TTL", b"TICK", b"KEYS", b"BEGIN", b"COMMIT",
+-         b"ROLLBACK", b"set", b"get", b"EX", b"ex", b"1", b"5", b"-3", b"0", b"a", b"b", b"*", b"a*", b"*\xff*",
++         b"ROLLBACK", b"set", b"get", b"HSET", b"HGET", b"HDEL", b"HLEN", b"HGETALL", b"HINCR", b"HSET", b"hset",
++         b"h", b"h", b"f", b"EX", b"ex", b"1", b"5", b"-3", b"0", b"a", b"b", b"*", b"a*", b"*\xff*",
+          b"\\", b"\"", b"\"\"", b"\"a b\"", b"\"\\n\"", b"\"\\\"\"", b"\xff", b"\xc3", b"\xc3\xa9", b"\x80",
+          b"\x00", b"\t", b"\r", b"\"x", b"x\"", b"\\\\", b"\xe6\x97\xa5", b"\xf0\x9f", b"9223372036854775807"]
+ 
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 28c33f9..6230b08 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -48,9 +48,42 @@ def cmdname(name, rng):
+     return "".join(c.lower() if rng.random() < 0.5 else c for c in name)
+ 
+ 
++HKEYS = ["h", "h2", "a", "b", "c", "", "user:1", "é", "k y"]
++FIELDS = ["f", "g", "name", "", "a b", "é", "日本", "n", "m", 'q"t', "nl\nx", "\\", "z", "Z", "aa", "a"]
++
++
++def gen_hash_line(rng):
++    k = lambda: tok(rng.choice(HKEYS if rng.random() < 0.8 else KEYS), rng)
++    f = lambda: tok(rng.choice(FIELDS), rng)
++    v = lambda: tok(rng.choice(VALUES), rng)
++    r = rng.random()
++    if r < 0.30:
++        n = rng.choice([1, 1, 1, 2, 2, 3, 5])
++        line = "%s %s %s" % (cmdname("HSET", rng), k(), " ".join("%s %s" % (f(), v()) for _ in range(n)))
++        if rng.random() < 0.05:
++            line += " " + f()
++        return line
++    if r < 0.45:
++        return "%s %s %s" % (cmdname("HGET", rng), k(), f())
++    if r < 0.60:
++        return "%s %s %s" % (cmdname("HDEL", rng), k(), " ".join(f() for _ in range(rng.randint(1, 4))))
++    if r < 0.68:
++        return "%s %s" % (cmdname("HLEN", rng), k())
++    if r < 0.80:
++        return "%s %s" % (cmdname("HGETALL", rng), k())
++    if r < 0.95:
++        return "%s %s %s %s" % (cmdname("HINCR", rng), k(), f(), v())
++    return rng.choice(["HSET", "HSET h", "HSET h f", "HSET h f v g", "HGET", "HGET h", "HGET h f g", "HDEL",
++                       "HDEL h", "HLEN", "HLEN h f", "HGETALL", "HGETALL h f", "HINCR", "HINCR h", "HINCR h f",
++                       "HINCR h f 1 2", "HINCR h f x 2", "HSETS h f v", "HGETAL h", "HGETALLL h",
++                       "HSET h \"f", "hincr h f \"\""])
++
++
+ def gen_line(rng):
++    if rng.random() < 0.35:
++        return gen_hash_line(rng)
+     r = rng.random()
+-    k = lambda: tok(rng.choice(KEYS), rng)
++    k = lambda: tok(rng.choice(KEYS if rng.random() < 0.7 else HKEYS), rng)
+     v = lambda: tok(rng.choice(VALUES), rng)
+     if r < 0.17:
+         line = "%s %s %s" % (cmdname("SET", rng), k(), v())
+@@ -113,7 +146,11 @@ def one_case(rng):
+         with open(os.path.join(cwd, "junk.txt"), "w") as f:
+             f.write(rng.choice(["this is not a snapshot\n", "STASH", "STASH1\r\n", "STASH1\r\n" + "\0" * 15,
+                                 "STASH1\r\n" + "\0" * 8 + "\1" + "\0" * 7, "{}", "x" * 100000,
+-                                "STASH1\r\n" + "\0" * 16 + "x"]))
++                                "STASH1\r\n" + "\0" * 16 + "x", "STASH2\r\n", "STASH2\r\n" + "\0" * 15,
++                                "STASH2\r\n" + "\0" * 8 + "\1" + "\0" * 7,
++                                "STASH2\r\n" + "\0" * 8 + "\1" + "\0" * 7 + "\1" + "\0" * 23 + "\1" + "\0" * 7 + "k",
++                                "STASH2\r\n" + "\0" * 8 + "\1" + "\0" * 7 + "\1" + "\0" * 23 + "\2" + "\0" * 7 + "k",
++                                "STASH2\r\n" + "\0" * 16 + "x"]))
+         fs["junk.txt"] = ("junk",)
+         open(os.path.join(cwd, "empty.txt"), "w").close()
+         fs["empty.txt"] = ("junk",)
+diff --git a/tests/hash_fuzz.py b/tests/hash_fuzz.py
+new file mode 100644
+index 0000000..1aa85cf
+--- /dev/null
++++ b/tests/hash_fuzz.py
+@@ -0,0 +1,159 @@
++#!/usr/bin/env python3
++"""Differential fuzzing of the hash commands with large field pools.
++
++Few keys, many fields: exercises growing field tables, hashes that are emptied
++and recreated (inside and outside transactions), expiry, rollback and
++snapshots of big hashes.  Also a few large fixed cases.
++
++usage: hash_fuzz.py [iterations] [seed]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from model import Model, quote  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++KEYS = ["h", "g", "s", "t", "big"]
++VALS = ["1", "-5", "x", "", "hello world", "9223372036854775807", "-9223372036854775808", "007", 'q"\\\n']
++
++
++def gen(rng, nfields, nlines):
++    fields = ["f%d" % i for i in range(nfields)] + ["", "é", "a b"]
++    f = lambda: quote(rng.choice(fields))
++    k = lambda: rng.choice(KEYS)
++    v = lambda: quote(rng.choice(VALS))
++    lines = []
++    for _ in range(nlines):
++        r = rng.random()
++        if r < 0.30:
++            lines.append("HSET %s %s" % (k(), " ".join("%s %s" % (f(), v()) for _ in range(rng.choice([1, 2, 10, 40])))))
++        elif r < 0.42:
++            lines.append("HDEL %s %s" % (k(), " ".join(f() for _ in range(rng.choice([1, 2, 10, 80])))))
++        elif r < 0.50:
++            lines.append("HINCR %s %s %s" % (k(), f(), rng.choice(["1", "-3", "9223372036854775807", "x"])))
++        elif r < 0.56:
++            lines.append("HGET %s %s" % (k(), f()))
++        elif r < 0.62:
++            lines.append("HGETALL %s" % k())
++        elif r < 0.66:
++            lines.append("HLEN %s" % k())
++        elif r < 0.70:
++            lines.append("DEL %s" % k())
++        elif r < 0.73:
++            lines.append("SET %s %s" % (k(), v()))
++        elif r < 0.76:
++            lines.append("INCR %s" % k())
++        elif r < 0.80:
++            lines.append("EXPIRE %s %d" % (k(), rng.randint(1, 4)))
++        elif r < 0.84:
++            lines.append("TICK %d" % rng.randint(0, 2))
++        elif r < 0.89:
++            lines.append("BEGIN")
++        elif r < 0.92:
++            lines.append("COMMIT")
++        elif r < 0.95:
++            lines.append("ROLLBACK")
++        elif r < 0.96:
++            lines.append("KEYS *")
++        elif r < 0.97:
++            lines.append("TTL %s" % k())
++        elif r < 0.985:
++            lines.append("SAVE snap%d" % rng.randint(0, 1))
++        else:
++            lines.append("LOAD snap%d" % rng.randint(0, 1))
++    lines += ["HGETALL %s" % key for key in KEYS] + ["KEYS *"]
++    return "\n".join(lines) + "\n"
++
++
++def run(text, cwd, fs):
++    p = subprocess.run([BIN], input=text.encode(), capture_output=True, cwd=cwd, timeout=120)
++    want = Model(fs).run(text)
++    return p.stdout.decode() == want and p.returncode == 0 and not p.stderr, p.stdout.decode(), want
++
++
++def report(text, got, want):
++    wl, gl = want.split("\n"), got.split("\n")
++    for n, (a, b) in enumerate(zip(wl, gl)):
++        if a != b:
++            print("  first differing output line %d:\n   want %r\n   got  %r" % (n, a[:300], b[:300]))
++            break
++    else:
++        print("  length differs: want %d lines, got %d" % (len(wl), len(gl)))
++    with open(os.path.join(ROOT, "build", "hash-fuzz-fail.txt"), "w") as f:
++        f.write(text)
++
++
++def fixed_cases():
++    bad = 0
++    rng = random.Random(3)
++    cases = []
++    n = 200000
++    lines = ["HSET big %s" % " ".join("f%d %d" % (rng.randrange(1 << 30), i) for i in range(1000)) for _ in range(n // 1000)]
++    lines += ["HLEN big", "HGETALL big", "BEGIN", "DEL big", "HSET big a 1", "HGETALL big", "ROLLBACK", "HLEN big",
++              "SAVE big.snap", "SET big x", "LOAD big.snap", "HLEN big", "HGETALL big"]
++    cases.append(("200k fields in one hash", lines))
++    lines = []
++    for i in range(100000):
++        lines.append("HSET key:%d a %d b x" % (i, i))
++    lines += ["KEYS key:9999*", "HGETALL key:77777", "SAVE many.snap", "LOAD many.snap", "HGET key:5 a", "HLEN key:99999"]
++    for i in range(0, 100000, 3):
++        lines.append("HDEL key:%d a b" % i)
++    lines += ["KEYS key:1234*", "EXISTS key:0 key:1 key:2 key:3"]
++    cases.append(("100k small hashes", lines))
++    lines = []
++    for i in range(200000):
++        lines.append("HSET q job %d" % i)
++        lines.append("HDEL q job" if i % 2 else "DEL q")
++    lines += ["EXISTS q", "HSET q a 1", "HGETALL q"]
++    cases.append(("400k create/remove cycles", lines))
++    lines = ["BEGIN"]
++    for i in range(100000):
++        lines.append("HINCR c f%d %d" % (i % 50, i))
++        if i % 1000 == 999:
++            lines.append(rng.choice(["BEGIN", "ROLLBACK", "COMMIT", "HDEL c f1 f2 f3", "DEL c"]))
++    lines += ["HGETALL c"] + ["ROLLBACK", "HGETALL c"] * 3
++    cases.append(("100k HINCR in transactions", lines))
++    lines = []
++    for i in range(3000):
++        lines += ["BEGIN", "HSET h a %d b %d" % (i, i), "EXPIRE h 2", "TICK 1", "HDEL h a b", "HSET h c 1", "TTL h",
++                  rng.choice(["ROLLBACK", "COMMIT"]), "HGETALL h", "TTL h", "TICK 1"]
++    cases.append(("expiring hashes in transactions", lines))
++    for name, lines in cases:
++        text = "\n".join(lines) + "\n"
++        with tempfile.TemporaryDirectory() as cwd:
++            t0 = time.time()
++            ok, got, want = run(text, cwd, {})
++            print("%-4s %-40s %.2fs" % ("ok" if ok else "FAIL", name, time.time() - t0))
++            if not ok:
++                bad += 1
++                report(text, got, want)
++    return bad
++
++
++def main():
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 200
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    bad = fixed_cases()
++    for i in range(iters):
++        rng = random.Random(seed * 7919 + i)
++        with tempfile.TemporaryDirectory() as cwd:
++            fs = {}
++            for _run in range(2):
++                text = gen(rng, rng.choice([3, 12, 70, 300, 2000]), rng.randint(10, 400))
++                ok, got, want = run(text, cwd, fs)
++                if not ok:
++                    print("MISMATCH at iteration", i, "seed", seed)
++                    report(text, got, want)
++                    return 1
++    print("ok: %d cases" % iters if not bad else "FAILURES: %d" % bad)
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/hash_snap.py b/tests/hash_snap.py
+new file mode 100644
+index 0000000..d10d4a4
+--- /dev/null
++++ b/tests/hash_snap.py
+@@ -0,0 +1,98 @@
++#!/usr/bin/env python3
++"""Snapshots with hashes: corrupted copies are rejected whole, old-format files load,
++saving is deterministic, and memory stays flat when hashes are overwritten or recreated."""
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++ok = True
++
++
++def run(text, cwd):
++    p = subprocess.run([BIN], input=text.encode(), capture_output=True, cwd=cwd)
++    return p.stdout.decode(), p.returncode, p.stderr
++
++
++def expect(name, got, want):
++    global ok
++    if got != want:
++        ok = False
++        print("FAIL", name, "\n  want", repr(want), "\n  got ", repr(got))
++
++
++with tempfile.TemporaryDirectory() as cwd:
++    out = run('HSET h b 2 a "x y" "" ""\nSET s str EX 7\nHSET e k v\nEXPIRE e 4\nHSET gone k v\nEXPIRE gone 1\n'
++              'TICK 2\nSAVE one\n', cwd)
++    expect("save", out, ("(integer) 3\nOK\n(integer) 1\n(integer) 1\n(integer) 1\n(integer) 1\n(integer) 2\nOK\n", 0, b""))
++    check = 'LOAD %s\nKEYS *\nHGETALL h\nHGETALL e\nTTL e\nTTL h\nGET s\nTTL s\nTICK 0\nHLEN gone\n'
++    loaded = ('OK\n(list) 3\n"e"\n"h"\n"s"\n(hash) 3\n"" ""\n"a" "x y"\n"b" "2"\n(hash) 1\n"k" "v"\n(integer) 2\n'
++              '(integer) -1\n"str"\n(integer) 5\n(integer) 2\n(integer) 0\n')
++    expect("load", run(check % "one", cwd), (loaded, 0, b""))
++    # deterministic: a different insertion history gives the same bytes
++    run('LOAD one\nHDEL h a b\nHSET h a "x y" b 2 zz 1\nHDEL h zz\nSAVE two\n', cwd)
++    snap = open(os.path.join(cwd, "one"), "rb").read()
++    expect("deterministic", open(os.path.join(cwd, "two"), "rb").read(), snap)
++    # every truncation and some corruptions are rejected and leave the store alone
++    variants = [snap[:n] for n in range(len(snap))] + [snap + b"\0", snap + snap, b"X" + snap[1:]]
++    for off in range(8, len(snap) - 7, 8):       # set the top bit of each word in turn: lengths, counts, expiries
++        b = bytearray(snap)
++        b[off + 7] |= 0x80
++        variants.append(bytes(b))
++    kept = 'HSET keep f 1\nTICK 9\nLOAD bad\nHGETALL keep\nTICK 0\n'
++    nbad = 0
++    for i, v in enumerate(variants):
++        with open(os.path.join(cwd, "bad"), "wb") as f:
++            f.write(v)
++        o = run(kept, cwd)
++        if o[0] == '(integer) 1\n(integer) 9\nERR bad snapshot\n(hash) 1\n"f" "1"\n(integer) 9\n' and o[1] == 0:
++            nbad += 1
++        elif not (o[0].startswith('(integer) 1\n(integer) 9\nOK\n') and o[1] == 0 and i >= len(snap) + 3):
++            ok = False                         # only a flipped bit inside string data may still load
++            print("FAIL variant", i, o)
++    print("rejected %d of %d corrupted snapshots" % (nbad, len(variants)))
++    # a hash with no fields, and an unknown type, are bad snapshots
++    hdr = b"STASH2\r\n" + struct.pack("<qq", 0, 1)
++    for name, body in (("no fields", struct.pack("<qqqq", 1, 0, 0, 1) + b"k"),
++                       ("type 2", struct.pack("<qqqq", 1, 0, 0, 2) + b"k"),
++                       ("short field", struct.pack("<qqqq", 1, 1, 0, 1) + b"k" + struct.pack("<qq", 1, 1) + b"f"),
++                       ("too many fields", struct.pack("<qqqq", 1, 2, 0, 1) + b"k" + struct.pack("<qq", 1, 1) + b"fv")):
++        with open(os.path.join(cwd, "bad"), "wb") as f:
++            f.write(hdr + body)
++        expect(name, run("LOAD bad\nKEYS *\n", cwd)[0], "ERR bad snapshot\n(list) 0\n")
++    with open(os.path.join(cwd, "good"), "wb") as f:
++        f.write(hdr + struct.pack("<qqqq", 1, 1, 0, 1) + b"k" + struct.pack("<qq", 1, 1) + b"fv")
++    expect("minimal hash", run("LOAD good\nHGETALL k\n", cwd)[0], 'OK\n(hash) 1\n"f" "v"\n')
++    # the format written before hashes existed
++    with open(os.path.join(cwd, "old"), "wb") as f:
++        f.write(b"STASH1\r\n" + struct.pack("<qq", 3, 2) + struct.pack("<qqq", 1, 1, 0) + b"a1"
++                + struct.pack("<qqq", 3, 9, 10) + b"b ctwo words")
++    expect("old format", run('LOAD old\nKEYS *\nGET a\nGET "b c"\nTTL "b c"\nHSET a f v\nHSET n f v\nSAVE new\nLOAD new\n'
++                             'KEYS *\n', cwd)[0],
++           'OK\n(list) 2\n"a"\n"b c"\n"1"\n"two words"\n(integer) 7\nERR wrong type\n(integer) 1\nOK\nOK\n'
++           '(list) 3\n"a"\n"b c"\n"n"\n')
++
++    # memory: overwriting fields, and emptying / recreating hashes, must not grow the heap
++    # (measured with /usr/bin/time so the figure is the child's own)
++    for name, text in (
++            ("overwrite fields", "".join("HSET h f %d g %d\nHINCR h n 1\n" % (i, i) for i in range(400000))),
++            ("hdel/hset cycles", "".join("HSET q job %d\nHDEL q job\n" % i for i in range(400000))),
++            ("del/hset cycles", "".join("HSET q job %d x y\nDEL q\n" % i for i in range(400000))),
++            ("expire cycles", "".join("HSET q a %d b 1\nEXPIRE q 1\nTICK 1\n" % i for i in range(300000)))):
++        with open(os.path.join(cwd, "in.txt"), "w") as f:
++            f.write(text)
++        t0 = time.time()
++        p = subprocess.run(["/usr/bin/time", "-f", "%M", BIN], stdin=open(os.path.join(cwd, "in.txt")),
++                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=cwd)
++        kb = int(p.stderr.split()[-1])
++        print("%-22s exit %d maxrss %d KB %.2fs" % (name, p.returncode, kb, time.time() - t0))
++        if p.returncode != 0 or kb > 8000:
++            ok = False
++            print("FAIL", name)
++
++print("OK" if ok else "FAILED")
++sys.exit(0 if ok else 1)
+diff --git a/tests/model.py b/tests/model.py
+index 95211ea..3759d14 100644
+--- a/tests/model.py
++++ b/tests/model.py
+@@ -105,7 +105,8 @@ def glob(pat, s):
+ 
+ class Model:
+     def __init__(self, fs=None):
+-        self.store = {}          # key -> (value, expiry or None)
++        self.store = {}          # key -> (value, expiry or None); value is a str, or a dict for a hash
++                                 # (hash dicts are never mutated in place, so shallow copies are snapshots)
+         self.clock = 0
+         self.txns = []           # saved copies of the store
+         self.fs = fs if fs is not None else {}   # path -> ("snap", store, clock) | ("junk",)
+@@ -136,10 +137,16 @@ class Model:
+         n = len(t)
+         counts = {"SET": (3, 5), "GET": (2,), "TTL": (2,), "TICK": (2,), "KEYS": (2,),
+                   "SAVE": (2,), "LOAD": (2,), "DEL": None, "EXISTS": None, "INCR": (2, 3),
+-                  "EXPIRE": (3,), "BEGIN": (1,), "COMMIT": (1,), "ROLLBACK": (1,)}
++                  "EXPIRE": (3,), "BEGIN": (1,), "COMMIT": (1,), "ROLLBACK": (1,),
++                  "HSET": "hset", "HGET": (3,), "HDEL": "hdel", "HLEN": (2,), "HGETALL": (2,), "HINCR": (4,)}
+         if cmd not in counts:
+             return ["ERR unknown command"]
+-        ok = n >= 2 if counts[cmd] is None else n in counts[cmd]
++        if counts[cmd] == "hset":
++            ok = n >= 4 and n % 2 == 0
++        elif counts[cmd] == "hdel":
++            ok = n >= 3
++        else:
++            ok = n >= 2 if counts[cmd] is None else n in counts[cmd]
+         if not ok:
+             return ["ERR wrong number of arguments"]
+         return getattr(self, "c_" + cmd)(t)
+@@ -157,9 +164,90 @@ class Model:
+ 
+     def c_GET(self, t):
+         if self.alive(t[1]):
++            if isinstance(self.store[t[1]][0], dict):
++                return ["ERR wrong type"]
+             return [quote(self.store[t[1]][0])]
+         return ["(nil)"]
+ 
++    def hash_of(self, k):
++        """(fields, expiry) of the hash at k; ({}, None) if k is missing; None if k holds a string."""
++        if not self.alive(k):
++            return {}, None
++        v, exp = self.store[k]
++        if not isinstance(v, dict):
++            return None
++        return v, exp
++
++    def c_HSET(self, t):
++        h = self.hash_of(t[1])
++        if h is None:
++            return ["ERR wrong type"]
++        d = dict(h[0])
++        new = 0
++        for i in range(2, len(t), 2):
++            if t[i] not in d:
++                new += 1
++            d[t[i]] = t[i + 1]
++        self.store[t[1]] = (d, h[1])
++        return ["(integer) %d" % new]
++
++    def c_HGET(self, t):
++        h = self.hash_of(t[1])
++        if h is None:
++            return ["ERR wrong type"]
++        if t[2] in h[0]:
++            return [quote(h[0][t[2]])]
++        return ["(nil)"]
++
++    def c_HDEL(self, t):
++        h = self.hash_of(t[1])
++        if h is None:
++            return ["ERR wrong type"]
++        d = dict(h[0])
++        c = 0
++        for f in t[2:]:
++            if f in d:
++                del d[f]
++                c += 1
++        if c:
++            if d:
++                self.store[t[1]] = (d, h[1])
++            else:
++                del self.store[t[1]]
++        return ["(integer) %d" % c]
++
++    def c_HLEN(self, t):
++        h = self.hash_of(t[1])
++        if h is None:
++            return ["ERR wrong type"]
++        return ["(integer) %d" % len(h[0])]
++
++    def c_HGETALL(self, t):
++        h = self.hash_of(t[1])
++        if h is None:
++            return ["ERR wrong type"]
++        return ["(hash) %d" % len(h[0])] + ["%s %s" % (quote(f), quote(h[0][f])) for f in sorted(h[0])]
++
++    def c_HINCR(self, t):
++        delta = parse_int(t[3])
++        if delta is None:
++            return ["ERR not an integer"]
++        h = self.hash_of(t[1])
++        if h is None:
++            return ["ERR wrong type"]
++        cur = 0
++        if t[2] in h[0]:
++            cur = parse_int(h[0][t[2]])
++            if cur is None:
++                return ["ERR not an integer"]
++        r = cur + delta
++        if r < I64_MIN or r > I64_MAX:
++            return ["ERR overflow"]
++        d = dict(h[0])
++        d[t[2]] = str(r)
++        self.store[t[1]] = (d, h[1])
++        return ["(integer) %d" % r]
++
+     def c_DEL(self, t):
+         c = 0
+         for k in t[1:]:
+@@ -179,6 +267,8 @@ class Model:
+                 return ["ERR not an integer"]
+         cur, exp = 0, None
+         if self.alive(t[1]):
++            if isinstance(self.store[t[1]][0], dict):
++                return ["ERR wrong type"]
+             cur = parse_int(self.store[t[1]][0])
+             exp = self.store[t[1]][1]
+             if cur is None:

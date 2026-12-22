@@ -1,0 +1,744 @@
+ build/stash   | Bin 0 -> 35152 bytes
+ src/main.c    | 388 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ tests/fuzz.py | 109 ++++++++++++++++-
+ 3 files changed, 481 insertions(+), 16 deletions(-)
+
+diff --git a/build/stash b/build/stash
+new file mode 100755
+index 0000000..d5ef520
+Binary files /dev/null and b/build/stash differ
+diff --git a/src/main.c b/src/main.c
+index 0a37515..c0f3c52 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -34,7 +34,7 @@ static char *xmemdup(const char *s, size_t n) {
+ 
+ /* ---------- the store ---------- */
+ 
+-enum { T_STR, T_HASH };
++enum { T_STR, T_HASH, T_LIST };
+ 
+ /* One field of a hash. */
+ typedef struct Field {
+@@ -52,6 +52,20 @@ typedef struct {
+     size_t count;
+ } FieldMap;
+ 
++/* One element of a list. */
++typedef struct {
++    char *s;
++    size_t len;
++} Elem;
++
++/* A list: a ring buffer, so both ends push and pop in constant time. */
++typedef struct {
++    Elem *items;
++    size_t cap; /* zero or a power of two */
++    size_t head;
++    size_t count;
++} List;
++
+ typedef struct Entry {
+     struct Entry *next;
+     uint64_t hash;
+@@ -61,6 +75,7 @@ typedef struct Entry {
+     char *val; /* T_STR only */
+     size_t vlen;
+     FieldMap fields; /* T_HASH only */
++    List list;       /* T_LIST only */
+     int has_exp;
+     int64_t exp;
+ } Entry;
+@@ -174,6 +189,64 @@ static void fmap_unlink(FieldMap *m, Field *f) {
+     }
+ }
+ 
++/* ----- list elements ----- */
++
++static void list_init(List *l) {
++    l->items = NULL;
++    l->cap = 0;
++    l->head = 0;
++    l->count = 0;
++}
++
++static Elem *list_at(const List *l, size_t i) {
++    return &l->items[(l->head + i) & (l->cap - 1)];
++}
++
++static void list_free(List *l) {
++    for (size_t i = 0; i < l->count; i++) free(list_at(l, i)->s);
++    free(l->items);
++    list_init(l);
++}
++
++/* Makes room for one more element. */
++static void list_reserve(List *l) {
++    if (l->count < l->cap) return;
++    size_t nc = l->cap ? l->cap * 2 : 4;
++    Elem *ni = xmalloc(nc * sizeof(Elem));
++    for (size_t i = 0; i < l->count; i++) ni[i] = *list_at(l, i);
++    free(l->items);
++    l->items = ni;
++    l->cap = nc;
++    l->head = 0;
++}
++
++static void list_push_head(List *l, Elem el) {
++    list_reserve(l);
++    l->head = (l->head + l->cap - 1) & (l->cap - 1);
++    l->items[l->head] = el;
++    l->count++;
++}
++
++static void list_push_tail(List *l, Elem el) {
++    list_reserve(l);
++    l->items[(l->head + l->count) & (l->cap - 1)] = el;
++    l->count++;
++}
++
++/* The list must not be empty. */
++static Elem list_pop_head(List *l) {
++    Elem el = l->items[l->head];
++    l->head = (l->head + 1) & (l->cap - 1);
++    l->count--;
++    return el;
++}
++
++/* The list must not be empty. */
++static Elem list_pop_tail(List *l) {
++    l->count--;
++    return l->items[(l->head + l->count) & (l->cap - 1)];
++}
++
+ /* ----- keys ----- */
+ 
+ static Entry *entry_new(const char *key, size_t klen, int type) {
+@@ -188,6 +261,7 @@ static Entry *entry_new(const char *key, size_t klen, int type) {
+     e->fields.buckets = NULL;
+     e->fields.nbuckets = 0;
+     e->fields.count = 0;
++    list_init(&e->list);
+     e->has_exp = 0;
+     e->exp = 0;
+     return e;
+@@ -210,10 +284,16 @@ static Entry *entry_new_hash(const char *key, size_t klen) {
+     return e;
+ }
+ 
++/* A new list with no elements and no expiry. */
++static Entry *entry_new_list(const char *key, size_t klen) {
++    return entry_new(key, klen, T_LIST);
++}
++
+ static void entry_free(Entry *e) {
+     free(e->key);
+     free(e->val);
+     if (e->type == T_HASH) fmap_free(&e->fields);
++    if (e->type == T_LIST) list_free(&e->list);
+     free(e);
+ }
+ 
+@@ -298,17 +378,22 @@ static int entry_expired(const Entry *e) {
+ /* ---------- transactions: an undo log with one mark per open BEGIN ----------
+  *
+  * While a transaction is open, every physical change to the store appends one record, and
+- * what the change displaced (a whole entry or one hash field) is handed to the record rather
+- * than freed. ROLLBACK plays the records back newest first, so each one finds the store
+- * exactly as its change left it; that is why records can refer to entries and fields by
+- * pointer. Dropping an expired key is such a change too. Nothing is logged outside a
++ * what the change displaced (a whole entry, one hash field or one list element) is handed to
++ * the record rather than freed. ROLLBACK plays the records back newest first, so each one
++ * finds the store exactly as its change left it; that is why records can refer to entries and
++ * fields by pointer and to list elements by end or position. Dropping an expired key is such a change too. Nothing is logged outside a
+  * transaction.
+  */
+ 
+ enum {
+     U_KEY,   /* entry `cur` took the place of entry `old` (either may be absent) */
+     U_FIELD, /* in hash `e`, field `curf` took the place of field `oldf` (either may be absent) */
+-    U_EXPIRY /* the expiry of `e` was has_exp/exp */
++    U_EXPIRY,    /* the expiry of `e` was has_exp/exp */
++    U_PUSH_HEAD, /* list `e` got a new first element */
++    U_PUSH_TAIL, /* list `e` got a new last element */
++    U_POP_HEAD,  /* list `e` lost its first element, `el` */
++    U_POP_TAIL,  /* list `e` lost its last element, `el` */
++    U_LSET       /* in list `e`, the element at position `idx` was `el` */
+ };
+ 
+ typedef struct {
+@@ -318,6 +403,8 @@ typedef struct {
+     Field *oldf, *curf;
+     int has_exp;
+     int64_t exp;
++    Elem el;
++    size_t idx;
+ } Undo;
+ 
+ static Undo *g_undo = NULL;
+@@ -337,6 +424,9 @@ static Undo *undo_push(int kind) {
+     u->oldf = u->curf = NULL;
+     u->has_exp = 0;
+     u->exp = 0;
++    u->el.s = NULL;
++    u->el.len = 0;
++    u->idx = 0;
+     return u;
+ }
+ 
+@@ -367,6 +457,49 @@ static void hash_swap(Entry *e, Field *old, Field *cur) {
+     }
+ }
+ 
++/* Adds a copy of the string to list `e`, at the tail or at the head. */
++static void list_push(Entry *e, int tail, const char *s, size_t n) {
++    Elem el;
++    el.s = xmemdup(s, n);
++    el.len = n;
++    if (tail)
++        list_push_tail(&e->list, el);
++    else
++        list_push_head(&e->list, el);
++    if (g_depth > 0) {
++        Undo *u = undo_push(tail ? U_PUSH_TAIL : U_PUSH_HEAD);
++        u->e = e;
++    }
++}
++
++/* Removes the last or the first element of list `e`, which must not be empty. */
++static void list_pop(Entry *e, int tail) {
++    Elem el = tail ? list_pop_tail(&e->list) : list_pop_head(&e->list);
++    if (g_depth > 0) {
++        Undo *u = undo_push(tail ? U_POP_TAIL : U_POP_HEAD);
++        u->e = e;
++        u->el = el;
++    } else {
++        free(el.s);
++    }
++}
++
++/* Replaces the element at `idx`, which must be inside list `e`, with a copy of the string. */
++static void list_set(Entry *e, size_t idx, const char *s, size_t n) {
++    Elem *p = list_at(&e->list, idx);
++    Elem old = *p;
++    p->s = xmemdup(s, n);
++    p->len = n;
++    if (g_depth > 0) {
++        Undo *u = undo_push(U_LSET);
++        u->e = e;
++        u->idx = idx;
++        u->el = old;
++    } else {
++        free(old.s);
++    }
++}
++
+ static void entry_set_expiry(Entry *e, int has_exp, int64_t exp) {
+     if (g_depth > 0) {
+         Undo *u = undo_push(U_EXPIRY);
+@@ -405,6 +538,7 @@ static void txn_commit(void) {
+         Undo *u = &g_undo[--g_undo_len];
+         if (u->old) entry_free(u->old);
+         if (u->oldf) field_free(u->oldf);
++        free(u->el.s);
+     }
+ }
+ 
+@@ -427,10 +561,28 @@ static void txn_rollback(void) {
+             }
+             if (u->oldf) fmap_link(&u->e->fields, u->oldf);
+             break;
+-        default:
++        case U_EXPIRY:
+             u->e->has_exp = u->has_exp;
+             u->e->exp = u->exp;
+             break;
++        case U_PUSH_HEAD:
++            free(list_pop_head(&u->e->list).s);
++            break;
++        case U_PUSH_TAIL:
++            free(list_pop_tail(&u->e->list).s);
++            break;
++        case U_POP_HEAD:
++            list_push_head(&u->e->list, u->el);
++            break;
++        case U_POP_TAIL:
++            list_push_tail(&u->e->list, u->el);
++            break;
++        case U_LSET: {
++            Elem *p = list_at(&u->e->list, u->idx);
++            free(p->s);
++            *p = u->el;
++            break;
++        }
+         }
+     }
+ }
+@@ -734,6 +886,8 @@ static int path_ok(const Token *t) {
+  * A string is "klen vlen expiry", the key bytes, a line end, the value bytes, a line end.
+  * A hash is "H klen nfields expiry", the key bytes, a line end, and then per field
+  * "flen vlen", the field bytes, a line end, the value bytes, a line end.
++ * A list is "L klen nelems expiry", the key bytes, a line end, and then per element, head
++ * first, "len", the element bytes, a line end.
+  * `expiry` is the absolute clock value, or "-" for none. Lengths are in bytes.
+  */
+ 
+@@ -753,6 +907,16 @@ static int snap_entry(FILE *f, const Entry *e) {
+         if (fprintf(f, "%zu %zu %s\n", e->klen, e->vlen, expbuf) < 0) return 0;
+         return snap_blob(f, e->key, e->klen) && snap_blob(f, e->val, e->vlen);
+     }
++    if (e->type == T_LIST) {
++        if (fprintf(f, "L %zu %zu %s\n", e->klen, e->list.count, expbuf) < 0) return 0;
++        if (!snap_blob(f, e->key, e->klen)) return 0;
++        for (size_t i = 0; i < e->list.count; i++) {
++            const Elem *el = list_at(&e->list, i);
++            if (fprintf(f, "%zu\n", el->len) < 0) return 0;
++            if (!snap_blob(f, el->s, el->len)) return 0;
++        }
++        return 1;
++    }
+     if (fprintf(f, "H %zu %zu %s\n", e->klen, e->fields.count, expbuf) < 0) return 0;
+     if (!snap_blob(f, e->key, e->klen)) return 0;
+     for (size_t i = 0; i < e->fields.nbuckets; i++) {
+@@ -853,6 +1017,21 @@ static int snap_fields(const char *buf, size_t n, size_t *pos, size_t nfields, E
+     return 0;
+ }
+ 
++/* Reads the elements of a list into `e`. */
++static int snap_elems(const char *buf, size_t n, size_t *pos, size_t nelems, Entry *e) {
++    for (size_t k = 0; k < nelems; k++) {
++        size_t len;
++        const char *s;
++        Elem el;
++        if (snap_size(buf, n, pos, '\n', &len) < 0) return -1;
++        if (snap_bytes(buf, n, pos, len, &s) < 0) return -1;
++        el.s = xmemdup(s, len);
++        el.len = len;
++        list_push_tail(&e->list, el);
++    }
++    return 0;
++}
++
+ /* Parses a snapshot into a fresh store. Returns 0 on success, -1 if it is not a snapshot. */
+ static int snapshot_parse(const char *buf, size_t n, Store *st, int64_t *clock_out) {
+     size_t pos = 0;
+@@ -868,16 +1047,19 @@ static int snapshot_parse(const char *buf, size_t n, Store *st, int64_t *clock_o
+     if (snap_size(buf, n, &pos, '\n', &count) < 0) return -1;
+     for (size_t k = 0; k < count; k++) {
+         size_t klen, vlen = 0, nfields = 0;
+-        int is_hash = 0;
++        int is_hash = 0, is_list = 0;
+         int has_exp = 0;
+         int64_t exp = 0;
+         const char *key, *val;
+         if (n - pos >= 2 && buf[pos] == 'H' && buf[pos + 1] == ' ') {
+             is_hash = 1;
+             pos += 2;
++        } else if (n - pos >= 2 && buf[pos] == 'L' && buf[pos + 1] == ' ') {
++            is_list = 1;
++            pos += 2;
+         }
+         if (snap_size(buf, n, &pos, ' ', &klen) < 0) return -1;
+-        if (is_hash) {
++        if (is_hash || is_list) {
+             if (snap_size(buf, n, &pos, ' ', &nfields) < 0 || nfields == 0) return -1;
+         } else {
+             if (snap_size(buf, n, &pos, ' ', &vlen) < 0) return -1;
+@@ -894,6 +1076,14 @@ static int snapshot_parse(const char *buf, size_t n, Store *st, int64_t *clock_o
+                 entry_free(e);
+                 return -1;
+             }
++        } else if (is_list) {
++            e = entry_new_list(key, klen);
++            e->has_exp = has_exp;
++            e->exp = exp;
++            if (snap_elems(buf, n, &pos, nfields, e) < 0) {
++                entry_free(e);
++                return -1;
++            }
+         } else {
+             if (snap_bytes(buf, n, &pos, vlen, &val) < 0) return -1;
+             e = entry_new_str(key, klen, val, vlen, has_exp, exp);
+@@ -1140,7 +1330,7 @@ static void cmd_keys(void) {
+ 
+ /* ----- hash commands ----- */
+ 
+-/* Looks up the key of a hash command. Returns 0, having answered, if it holds a string;
++/* Looks up the key of a hash command. Returns 0, having answered, if it holds another type;
+    otherwise 1 with *out the hash, or NULL when the key does not exist. */
+ static int hash_lookup(const Token *k, Entry **out) {
+     Entry *e = store_live(k->s, k->len);
+@@ -1290,6 +1480,168 @@ static void cmd_hincr(void) {
+     out_int(res);
+ }
+ 
++/* ----- list commands ----- */
++
++/* Looks up the key of a list command. Returns 0, having answered, if it holds another type;
++   otherwise 1 with *out the list, or NULL when the key does not exist. */
++static int list_lookup(const Token *k, Entry **out) {
++    Entry *e = store_live(k->s, k->len);
++    if (e && e->type != T_LIST) {
++        out_line("ERR wrong type");
++        return 0;
++    }
++    *out = e;
++    return 1;
++}
++
++/* Resolves an index against a list of `len` elements; returns 0 if it falls outside. */
++static int list_index(int64_t idx, size_t len, size_t *out) {
++    if (idx < 0) idx += (int64_t)len;
++    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) return 0;
++    *out = (size_t)idx;
++    return 1;
++}
++
++static void cmd_push(int tail) {
++    Token *t = g_tok;
++    if (g_ntok < 3) {
++        out_line("ERR wrong number of arguments");
++        return;
++    }
++    Entry *e;
++    if (!list_lookup(&t[1], &e)) return;
++    if (!e) {
++        e = entry_new_list(t[1].s, t[1].len);
++        store_swap(NULL, e);
++    }
++    for (size_t i = 2; i < g_ntok; i++) list_push(e, tail, t[i].s, t[i].len);
++    out_int((int64_t)e->list.count);
++}
++
++static void cmd_pop(int tail) {
++    Token *t = g_tok;
++    if (g_ntok != 2 && g_ntok != 3) {
++        out_line("ERR wrong number of arguments");
++        return;
++    }
++    int counted = g_ntok == 3;
++    int64_t count = 1;
++    if (counted) {
++        if (!parse_int(t[2].s, t[2].len, &count)) {
++            out_line("ERR not an integer");
++            return;
++        }
++        if (count < 0) {
++            out_line("ERR invalid count");
++            return;
++        }
++    }
++    Entry *e;
++    if (!list_lookup(&t[1], &e)) return;
++    if (!e) {
++        out_line(counted ? "(list) 0" : "(nil)");
++        return;
++    }
++    size_t n = e->list.count;
++    if ((uint64_t)count < (uint64_t)n) n = (size_t)count;
++    if (counted) printf("(list) %zu\n", n);
++    for (size_t i = 0; i < n; i++) {
++        const Elem *el = list_at(&e->list, tail ? e->list.count - 1 : 0);
++        out_string(el->s, el->len);
++        list_pop(e, tail);
++    }
++    /* The last element went: so does the key. */
++    if (e->list.count == 0) store_swap(e, NULL);
++}
++
++static void cmd_llen(void) {
++    if (g_ntok != 2) {
++        out_line("ERR wrong number of arguments");
++        return;
++    }
++    Entry *e;
++    if (!list_lookup(&g_tok[1], &e)) return;
++    out_int(e ? (int64_t)e->list.count : 0);
++}
++
++static void cmd_lindex(void) {
++    Token *t = g_tok;
++    if (g_ntok != 3) {
++        out_line("ERR wrong number of arguments");
++        return;
++    }
++    int64_t idx;
++    if (!parse_int(t[2].s, t[2].len, &idx)) {
++        out_line("ERR not an integer");
++        return;
++    }
++    Entry *e;
++    if (!list_lookup(&t[1], &e)) return;
++    size_t at;
++    if (e && list_index(idx, e->list.count, &at)) {
++        const Elem *el = list_at(&e->list, at);
++        out_string(el->s, el->len);
++    } else {
++        out_line("(nil)");
++    }
++}
++
++static void cmd_lrange(void) {
++    Token *t = g_tok;
++    if (g_ntok != 4) {
++        out_line("ERR wrong number of arguments");
++        return;
++    }
++    int64_t start, stop;
++    if (!parse_int(t[2].s, t[2].len, &start) || !parse_int(t[3].s, t[3].len, &stop)) {
++        out_line("ERR not an integer");
++        return;
++    }
++    Entry *e;
++    if (!list_lookup(&t[1], &e)) return;
++    int64_t len = e ? (int64_t)e->list.count : 0;
++    /* Resolve each index, then clamp the range to the list. */
++    if (start < 0) start += len;
++    if (stop < 0) stop += len;
++    if (start < 0) start = 0;
++    if (stop > len - 1) stop = len - 1;
++    if (!e || start > stop) {
++        out_line("(list) 0");
++        return;
++    }
++    printf("(list) %" PRId64 "\n", stop - start + 1);
++    for (int64_t i = start; i <= stop; i++) {
++        const Elem *el = list_at(&e->list, (size_t)i);
++        out_string(el->s, el->len);
++    }
++}
++
++static void cmd_lset(void) {
++    Token *t = g_tok;
++    if (g_ntok != 4) {
++        out_line("ERR wrong number of arguments");
++        return;
++    }
++    int64_t idx;
++    if (!parse_int(t[2].s, t[2].len, &idx)) {
++        out_line("ERR not an integer");
++        return;
++    }
++    Entry *e;
++    if (!list_lookup(&t[1], &e)) return;
++    if (!e) {
++        out_line("ERR no such key");
++        return;
++    }
++    size_t at;
++    if (!list_index(idx, e->list.count, &at)) {
++        out_line("ERR index out of range");
++        return;
++    }
++    list_set(e, at, t[3].s, t[3].len);
++    out_line("OK");
++}
++
+ static void cmd_save(void) {
+     if (g_ntok != 2) {
+         out_line("ERR wrong number of arguments");
+@@ -1381,6 +1733,22 @@ static void run_line(const char *line, size_t n) {
+         cmd_hgetall();
+     else if (word_is(c, "HINCR"))
+         cmd_hincr();
++    else if (word_is(c, "LPUSH"))
++        cmd_push(0);
++    else if (word_is(c, "RPUSH"))
++        cmd_push(1);
++    else if (word_is(c, "LPOP"))
++        cmd_pop(0);
++    else if (word_is(c, "RPOP"))
++        cmd_pop(1);
++    else if (word_is(c, "LLEN"))
++        cmd_llen();
++    else if (word_is(c, "LINDEX"))
++        cmd_lindex();
++    else if (word_is(c, "LRANGE"))
++        cmd_lrange();
++    else if (word_is(c, "LSET"))
++        cmd_lset();
+     else if (word_is(c, "SAVE") || word_is(c, "LOAD")) {
+         int save = word_is(c, "SAVE");
+         char *path = NULL;
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 4379267..145ee5c 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -107,7 +107,7 @@ def fold(s):
+ 
+ class Model:
+     def __init__(self, disk):
+-        self.d = {}  # key -> (value, expiry or None); value is a str, or a dict for a hash.
++        self.d = {}  # key -> (value, expiry or None); value is a str, a dict for a hash, or a tuple for a list.
+         # Hash dicts are never changed in place, so shallow copies of self.d are snapshots.
+         self.clock = 0
+         self.txn = []
+@@ -140,14 +140,16 @@ class Model:
+         c, n = fold(t[0]), len(t)
+         counts = {"SET": (3, 5), "GET": (2,), "TTL": (2,), "TICK": (2,), "KEYS": (2,), "SAVE": (2,),
+                   "LOAD": (2,), "INCR": (2, 3), "EXPIRE": (3,), "BEGIN": (1,), "COMMIT": (1,),
+-                  "ROLLBACK": (1,), "HGET": (3,), "HLEN": (2,), "HGETALL": (2,), "HINCR": (4,)}
++                  "ROLLBACK": (1,), "HGET": (3,), "HLEN": (2,), "HGETALL": (2,), "HINCR": (4,),
++                  "LPOP": (2, 3), "RPOP": (2, 3), "LLEN": (2,), "LINDEX": (3,), "LRANGE": (4,),
++                  "LSET": (4,)}
+         if c in ("DEL", "EXISTS"):
+             if n < 2:
+                 return ["ERR wrong number of arguments"]
+         elif c == "HSET":
+             if n < 4 or n % 2:
+                 return ["ERR wrong number of arguments"]
+-        elif c == "HDEL":
++        elif c in ("HDEL", "LPUSH", "RPUSH"):
+             if n < 3:
+                 return ["ERR wrong number of arguments"]
+         elif c in counts:
+@@ -167,7 +169,7 @@ class Model:
+             return ["OK"]
+         if c == "GET":
+             e = self.live(t[1])
+-            if e and isinstance(e[0], dict):
++            if e and not isinstance(e[0], str):
+                 return ["ERR wrong type"]
+             return [quote(e[0]) if e else "(nil)"]
+         if c == "DEL":
+@@ -188,7 +190,7 @@ class Model:
+             e = self.live(t[1])
+             cur, exp = 0, None
+             if e:
+-                if isinstance(e[0], dict):
++                if not isinstance(e[0], str):
+                     return ["ERR wrong type"]
+                 cur = to_int(e[0])
+                 exp = e[1]
+@@ -270,6 +272,73 @@ class Model:
+             h[t[2]] = str(r)
+             self.d[t[1]] = (h, exp)
+             return ["(integer) %d" % r]
++        if c in ("LPUSH", "RPUSH", "LPOP", "RPOP", "LLEN", "LINDEX", "LRANGE", "LSET"):
++            nums = []
++            if c in ("LPOP", "RPOP") and n == 3:
++                nums = [t[2]]
++            elif c in ("LINDEX", "LSET"):
++                nums = [t[2]]
++            elif c == "LRANGE":
++                nums = [t[2], t[3]]
++            nums = [to_int(x) for x in nums]
++            if None in nums:
++                return ["ERR not an integer"]
++            if c in ("LPOP", "RPOP") and nums and nums[0] < 0:
++                return ["ERR invalid count"]
++            e = self.live(t[1])
++            if e and not isinstance(e[0], tuple):
++                return ["ERR wrong type"]
++            l = list(e[0]) if e else []
++            exp = e[1] if e else None
++            ln = len(l)
++
++            def put():
++                if l:
++                    self.d[t[1]] = (tuple(l), exp)
++                else:
++                    self.d.pop(t[1], None)
++
++            if c == "LPUSH":
++                for a in t[2:]:
++                    l.insert(0, a)
++                put()
++                return ["(integer) %d" % len(l)]
++            if c == "RPUSH":
++                l.extend(t[2:])
++                put()
++                return ["(integer) %d" % len(l)]
++            if c in ("LPOP", "RPOP"):
++                if not nums:
++                    if not e:
++                        return ["(nil)"]
++                    x = l.pop(0) if c == "LPOP" else l.pop()
++                    put()
++                    return [quote(x)]
++                out = []
++                while l and len(out) < nums[0]:
++                    out.append(l.pop(0) if c == "LPOP" else l.pop())
++                if e:
++                    put()
++                return ["(list) %d" % len(out)] + [quote(x) for x in out]
++            if c == "LLEN":
++                return ["(integer) %d" % ln]
++            if c == "LINDEX":
++                i = nums[0] + ln if nums[0] < 0 else nums[0]
++                return [quote(l[i]) if 0 <= i < ln else "(nil)"]
++            if c == "LRANGE":
++                a, b = [x + ln if x < 0 else x for x in nums]
++                a = max(a, 0)
++                b = min(b, ln - 1)
++                out = l[a:b + 1] if a <= b else []
++                return ["(list) %d" % len(out)] + [quote(x) for x in out]
++            if not e:
++                return ["ERR no such key"]
++            i = nums[0] + ln if nums[0] < 0 else nums[0]
++            if not 0 <= i < ln:
++                return ["ERR index out of range"]
++            l[i] = t[3]
++            put()
++            return ["OK"]
+         if c == "BEGIN":
+             self.txn.append(dict(self.d))
+             return ["OK"]
+@@ -315,6 +384,9 @@ PATS = ["*", "a*", "*a", "?", "??", "a?", "*é*", "\\*", "a\\*", "a\\?", "\\", "
+ FIELDS = ["f", "g", "", "F", "f g", "é", "日本", "😀", 'q"q', "l\nm", "\\", "n", "\uffff", "\U00010000",
+           "fa", "z"]
+ HASH_SHARE = 0.4
++LIST_SHARE = 0.3
++IDX = ["0", "1", "2", "3", "-1", "-2", "-3", "-4", "5", "100", "-100", "x", "", "007", "-0", "+1",
++       "9223372036854775807", "-9223372036854775808", "9223372036854775808", "1.0", "4", "-5"]
+ FILES = ["s1", "s2", "bad", "missing", "no/dir", ".", "", "s 3"]
+ 
+ 
+@@ -335,6 +407,30 @@ def gen_line(rng):
+     v = lambda: tok(rng, rng.choice(VALS))
+     i = lambda: tok(rng, rng.choice(INTS))
+     name = lambda s: s if rng.random() < 0.7 else "".join(rng.choice((c.lower(), c.upper())) for c in s)
++    if rng.random() < LIST_SHARE:
++        x = lambda: tok(rng, rng.choice(IDX))
++        q = rng.random()
++        if q < 0.28:
++            return (f"{name(rng.choice(['LPUSH', 'RPUSH']))} {k()}"
++                    + "".join(" " + v() for _ in range(rng.randint(1, 4))))
++        if q < 0.40:
++            return f"{name(rng.choice(['LPOP', 'RPOP']))} {k()}"
++        if q < 0.52:
++            return f"{name(rng.choice(['LPOP', 'RPOP']))} {k()} {x()}"
++        if q < 0.58:
++            return f"{name('LLEN')} {k()}"
++        if q < 0.68:
++            return f"{name('LINDEX')} {k()} {x()}"
++        if q < 0.84:
++            return f"{name('LRANGE')} {k()} {x()} {x()}"
++        if q < 0.96:
++            return f"{name('LSET')} {k()} {x()} {v()}"
++        return rng.choice(["LPUSH", "LPUSH a", "RPUSH a", "RPUSH", "LPOP", "LPOP a 1 2", "RPOP",
++                           "RPOP a b c", "LLEN", "LLEN a b", "LINDEX a", "LINDEX a 0 1", "LRANGE a 0",
++                           "LRANGE a 0 1 2", "LRANGE a x y", "LRANGE a 0 y", "LSET a 0", "LSET a 0 b c",
++                           "LSET a x b", "LPOP a x", "LPOP a -1", "RPOP a -1", "LTRIM a 0 1",
++                           "LRANGE a 0 9223372036854775807", "LRANGE a -9223372036854775808 -1",
++                           'RPUSH a "b" "c', "lrange a 0 -1", "LPOP a 0", "RPOP a 0"])
+     if rng.random() < HASH_SHARE:
+         f = lambda: tok(rng, rng.choice(FIELDS))
+         q = rng.random()
+@@ -398,7 +494,7 @@ def main():
+     for seed in range(base, base + seeds):
+         rng = random.Random(seed)
+         # Half the seeds use few keys and fields, so that commands collide far more often.
+-        global KEYS, FIELDS, HASH_SHARE, INTS, FILES
++        global KEYS, FIELDS, HASH_SHARE, LIST_SHARE, INTS, FILES
+         KEYS, FIELDS, INTS, FILES = ALL_KEYS, ALL_FIELDS, ALL_INTS, ALL_FILES
+         if seed % 2:
+             KEYS = rng.sample(ALL_KEYS, rng.randint(2, 5))
+@@ -407,6 +503,7 @@ def main():
+             INTS = ["1", "2", "3", "5", "8", "1", "2", "4", "0", "-1", "x", "9223372036854775807"]
+             FILES = ["s1", "s2", "s1", "s2", "bad", "missing"]
+         HASH_SHARE = rng.choice([0.2, 0.4, 0.6])
++        LIST_SHARE = rng.choice([0.2, 0.4, 0.6])
+         with tempfile.TemporaryDirectory() as d:
+             with open(os.path.join(d, "bad"), "w") as f:
+                 f.write(rng.choice(["", "garbage\n", "STASH", "STASH-SNAPSHOT-1\n0 1\n", "0 0\n"]))

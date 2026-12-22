@@ -1,0 +1,1612 @@
+ src/main.s         | 989 +++++++++++++++++++++++++++++++++++++++++++++++++++--
+ tests/fuzz.py      |  65 ++++
+ tests/keys_fuzz.py | 282 +++++++++++++++
+ tests/model.py     | 118 ++++++-
+ 4 files changed, 1428 insertions(+), 26 deletions(-)
+
+diff --git a/src/main.s b/src/main.s
+index 516438b..afef424 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -7,7 +7,8 @@
+ #   3. output (buffered writers, number/string formatting)
+ #   4. memory (brk bump allocator, growable mmap regions)
+ #   5. the store (hash tables, hash values, list values, undo log)
+-#   6. command handlers (strings, then hashes, then lists, then databases)
++#   6. command handlers (strings, then hashes, then lists, then databases,
++#      then key management and list editing)
+ #   7. KEYS / HGETALL support (glob matching, sorting)
+ #   8. snapshots (SAVE / LOAD)
+ #
+@@ -91,9 +92,15 @@
+     .equ UL_RPOP, 4             # undo: put U_VAL back at the tail
+     .equ UL_SET, 5              # undo: put U_VAL back at index U_VLEN
+     .equ UK_SWAP, 6             # undo: swap the tables U_VAL and U_VLEN again
+-    .equ UK_TABLE, 7            # undo: give the table in U_ENTRY its old
++    .equ UK_EXT, 7              # one of the UX_ kinds below, kept in U_EXP
++    .equ UX_TABLE, 0            # undo: give the table in U_ENTRY its old
+                                 # T_BUCKETS, T_NB, T_NENT back, kept in
+                                 # U_LIVE, U_VAL, U_VLEN
++    .equ UX_LINSERT, 1          # undo: take the element at index U_VLEN out
++                                # of the list in U_ENTRY and free it
++    .equ UX_LREM, 2             # undo: put U_VLEN elements back into the
++                                # list in U_ENTRY; U_VAL is an array of
++                                # (index, element) pairs, by rising index
+     .equ U_PREV, 0
+     .equ U_ENTRY, 8
+     .equ U_LIVE, 16
+@@ -142,6 +149,15 @@ s_persist:
+ s_expiretime:
+     .ascii "expiretime"
+     .set s_expiretime_len, . - s_expiretime
++s_replace:
++    .ascii "replace"
++    .set s_replace_len, . - s_replace
++s_before:
++    .ascii "before"
++    .set s_before_len, . - s_before
++s_after:
++    .ascii "after"
++    .set s_after_len, . - s_after
+ 
+     # command table: name packed into 8 bytes (zero padded), handler
+     .balign 8
+@@ -224,6 +240,20 @@ cmdtab:
+     .quad cmd_getdel
+     .ascii "GETEX\0\0\0"
+     .quad cmd_getex
++    .ascii "TYPE\0\0\0\0"
++    .quad cmd_type
++    .ascii "RENAME\0\0"
++    .quad cmd_rename
++    .ascii "RENAMENX"
++    .quad cmd_renamenx
++    .ascii "COPY\0\0\0\0"
++    .quad cmd_copy
++    .ascii "LTRIM\0\0\0"
++    .quad cmd_ltrim
++    .ascii "LREM\0\0\0\0"
++    .quad cmd_lrem
++    .ascii "LINSERT\0"
++    .quad cmd_linsert
+     .quad 0
+     .quad 0
+ 
+@@ -637,6 +667,11 @@ reply_\name:
+     REPLY range, "ERR index out of range"
+     REPLY dbrange, "ERR invalid database"
+     REPLY samedb, "ERR same database"
++    REPLY samekey, "ERR same key"
++    REPLY tstring, "string"
++    REPLY thash, "hash"
++    REPLY tlist, "list"
++    REPLY tnone, "none"
+ 
+ # write_all(edi = fd, rsi = ptr, rdx = len) -> rax = 0, or -1 on error
+ write_all:
+@@ -1227,6 +1262,14 @@ hash_create:
+     mov %rax, %rdi
+     call log_undo
+     mov %rbx, %rdi
++    pop %rbx
++    # fall through
++# entry_set_hash(rdi = entry, already in the undo log) -> rax = the entry,
++# now holding an empty hash value with no expiry; the caller must add a
++# field.
++entry_set_hash:
++    push %rbx
++    mov %rdi, %rbx
+     call entry_drop_list
+     # Outside a transaction nothing else refers to a hash value this entry
+     # held before, so it is emptied and used again if that is cheap.
+@@ -1506,6 +1549,258 @@ list_slot:
+     lea (%rdx,%rax,8), %rax
+     ret
+ 
++# list_insert_at(rdi = list, rsi = index in 0..count, rdx = element): put
++# the element at that index; the shorter side of the list makes room.
++# Preserves rdi.
++list_insert_at:
++    mov L_COUNT(%rdi), %rax
++    cmp L_CAP(%rdi), %rax
++    jb 1f
++    push %rdx
++    call list_grow              # preserves rdi and rsi
++    pop %rdx
++1:
++    mov L_BUF(%rdi), %r8
++    mov L_CAP(%rdi), %r9
++    dec %r9                     # mask
++    mov L_COUNT(%rdi), %rcx
++    mov %rcx, %rax
++    sub %rsi, %rax              # elements from the index on
++    cmp %rax, %rsi
++    jae 3f
++    mov L_HEAD(%rdi), %r10      # nearer the head: the head moves down one
++    dec %r10                    # slot and the elements before the index
++    and %r9, %r10               # follow it, first one first
++    mov %r10, L_HEAD(%rdi)
++    mov %rsi, %rcx
++2:
++    test %rcx, %rcx
++    jz 5f
++    lea 1(%r10), %r11
++    and %r9, %r11
++    mov (%r8,%r11,8), %rax
++    mov %rax, (%r8,%r10,8)
++    mov %r11, %r10
++    dec %rcx
++    jmp 2b
++3:
++    mov L_HEAD(%rdi), %r10      # nearer the tail: the elements from the
++    add %rcx, %r10              # index on move up one slot, last one first
++    and %r9, %r10               # the free slot after the last element
++    mov %rax, %rcx
++4:
++    test %rcx, %rcx
++    jz 5f
++    lea -1(%r10), %r11
++    and %r9, %r11
++    mov (%r8,%r11,8), %rax
++    mov %rax, (%r8,%r10,8)
++    mov %r11, %r10
++    dec %rcx
++    jmp 4b
++5:
++    mov %rdx, (%r8,%r10,8)      # r10 is now the slot of that index
++    incq L_COUNT(%rdi)
++    ret
++
++# list_remove_at(rdi = list, rsi = index in 0..count-1) -> rax = the element
++# taken out; the shorter side of the list closes the gap.  Preserves rdi.
++list_remove_at:
++    mov L_BUF(%rdi), %r8
++    mov L_CAP(%rdi), %r9
++    dec %r9                     # mask
++    mov L_HEAD(%rdi), %r10
++    add %rsi, %r10
++    and %r9, %r10               # the element's slot
++    mov (%r8,%r10,8), %rax
++    mov L_COUNT(%rdi), %rcx
++    dec %rcx
++    mov %rcx, L_COUNT(%rdi)
++    sub %rsi, %rcx              # elements after it
++    cmp %rcx, %rsi
++    jae 3f
++    mov %rsi, %rcx              # nearer the head: the elements before it
++1:                              # move up one slot, last one first
++    test %rcx, %rcx
++    jz 2f
++    lea -1(%r10), %r11
++    and %r9, %r11
++    mov (%r8,%r11,8), %rdx
++    mov %rdx, (%r8,%r10,8)
++    mov %r11, %r10
++    dec %rcx
++    jmp 1b
++2:
++    mov L_HEAD(%rdi), %rcx
++    inc %rcx
++    and %r9, %rcx
++    mov %rcx, L_HEAD(%rdi)
++    ret
++3:                              # nearer the tail: the elements after it
++    test %rcx, %rcx             # move down one slot, first one first
++    jz 4f
++    lea 1(%r10), %r11
++    and %r9, %r11
++    mov (%r8,%r11,8), %rdx
++    mov %rdx, (%r8,%r10,8)
++    mov %r11, %r10
++    dec %rcx
++    jmp 3b
++4:
++    ret
++
++# list_unremove(rdi = list, rsi = array of (index, element) pairs by rising
++# index, rdx = their number, not 0): put those elements back at those
++# indexes, the indexes being those of the list as it will be.  The side of
++# the list with fewer elements to move makes room: filling from the tail
++# down, or from a lowered head up, no element is overwritten before it has
++# moved.
++list_unremove:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rsi, %r12
++    mov %rdx, %r13              # number of pairs
++1:
++    mov L_COUNT(%rdi), %rax
++    add %r13, %rax              # the length to be
++    cmp L_CAP(%rdi), %rax
++    jbe 2f
++    call list_grow              # preserves rdi
++    jmp 1b
++2:
++    mov L_BUF(%rdi), %r8
++    mov L_CAP(%rdi), %r9
++    dec %r9                     # mask
++    mov L_HEAD(%rdi), %r10
++    mov L_COUNT(%rdi), %rcx     # elements not yet moved (from the tail)
++    mov %rax, L_COUNT(%rdi)
++    mov %r13, %rdx
++    shl $4, %rdx
++    mov -16(%r12,%rdx), %rdx
++    inc %rdx                    # indexes to fill from the head: up to the
++    mov %rax, %r11              # last pair's
++    sub (%r12), %r11            # from the tail: down to the first pair's
++    cmp %r11, %rdx
++    jb 6f
++    mov %rax, %rdx              # indexes not yet filled
++3:
++    test %r13, %r13
++    jz 9f                       # the rest is in place already
++    dec %rdx
++    lea (%r10,%rdx), %r11
++    and %r9, %r11               # the slot to fill
++    mov %r13, %rax
++    shl $4, %rax
++    cmp %rdx, -16(%r12,%rax)
++    jne 4f
++    mov -8(%r12,%rax), %rax     # a removed element belongs here
++    mov %rax, (%r8,%r11,8)
++    dec %r13
++    jmp 3b
++4:
++    dec %rcx
++    lea (%r10,%rcx), %rbx
++    and %r9, %rbx
++    mov (%r8,%rbx,8), %rax
++    mov %rax, (%r8,%r11,8)
++    jmp 3b
++6:
++    sub %r13, %r10              # the head moves down by the number of pairs
++    and %r9, %r10
++    mov %r10, L_HEAD(%rdi)
++    xor %edx, %edx              # index to fill
++    mov %r13, %rcx              # index, from the new head, of the next
++    shl $4, %r13                # element to move
++    add %r12, %r13              # end of the pairs
++7:
++    cmp %r13, %r12
++    jae 9f                      # the rest is in place already
++    lea (%r10,%rdx), %r11
++    and %r9, %r11               # the slot to fill
++    cmp %rdx, (%r12)
++    jne 8f
++    mov 8(%r12), %rax           # a removed element belongs here
++    mov %rax, (%r8,%r11,8)
++    add $16, %r12
++    inc %rdx
++    jmp 7b
++8:
++    lea (%r10,%rcx), %rbx
++    and %r9, %rbx
++    mov (%r8,%rbx,8), %rax
++    mov %rax, (%r8,%r11,8)
++    inc %rcx
++    inc %rdx
++    jmp 7b
++9:
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# list_scan(rdi = list, rsi = ptr, rdx = len, rcx = index to start at,
++#           r8 = 1 to go towards the tail, -1 towards the head)
++# -> rax = index of the first element met that is that string, or -1.  A
++# start index outside the list (-1 included) finds nothing.
++list_scan:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rsi, %rbx
++    mov %r8, %r13
++    mov L_BUF(%rdi), %r8
++    mov L_CAP(%rdi), %r9
++    dec %r9                     # mask
++    mov L_HEAD(%rdi), %r10
++    mov L_COUNT(%rdi), %r11
++    xor %r12d, %r12d
++    test %rdx, %rdx
++    jz 1f
++    movzbl (%rbx), %r12d        # the first byte, looked at before the rest
++1:
++    cmp %r11, %rcx
++    jae 3f                      # past either end
++    lea (%r10,%rcx), %rax
++    and %r9, %rax
++    mov (%r8,%rax,8), %rdi      # the element
++    cmp %rdx, (%rdi)
++    jne 2f
++    test %rdx, %rdx
++    jz 4f
++    cmp %r12b, 8(%rdi)
++    jne 2f
++    add $8, %rdi
++    mov %rbx, %rsi
++    mov %rcx, %rax
++    mov %rdx, %rcx
++    repe cmpsb
++    mov %rax, %rcx              # (leaves the flags alone)
++    je 4f
++2:
++    add %r13, %rcx
++    jmp 1b
++3:
++    mov $-1, %rcx
++4:
++    mov %rcx, %rax
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# elem_eq(rdi = element, rsi = ptr, rdx = len) -> ZF set if the element is
++# that string.  Uses rcx, rsi, rdi only.
++elem_eq:
++    cmp %rdx, (%rdi)
++    jne 1f
++    add $8, %rdi
++    mov %rdx, %rcx
++    cmp %rcx, %rcx              # ZF=1 so empty strings compare equal
++    repe cmpsb
++1:
++    ret
++
+ # list_clear(rdi = list): free every element.  Only when nothing else can
+ # refer to them, that is outside a transaction.
+ list_clear:
+@@ -1561,6 +1856,15 @@ list_create:
+     mov %rax, %rbx
+     mov %rax, %rdi
+     call log_undo
++    mov %rbx, %rdi
++    pop %rbx
++    # fall through
++# entry_set_list(rdi = entry, already in the undo log) -> rax = the entry,
++# now holding an empty list value with no expiry; the caller must add an
++# element.
++entry_set_list:
++    push %rbx
++    mov %rdi, %rbx
+     # Outside a transaction nothing else refers to a list value this entry
+     # held before, so it is emptied and used again.
+     cmpq $0, depth(%rip)
+@@ -1608,6 +1912,32 @@ log_list:
+ 9:
+     ret
+ 
++# log_list_ext(rdi = list, rsi = UX_ kind, rdx = U_VAL, rcx = U_VLEN):
++# inside a transaction, remember a list editing operation the same way.
++log_list_ext:
++    cmpq $0, depth(%rip)
++    je 9f
++    push %rdi
++    push %rsi
++    push %rdx
++    push %rcx
++    mov $U_SIZE, %edi
++    call alloc
++    pop %rcx
++    pop %rdx
++    pop %rsi
++    pop %rdi
++    or $UK_EXT, %rdi
++    mov %rdi, U_ENTRY(%rax)
++    mov %rdx, U_VAL(%rax)
++    mov %rcx, U_VLEN(%rax)
++    mov %rsi, U_EXP(%rax)
++    mov undo_head(%rip), %rcx
++    mov %rcx, U_PREV(%rax)
++    mov %rax, undo_head(%rip)
++9:
++    ret
++
+ # parse_int_arg(rdi = ptr, rsi = len) -> rax = value, edx = 1 if valid else 0
+ # The syntax of an integer argument: that of parse_int, or a '+' followed by
+ # an integer that has no sign of its own.
+@@ -2165,15 +2495,29 @@ undo_special:
+     mov U_VLEN(%rbx), %rsi
+     jmp tbl_swap
+ 3:
+-    cmp $UK_TABLE, %ecx
++    cmp $UK_EXT, %ecx
+     jne 4f
+-    mov U_LIVE(%rbx), %rax
++    mov U_EXP(%rbx), %rax
++    cmp $UX_LINSERT, %rax
++    je 5f
++    cmp $UX_LREM, %rax
++    je 6f
++    mov U_LIVE(%rbx), %rax      # UX_TABLE
+     mov %rax, T_BUCKETS(%rdi)
+     mov U_VAL(%rbx), %rax
+     mov %rax, T_NB(%rdi)
+     mov U_VLEN(%rbx), %rax
+     mov %rax, T_NENT(%rdi)
+     ret
++5:
++    mov U_VLEN(%rbx), %rsi
++    call list_remove_at
++    mov %rax, %rdi
++    jmp lfree
++6:
++    mov U_VAL(%rbx), %rsi
++    mov U_VLEN(%rbx), %rdx
++    jmp list_unremove
+ 4:
+     cmp $UL_LPUSH, %ecx
+     jne 1f
+@@ -2891,12 +3235,13 @@ flush_table:
+     je 6f
+     mov $U_SIZE, %edi
+     call alloc
+-    lea UK_TABLE(%r14), %rcx
++    lea UK_EXT(%r14), %rcx
+     mov %rcx, U_ENTRY(%rax)
+     mov %r13, U_LIVE(%rax)
+     mov %r12, U_VAL(%rax)
+     mov T_NENT(%r14), %rcx
+     mov %rcx, U_VLEN(%rax)
++    movq $UX_TABLE, U_EXP(%rax)
+     mov undo_head(%rip), %rcx
+     mov %rcx, U_PREV(%rax)
+     mov %rax, undo_head(%rip)
+@@ -2964,10 +3309,33 @@ cmd_flushall:
+     jnz 1b
+     jmp reply_ok
+ 
+-# MOVE exchanges the states of the key's entries in the two databases and
+-# then marks the source entry as gone.  The source entry so inherits
+-# whatever dead value the target entry held, and every value stays owned by
+-# exactly one entry.
++# entry_give(rdi = source entry, rsi = target entry): the target entry gets
++# the source's value and expiry, and the source is gone.  The states of the
++# two entries are exchanged and the source then marked as gone, so it
++# inherits whatever value the target entry held and every value stays owned
++# by exactly one entry.  Both entries must be in the undo log already.
++# Uses rax and rcx only.
++entry_give:
++    mov E_VAL(%rdi), %rax
++    mov E_VAL(%rsi), %rcx
++    mov %rax, E_VAL(%rsi)
++    mov %rcx, E_VAL(%rdi)
++    mov E_VLEN(%rdi), %rax
++    mov E_VLEN(%rsi), %rcx
++    mov %rax, E_VLEN(%rsi)
++    mov %rcx, E_VLEN(%rdi)
++    mov E_LIVE(%rdi), %rax
++    mov E_LIVE(%rsi), %rcx
++    mov %rax, E_LIVE(%rsi)
++    and $-2, %rcx               # not live
++    mov %rcx, E_LIVE(%rdi)
++    mov E_EXP(%rdi), %rax
++    mov %rax, E_EXP(%rsi)
++    movq $0, E_EXP(%rdi)
++    ret
++
++# MOVE gives the key's entry in the target database the state of its entry
++# in the selected one (see entry_give).
+ cmd_move:
+     cmp $3, %r15
+     jne reply_args
+@@ -3000,22 +3368,9 @@ cmd_move:
+     call log_undo
+     mov %rbx, %rdi
+     call log_undo
+-    mov E_VAL(%rbx), %rax
+-    mov E_VAL(%r12), %rcx
+-    mov %rax, E_VAL(%r12)
+-    mov %rcx, E_VAL(%rbx)
+-    mov E_VLEN(%rbx), %rax
+-    mov E_VLEN(%r12), %rcx
+-    mov %rax, E_VLEN(%r12)
+-    mov %rcx, E_VLEN(%rbx)
+-    mov E_LIVE(%rbx), %rax
+-    mov E_LIVE(%r12), %rcx
+-    mov %rax, E_LIVE(%r12)
+-    and $-2, %rcx               # not live
+-    mov %rcx, E_LIVE(%rbx)
+-    mov E_EXP(%rbx), %rax
+-    mov %rax, E_EXP(%r12)
+-    movq $0, E_EXP(%rbx)
++    mov %rbx, %rdi
++    mov %r12, %rsi
++    call entry_give
+     mov $1, %edi
+     jmp out_integer
+ 8:
+@@ -3112,6 +3467,590 @@ cmd_keyspace:
+     add $NDB * 16, %rsp
+     ret
+ 
++# --- key management and list editing commands ---
++
++# same_name -> ZF set if tokens 1 and 2 are the same string.  Uses rcx, rsi,
++# rdi only.
++same_name:
++    mov 24(%r14), %rcx
++    cmp 40(%r14), %rcx
++    jne 1f
++    mov 16(%r14), %rdi
++    mov 32(%r14), %rsi
++    cmp %rcx, %rcx              # ZF=1 so empty names compare equal
++    repe cmpsb
++1:
++    ret
++
++cmd_type:
++    cmp $2, %r15
++    jne reply_args
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    test %rax, %rax
++    jz reply_tnone
++    testb $2, E_LIVE(%rax)
++    jnz reply_thash
++    testb $4, E_LIVE(%rax)
++    jnz reply_tlist
++    jmp reply_tstring
++
++# RENAME and RENAMENX differ in r13 only: 1 for RENAMENX
++cmd_rename:
++    xor %r13d, %r13d
++    jmp 1f
++cmd_renamenx:
++    mov $1, %r13d
++1:
++    cmp $3, %r15
++    jne reply_args
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    test %rax, %rax
++    jz reply_nokey
++    mov %rax, %rbx              # the key's entry
++    call same_name
++    je 3f
++    test %r13, %r13
++    jz 2f
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call find_live
++    test %rax, %rax
++    jnz 4f                      # RENAMENX: the new name is taken
++2:
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call find_or_create
++    mov %rax, %r12              # the new name's entry
++    mov %rax, %rdi
++    call log_undo
++    mov %rbx, %rdi
++    call log_undo
++    mov %rbx, %rdi
++    mov %r12, %rsi
++    call entry_give
++    test %r13, %r13
++    jz reply_ok
++    mov $1, %edi
++    jmp out_integer
++3:                              # its own name: nothing changes
++    test %r13, %r13
++    jz reply_ok
++4:
++    xor %edi, %edi
++    jmp out_integer
++
++cmd_copy:
++    cmp $3, %r15
++    jb reply_args
++    cmp $6, %r15
++    ja reply_args
++    mov curdb(%rip), %rbp       # the target table
++    xor %r12d, %r12d            # 1 once REPLACE was read
++    xor %r13d, %r13d            # 1 once DB was read
++    mov $3, %ebx                # token index
++cp_option:
++    cmp %r15, %rbx
++    jae cp_checked
++    mov %rbx, %rax
++    shl $4, %rax
++    lea (%r14,%rax), %rdi
++    lea s_db(%rip), %rsi
++    mov $s_db_len, %edx
++    call word_eq
++    jne 1f
++    test %r13, %r13
++    jnz reply_syntax            # DB twice
++    lea 1(%rbx), %rax
++    cmp %r15, %rax
++    jae reply_syntax            # DB without an index
++    shl $4, %rax
++    mov (%r14,%rax), %rdi
++    mov 8(%r14,%rax), %rsi
++    call parse_db
++    jc cp_ret
++    mov %rax, %rbp
++    mov $1, %r13d
++    add $2, %rbx
++    jmp cp_option
++1:
++    mov %rbx, %rax
++    shl $4, %rax
++    lea (%r14,%rax), %rdi
++    lea s_replace(%rip), %rsi
++    mov $s_replace_len, %edx
++    call word_eq
++    jne reply_syntax            # neither word
++    test %r12, %r12
++    jnz reply_syntax            # REPLACE twice
++    mov $1, %r12d
++    inc %rbx
++    jmp cp_option
++cp_checked:
++    cmp curdb(%rip), %rbp
++    jne 1f
++    call same_name
++    je reply_samekey
++1:
++    mov 16(%r14), %rdi
++    mov 24(%r14), %rsi
++    call find_live
++    test %rax, %rax
++    jz cp_zero                  # nothing to copy
++    mov %rax, %r13              # the source entry
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    mov %rbp, %rdx
++    call find_live_in
++    test %rax, %rax
++    jz 2f
++    test %r12, %r12
++    jz cp_zero                  # the destination exists, and no REPLACE
++2:
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    mov %rbp, %rdx
++    call tbl_find_or_create
++    mov %rax, %r12              # the destination entry
++    incq T_COUNT(%rbp)
++    mov %rax, %rdi
++    call log_undo
++    # The tokens are done with: from here rbx, rbp, r14 and r15 are free.
++    testb $2, E_LIVE(%r13)
++    jnz cp_hash
++    testb $4, E_LIVE(%r13)
++    jnz cp_list
++    mov %r12, %rdi
++    call entry_drop_list
++    mov %r12, %rdi
++    mov E_VAL(%r13), %rsi
++    mov E_VLEN(%r13), %rdx
++    call set_value
++    movq $1, E_LIVE(%r12)
++    jmp cp_done
++cp_hash:                        # a new hash value with the same fields
++    mov %r12, %rdi
++    call entry_set_hash
++    mov E_VAL(%r12), %rbp
++    mov E_VAL(%r13), %rax
++    mov T_BUCKETS(%rax), %r14
++    mov T_NB(%rax), %r15
++    lea (%r14,%r15,8), %r15     # end of the source's bucket array
++1:
++    mov (%r14), %rbx
++2:
++    test %rbx, %rbx
++    jz 4f
++    testb $1, E_LIVE(%rbx)
++    jz 3f
++    mov %rbp, %rdi
++    mov E_KEY(%rbx), %rsi
++    mov E_KLEN(%rbx), %rdx
++    mov E_VAL(%rbx), %rcx
++    mov E_VLEN(%rbx), %r8
++    call field_set
++3:
++    mov E_NEXT(%rbx), %rbx
++    jmp 2b
++4:
++    add $8, %r14
++    cmp %r15, %r14
++    jb 1b
++    jmp cp_done
++cp_list:                        # a new list value with copies of the elements
++    mov %r12, %rdi
++    call entry_set_list
++    mov E_VAL(%r12), %rbp
++    mov E_VAL(%r13), %r14
++    xor %ebx, %ebx
++1:
++    cmp L_COUNT(%r14), %rbx
++    jae cp_done
++    mov %r14, %rdi
++    mov %rbx, %rsi
++    call list_slot
++    mov (%rax), %rax
++    lea 8(%rax), %rdi
++    mov (%rax), %rsi
++    call elem_new
++    mov %rbp, %rdi
++    mov %rax, %rsi
++    call list_push_tail
++    inc %rbx
++    jmp 1b
++cp_done:
++    mov E_EXP(%r13), %rax
++    mov %rax, E_EXP(%r12)
++    mov $1, %edi
++    jmp out_integer
++cp_zero:
++    xor %edi, %edi
++    jmp out_integer
++cp_ret:
++    ret
++
++# drop_one(rsi = 0 for the head, 1 for the tail): take one element off the
++# list rbp and forget it.  Preserves rbx, r12-r15.
++drop_one:
++    push %rbx
++    mov %rsi, %rbx
++    mov %rbp, %rdi
++    test %rsi, %rsi
++    jnz 1f
++    call list_pop_head
++    jmp 2f
++1:
++    call list_pop_tail
++2:
++    cmpq $0, depth(%rip)
++    jne 3f
++    mov %rax, %rdi
++    pop %rbx
++    jmp lfree
++3:
++    mov %rbp, %rdi              # the undo log keeps the element
++    lea UL_LPOP(%rbx), %rsi
++    mov %rax, %rdx
++    xor %ecx, %ecx
++    pop %rbx
++    jmp log_list
++
++cmd_ltrim:
++    cmp $4, %r15
++    jne reply_args
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call parse_int_arg
++    test %edx, %edx
++    jz reply_notint
++    mov %rax, %r12              # start
++    mov 48(%r14), %rdi
++    mov 56(%r14), %rsi
++    call parse_int_arg
++    test %edx, %edx
++    jz reply_notint
++    mov %rax, %r13              # stop
++    call list_key
++    jc 9f
++    test %rax, %rax
++    jz reply_ok
++    mov %rax, %rbx              # the key's entry
++    mov E_VAL(%rax), %rbp       # the list value
++    mov L_COUNT(%rbp), %rcx
++    test %r12, %r12             # the range, resolved as LRANGE does
++    jns 1f
++    add %rcx, %r12
++    jns 1f
++    xor %r12d, %r12d
++1:
++    test %r13, %r13
++    jns 2f
++    add %rcx, %r13
++    js 4f
++2:
++    cmp %rcx, %r13
++    jl 3f
++    lea -1(%rcx), %r13
++3:
++    cmp %r13, %r12
++    jg 4f
++    sub %r13, %rcx              # r12 elements go at the head and
++    dec %rcx                    # count - 1 - stop at the tail
++    mov %rcx, %r13
++    jmp 5f
++4:
++    mov %rcx, %r12              # nothing is kept
++    xor %r13d, %r13d
++5:
++    test %r13, %r13
++    jz 6f
++    mov $1, %esi
++    call drop_one
++    dec %r13
++    jmp 5b
++6:
++    test %r12, %r12
++    jz 7f
++    xor %esi, %esi
++    call drop_one
++    dec %r12
++    jmp 6b
++7:
++    cmpq $0, L_COUNT(%rbp)
++    jne reply_ok
++    mov %rbx, %rdi              # no element left: the key goes too
++    call log_undo
++    andq $-2, E_LIVE(%rbx)
++    jmp reply_ok
++9:
++    ret
++
++    # frame of cmd_lrem
++    .equ LR_FIRST, 0            # index of the first element found
++    .equ LR_LAST, 8             # index of the last element found
++    .equ LR_K, 16               # number of elements found: the answer
++    .equ LR_ENTRY, 24           # the key's entry
++    .equ LR_W, 32               # index the next element that stays moves to
++    .equ LR_FRAME, 40
++
++cmd_lrem:
++    cmp $4, %r15
++    jne reply_args
++    mov 32(%r14), %rdi
++    mov 40(%r14), %rsi
++    call parse_int_arg
++    test %edx, %edx
++    jz reply_notint
++    mov %rax, %r12              # count
++    call list_key
++    jc lr_ret
++    test %rax, %rax
++    jz lr_zero
++    sub $LR_FRAME, %rsp
++    mov %rax, LR_ENTRY(%rsp)
++    mov E_VAL(%rax), %rbp       # the list value
++    # Look for equal elements from the head or, for a negative count, from
++    # the tail, until there are as many as the count asks for.  The elements
++    # that go are then all the equal ones from the first to the last found.
++    mov $1, %r15d               # the direction
++    xor %r13d, %r13d            # index to look from
++    test %r12, %r12
++    jns 1f
++    neg %r12                    # (2^63 for the lowest count)
++    mov $-1, %r15
++    mov L_COUNT(%rbp), %r13
++    dec %r13
++1:
++    xor %ebx, %ebx              # elements found
++2:
++    mov %rbp, %rdi
++    mov 48(%r14), %rsi
++    mov 56(%r14), %rdx
++    mov %r13, %rcx
++    mov %r15, %r8
++    call list_scan
++    test %rax, %rax
++    js 4f                       # no more
++    test %rbx, %rbx
++    jnz 3f
++    mov %rax, LR_FIRST(%rsp)
++3:
++    mov %rax, LR_LAST(%rsp)
++    inc %rbx
++    lea (%rax,%r15), %r13
++    cmp %r12, %rbx
++    jne 2b                      # (a count of 0 is never reached)
++4:
++    test %rbx, %rbx
++    jz lr_none
++    mov %rbx, LR_K(%rsp)
++    mov LR_FIRST(%rsp), %r12    # lowest index that goes
++    mov LR_LAST(%rsp), %r13     # highest index that goes
++    test %r15, %r15
++    jns 5f
++    xchg %r12, %r13
++5:
++    # Inside a transaction the elements are kept, with their indexes, in an
++    # array for ROLLBACK; outside they are freed.
++    xor %r15d, %r15d            # next pair of the array, or 0
++    cmpq $0, depth(%rip)
++    je 6f
++    mov %rbx, %rdi
++    shl $4, %rdi
++    call alloc
++    mov %rax, %r15
++    mov %rbp, %rdi
++    mov $UX_LREM, %esi
++    mov %rax, %rdx
++    mov %rbx, %rcx
++    call log_list_ext
++6:
++    # The gaps are closed by the side of the list with fewer elements:
++    # those after the highest index move down, or those before the lowest
++    # move up.
++    mov L_COUNT(%rbp), %rax
++    sub %r13, %rax
++    dec %rax                    # elements after the highest index
++    cmp %r12, %rax
++    ja lr_up
++    mov %r12, LR_W(%rsp)        # r12 = index of the element looked at
++lr_down:
++    cmp %r13, %r12
++    ja lr_down_rest
++    mov %rbp, %rdi
++    mov %r12, %rsi
++    call list_slot
++    mov (%rax), %rbx            # the element
++    mov %rbx, %rdi
++    mov 48(%r14), %rsi
++    mov 56(%r14), %rdx
++    call elem_eq
++    jne 2f
++    test %r15, %r15
++    jz 1f
++    mov %r12, (%r15)            # its index
++    mov %rbx, 8(%r15)
++    add $16, %r15
++    jmp 3f
++1:
++    mov %rbx, %rdi
++    call lfree
++    jmp 3f
++2:
++    mov %rbp, %rdi
++    mov LR_W(%rsp), %rsi
++    call list_slot
++    mov %rbx, (%rax)
++    incq LR_W(%rsp)
++3:
++    inc %r12
++    jmp lr_down
++lr_down_rest:
++    cmp L_COUNT(%rbp), %r12
++    jae lr_done
++    mov %rbp, %rdi
++    mov %r12, %rsi
++    call list_slot
++    mov (%rax), %rbx
++    mov LR_W(%rsp), %rsi
++    call list_slot              # preserves rdi
++    mov %rbx, (%rax)
++    incq LR_W(%rsp)
++    inc %r12
++    jmp lr_down_rest
++lr_up:
++    test %r15, %r15
++    jz 1f
++    mov LR_K(%rsp), %rax        # the array is filled from its end, so the
++    shl $4, %rax                # indexes still rise
++    add %rax, %r15
++1:
++    mov %r13, LR_W(%rsp)        # r13 = index of the element looked at
++lr_up_next:
++    cmp %r12, %r13
++    jl lr_up_rest               # (r13 gets to -1 when the lowest index is 0)
++    mov %rbp, %rdi
++    mov %r13, %rsi
++    call list_slot
++    mov (%rax), %rbx            # the element
++    mov %rbx, %rdi
++    mov 48(%r14), %rsi
++    mov 56(%r14), %rdx
++    call elem_eq
++    jne 3f
++    test %r15, %r15
++    jz 2f
++    sub $16, %r15
++    mov %r13, (%r15)            # its index
++    mov %rbx, 8(%r15)
++    jmp 4f
++2:
++    mov %rbx, %rdi
++    call lfree
++    jmp 4f
++3:
++    mov %rbp, %rdi
++    mov LR_W(%rsp), %rsi
++    call list_slot
++    mov %rbx, (%rax)
++    decq LR_W(%rsp)
++4:
++    dec %r13
++    jmp lr_up_next
++lr_up_rest:
++    test %r13, %r13
++    js 5f
++    mov %rbp, %rdi
++    mov %r13, %rsi
++    call list_slot
++    mov (%rax), %rbx
++    mov LR_W(%rsp), %rsi
++    call list_slot              # preserves rdi
++    mov %rbx, (%rax)
++    decq LR_W(%rsp)
++    dec %r13
++    jmp lr_up_rest
++5:
++    mov L_HEAD(%rbp), %rax      # the head is now that many slots further
++    add LR_K(%rsp), %rax
++    mov L_CAP(%rbp), %rcx
++    dec %rcx
++    and %rcx, %rax
++    mov %rax, L_HEAD(%rbp)
++lr_done:
++    mov LR_K(%rsp), %r13
++    mov LR_ENTRY(%rsp), %rbx
++    add $LR_FRAME, %rsp
++    sub %r13, L_COUNT(%rbp)
++    jnz 6f
++    mov %rbx, %rdi              # no element left: the key goes too
++    call log_undo
++    andq $-2, E_LIVE(%rbx)
++6:
++    mov %r13, %rdi
++    jmp out_integer
++lr_none:
++    add $LR_FRAME, %rsp
++lr_zero:
++    xor %edi, %edi
++    jmp out_integer
++lr_ret:
++    ret
++
++cmd_linsert:
++    cmp $5, %r15
++    jne reply_args
++    xor %r13d, %r13d            # 0 for BEFORE, 1 for AFTER
++    lea 32(%r14), %rdi
++    lea s_before(%rip), %rsi
++    mov $s_before_len, %edx
++    call word_eq
++    je 1f
++    lea 32(%r14), %rdi
++    lea s_after(%rip), %rsi
++    mov $s_after_len, %edx
++    call word_eq
++    jne reply_syntax
++    mov $1, %r13d
++1:
++    call list_key
++    jc 9f
++    xor %edi, %edi
++    test %rax, %rax
++    jz out_integer
++    mov E_VAL(%rax), %rbp       # the list value
++    mov %rbp, %rdi
++    mov 48(%r14), %rsi
++    mov 56(%r14), %rdx
++    xor %ecx, %ecx
++    mov $1, %r8d
++    call list_scan
++    test %rax, %rax
++    js 8f                       # no element equals the pivot
++    lea (%rax,%r13), %r12       # the index the new element gets
++    mov 64(%r14), %rdi
++    mov 72(%r14), %rsi
++    call elem_new
++    mov %rbp, %rdi
++    mov %r12, %rsi
++    mov %rax, %rdx
++    call list_insert_at
++    mov %rbp, %rdi
++    mov $UX_LINSERT, %esi
++    xor %edx, %edx
++    mov %r12, %rcx
++    call log_list_ext
++    mov L_COUNT(%rbp), %rdi
++    jmp out_integer
++8:
++    mov $-1, %rdi
++    jmp out_integer
++9:
++    ret
++
+ # ---------------------------------------------------------------------------
+ # 7. KEYS / HGETALL support
+ # ---------------------------------------------------------------------------
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 40301b8..983b20b 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -161,7 +161,72 @@ def gen_db_line(rng):
+                        "MOVE \"a\" \"1\""])
+ 
+ 
++COUNTS = ["0", "1", "2", "3", "-1", "-2", "-3", "5", "-5", "+1", "+0", "9223372036854775807",
++          "-9223372036854775808", "-9223372036854775807", "9223372036854775808", "x", "", "-0", "01", "1.0"]
++LVALS = ["a", "b", "c", "a", "b", "", "1", "x y", "é", "A"]
++
++
++def gen_key_line(rng):
++    """The key management and list editing commands."""
++    k = lambda: tok(rng.choice(rng.choice([KEYS, HKEYS, LKEYS, LKEYS])), rng)
++    d = lambda: tok(rng.choice(DBS), rng)
++    ix = lambda: tok(rng.choice(INDEXES), rng)
++    lv = lambda: tok(rng.choice(LVALS if rng.random() < 0.8 else VALUES), rng)
++    r = rng.random()
++    if r < 0.10:
++        return "%s %s" % (cmdname("TYPE", rng), k())
++    if r < 0.22:
++        return "%s %s %s" % (cmdname(rng.choice(["RENAME", "RENAMENX"]), rng), k(), k())
++    if r < 0.26:
++        key = k()
++        return "%s %s %s" % (cmdname(rng.choice(["RENAME", "RENAMENX"]), rng), key, key)
++    if r < 0.46:
++        src = k()
++        line = "%s %s %s" % (cmdname("COPY", rng), src, src if rng.random() < 0.12 else k())
++        opts = []
++        for _ in range(rng.choice([0, 0, 1, 1, 1, 2, 2, 3])):
++            q = rng.random()
++            if q < 0.45:
++                opts.append("%s %s" % (tok(rng.choice(["DB", "DB", "db", "Db", "dB"]), rng), d()))
++            elif q < 0.9:
++                opts.append(tok(rng.choice(["REPLACE", "REPLACE", "replace", "Replace", "rEPLACe"]), rng))
++            else:
++                opts.append(tok(rng.choice(["DB", "REPLAC", "REPLACES", "D", "DBS", "", "1", "EX", "replåce",
++                                            "K", "db\\"]), rng))
++        return " ".join([line] + opts)
++    if r < 0.50:
++        return "%s %s %s" % (cmdname("LPUSH" if rng.random() < 0.3 else "RPUSH", rng), k(),
++                             " ".join(lv() for _ in range(rng.choice([1, 2, 3, 6, 12]))))
++    if r < 0.62:
++        return "%s %s %s %s" % (cmdname("LTRIM", rng), k(), ix(), ix())
++    if r < 0.76:
++        return "%s %s %s %s" % (cmdname("LREM", rng), k(), tok(rng.choice(COUNTS), rng), lv())
++    if r < 0.90:
++        w = rng.choice(["BEFORE", "AFTER", "BEFORE", "AFTER", "before", "after", "Before", "aFTER", "BEFOR",
++                        "AFTERS", "", "0", "BEFORE\\", "beforé"])
++        return "%s %s %s %s %s" % (cmdname("LINSERT", rng), k(), tok(w, rng) if w else '""', lv(), lv())
++    if r < 0.94:
++        return "%s %s 0 -1" % (cmdname("LRANGE", rng), k())
++    return rng.choice(["TYPE", "TYPE a b", "RENAME", "RENAME a", "RENAME a b c", "RENAMENX", "RENAMENX a",
++                       "RENAMENX a b c", "COPY", "COPY a", "COPY a b DB 1 REPLACE x", "COPY a b c d e f g",
++                       "COPY a b DB", "COPY a b REPLACE DB", "COPY a b DB REPLACE", "COPY a b DB 1 DB",
++                       "COPY a b REPLACE REPLACE", "COPY a b DB 1 DB 2", "COPY a a REPLACE", "COPY a a FOO",
++                       "COPY a a DB x", "COPY a a DB 16", "COPY a a DB 0", "COPY a a DB +0", "COPY a a DB 1",
++                       "COPY nope nope", "COPY nope nope DB 16", "COPY a b DB x REPLACE", "COPY a b DB 99 FOO",
++                       "COPY a b FOO DB x", "COPY a b REPLACE DB 1", "COPY a b DB 1 REPLACE", "COPY a b replace db 2",
++                       "COPY a b DB x FOO", "COPY a b DB 16 DB", "COPY a b REPLACE DB x", "COPY a b DB \"1\"",
++                       "LTRIM", "LTRIM l", "LTRIM l 0", "LTRIM l 0 1 2", "LTRIM l x 0", "LTRIM l 0 x",
++                       "LTRIM s x 0", "LTRIM nope 0 x", "LREM", "LREM l", "LREM l 0", "LREM l 0 a b",
++                       "LREM l x a", "LREM s x a", "LREM nope x a", "LINSERT", "LINSERT l", "LINSERT l BEFORE",
++                       "LINSERT l BEFORE a", "LINSERT l BEFORE a b c", "LINSERT l MIDDLE a b",
++                       "LINSERT s MIDDLE a b", "LINSERT nope MIDDLE a b", "LINSERT s BEFORE a b", "TYPES a",
++                       "TYP a", "RENAMEN a b", "RENAMENXX a b", "COPYY a b", "LTRI l 0 1", "LREMM l 0 a",
++                       "LINSER l BEFORE a b", "LINSERTT l BEFORE a b", "type a", "Rename a b", "copy a b"])
++
++
+ def gen_line(rng):
++    if rng.random() < 0.22:
++        return gen_key_line(rng)
+     if rng.random() < 0.18:
+         return gen_db_line(rng)
+     if rng.random() < 0.25:
+diff --git a/tests/keys_fuzz.py b/tests/keys_fuzz.py
+new file mode 100644
+index 0000000..e8405a4
+--- /dev/null
++++ b/tests/keys_fuzz.py
+@@ -0,0 +1,282 @@
++#!/usr/bin/env python3
++"""Differential fuzzing of TYPE, RENAME, RENAMENX, COPY, LTRIM, LREM and LINSERT.
++
++Few keys and few distinct elements, valid arguments most of the time, so the
++commands meet keys of every type, long lists with many equal elements, nested
++transactions, several databases, expiry and snapshots.  Also a few large fixed
++cases and memory checks.
++
++usage: keys_fuzz.py [iterations] [seed]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from model import Model, quote  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "stash")
++KEYS = ["l", "m", "q", "s", "h", "k"]
++ELEMS = ["a", "b", "c", "", "x y", "é", "a", "b", "long" * 20]
++NDB = 3
++
++
++def gen(rng, big, nlines):
++    k = lambda: rng.choice(KEYS)
++    e = lambda: quote(rng.choice(ELEMS))
++    span = rng.choice([2, 5, 12, 60])
++    ix = lambda: str(rng.randint(-span, span))
++    lines = []
++    for _ in range(nlines):
++        r = rng.random()
++        if r < 0.16:
++            n = rng.choice([2, 5, 9, 40] if big else [1, 2, 3, 4])
++            lines.append("%s %s %s" % (rng.choice(["LPUSH", "RPUSH", "RPUSH"]), k(), " ".join(e() for _ in range(n))))
++        elif r < 0.27:
++            lines.append("LINSERT %s %s %s %s" % (k(), rng.choice(["BEFORE", "AFTER", "before", "After"]), e(), e()))
++        elif r < 0.37:
++            c = rng.choice([0, 0, 1, 1, 2, 3, -1, -1, -2, -3, 100, -100, 9223372036854775807, -9223372036854775808])
++            lines.append("LREM %s %d %s" % (k(), c, e()))
++        elif r < 0.44:
++            lines.append("LTRIM %s %s %s" % (k(), ix(), ix()))
++        elif r < 0.52:
++            lines.append("%s %s %s" % (rng.choice(["RENAME", "RENAME", "RENAMENX"]), k(), k()))
++        elif r < 0.62:
++            line = "COPY %s %s" % (k(), k())
++            opts = []
++            if rng.random() < 0.5:
++                opts.append("DB %d" % rng.randrange(NDB))
++            if rng.random() < 0.5:
++                opts.append("REPLACE")
++            rng.shuffle(opts)
++            lines.append(" ".join([line] + opts))
++        elif r < 0.65:
++            lines.append("TYPE %s" % k())
++        elif r < 0.68:
++            lines.append("LRANGE %s 0 -1" % k())
++        elif r < 0.71:
++            line = "%s %s" % (rng.choice(["LPOP", "RPOP"]), k())
++            if rng.random() < 0.5:
++                line += " %d" % rng.choice([0, 1, 2, 3, 30])
++            lines.append(line)
++        elif r < 0.73:
++            lines.append("LSET %s %s %s" % (k(), ix(), e()))
++        elif r < 0.75:
++            lines.append("SET %s %s" % (k(), e()))
++        elif r < 0.78:
++            lines.append("HSET %s %s %s" % (k(), rng.choice(["f", "g", "", "é"]), e()))
++        elif r < 0.795:
++            lines.append("HDEL %s %s" % (k(), rng.choice(["f", "g", "", "é"])))
++        elif r < 0.81:
++            lines.append(rng.choice(["GET %s", "HGETALL %s", "INCR %s", "LLEN %s", "HLEN %s", "TTL %s"]) % k())
++        elif r < 0.825:
++            lines.append("DEL %s" % k())
++        elif r < 0.85:
++            lines.append("EXPIRE %s %d" % (k(), rng.randint(1, 5)))
++        elif r < 0.86:
++            lines.append("PERSIST %s" % k())
++        elif r < 0.875:
++            lines.append("TICK %d" % rng.randint(0, 2))
++        elif r < 0.895:
++            lines.append("SELECT %d" % rng.randrange(NDB))
++        elif r < 0.905:
++            lines.append("MOVE %s %d" % (k(), rng.randrange(NDB)))
++        elif r < 0.91:
++            lines.append("SWAPDB %d %d" % (rng.randrange(NDB), rng.randrange(NDB)))
++        elif r < 0.913:
++            lines.append(rng.choice(["FLUSHDB", "FLUSHALL"]))
++        elif r < 0.945:
++            lines.append("BEGIN")
++        elif r < 0.96:
++            lines.append("COMMIT")
++        elif r < 0.98:
++            lines.append("ROLLBACK")
++        elif r < 0.985:
++            lines += dump()
++        elif r < 0.995:
++            lines.append("SAVE snap%d" % rng.randint(0, 1))
++        else:
++            lines.append("LOAD snap%d" % rng.randint(0, 1))
++    for _ in range(4):
++        lines += dump() + ["ROLLBACK"]
++    return "\n".join(lines) + "\n"
++
++
++def dump():
++    """Lines that show the whole store, and leave the selected database alone."""
++    lines = ["KEYSPACE", "TICK 0"]
++    for d in range(NDB):
++        lines += ["BEGIN", "SWAPDB 0 %d" % d, "SELECT 0", "KEYS *"]
++        for key in KEYS:
++            lines += ["TYPE " + key, "TTL " + key, "GET " + key, "LRANGE %s 0 -1" % key, "HGETALL " + key]
++        lines += ["ROLLBACK"]
++    return lines
++
++
++
++def run(text, cwd, fs):
++    p = subprocess.run([BIN], input=text.encode(), capture_output=True, cwd=cwd, timeout=300)
++    want = Model(fs).run(text)
++    return p.stdout.decode() == want and p.returncode == 0 and not p.stderr, p.stdout.decode(), want
++
++
++def report(text, got, want):
++    wl, gl = want.split("\n"), got.split("\n")
++    for n, (a, b) in enumerate(zip(wl, gl)):
++        if a != b:
++            print("  first differing output line %d:\n   want %r\n   got  %r" % (n, a[:300], b[:300]))
++            break
++    else:
++        print("  length differs: want %d lines, got %d" % (len(wl), len(gl)))
++    with open(os.path.join(ROOT, "build", "keys-fuzz-fail.txt"), "w") as f:
++        f.write(text)
++
++
++def fixed_cases():
++    bad = 0
++    rng = random.Random(11)
++    cases = []
++    lines = ["RPUSH big %s" % " ".join("e%d" % ((i * 1000 + j) % 7) for j in range(1000)) for i in range(200)]
++    lines += ["LLEN big", "BEGIN", "LREM big 0 e3", "LLEN big", "LREM big -10000 e5", "LLEN big", "LREM big 10000 e1",
++              "LLEN big", "LRANGE big 0 20", "LRANGE big -20 -1", "LINSERT big BEFORE e0 new", "LINSERT big AFTER e6 new",
++              "LTRIM big 1000 -1001", "LLEN big", "COPY big copy", "COPY big other DB 5", "RENAME big moved",
++              "LREM moved 0 e0", "LLEN moved", "LLEN copy", "ROLLBACK", "LLEN big", "TYPE moved", "TYPE copy",
++              "LRANGE big 0 9", "LRANGE big -9 -1", "LRANGE big 99995 100005", "LREM big 0 e0", "LREM big 0 e1",
++              "LREM big 0 e2", "LREM big 0 e3", "LREM big 0 e4", "LREM big 0 e5", "LLEN big", "LREM big 0 e6",
++              "TYPE big", "EXISTS big"]
++    cases.append(("LREM on 200k elements", lines))
++    lines = ["RPUSH l p"]
++    for i in range(20000):
++        lines.append(rng.choice(["LINSERT l BEFORE p %d", "LINSERT l AFTER p %d"]) % i)
++    lines += ["LLEN l", "LRANGE l 0 5", "LRANGE l -5 -1", "LINDEX l 30000"]
++    cases.append(("20k LINSERT around one pivot", lines))
++    lines = ["RPUSH l h t", "BEGIN"]
++    for i in range(20000):
++        lines.append(rng.choice(["LINSERT l AFTER h %d", "LINSERT l BEFORE h %d"]) % i)
++        if i % 2000 == 1999:
++            lines.append(rng.choice(["BEGIN", "COMMIT", "ROLLBACK", "LTRIM l 100 -100", "LREM l 0 7"]))
++    lines += ["LLEN l", "LRANGE l 0 9", "ROLLBACK", "LRANGE l 0 -1", "ROLLBACK", "LRANGE l 0 -1"]
++    cases.append(("20k LINSERT at the head in transactions", lines))
++    lines = []
++    for i in range(30000):
++        lines.append("SET s%d v%d" % (i, i))
++        lines.append("RPUSH l%d a b c" % i)
++        lines.append("HSET h%d f %d g x" % (i, i))
++    lines.append("BEGIN")
++    for i in range(30000):
++        lines.append("RENAME s%d t%d" % (i, i))
++        lines.append("COPY l%d s%d" % (i, i))
++        lines.append("COPY h%d l%d REPLACE" % (i, i))
++        lines.append("RENAMENX h%d u%d" % (i, i))
++    lines += ["DBSIZE", "TYPE s77", "TYPE l77", "HGETALL l77", "LRANGE s77 0 -1", "GET t77", "HGET u77 f",
++              "ROLLBACK", "DBSIZE", "TYPE s77", "TYPE l77", "TYPE h77", "TYPE t77", "TYPE u77", "GET s29999",
++              "LRANGE l29999 0 -1", "HGETALL h29999"]
++    cases.append(("30k renames and copies rolled back", lines))
++    lines = []
++    for i in range(20000):
++        c = rng.random()
++        if c < 0.4:
++            lines.append("RPUSH w %s" % " ".join(rng.choice("abcd") for _ in range(rng.randint(1, 8))))
++        elif c < 0.6:
++            lines.append("LREM w %d %s" % (rng.randint(-3, 3), rng.choice("abcd")))
++        elif c < 0.8:
++            lines.append("LINSERT w %s %s %s" % (rng.choice(["BEFORE", "AFTER"]), rng.choice("abcd"), rng.choice("abcd")))
++        elif c < 0.9:
++            lines.append("LTRIM w %d %d" % (rng.randint(-40, 5), rng.randint(-5, 40)))
++        elif c < 0.97:
++            lines.append(rng.choice(["BEGIN", "COMMIT", "ROLLBACK", "ROLLBACK"]))
++        else:
++            lines.append("LRANGE w 0 -1")
++    lines += ["LRANGE w 0 -1"] + ["ROLLBACK", "LRANGE w 0 -1"] * 4
++    cases.append(("20k edits of one list", lines))
++    for variant in range(6):
++        lines = []
++        letters = "abcdefgh"[:rng.choice([2, 4, 8])]
++        for i in range(6000):
++            c = rng.random()
++            if c < 0.35:
++                lines.append("%s w %s" % (rng.choice(["RPUSH", "LPUSH"]),
++                                          " ".join(rng.choice(letters) for _ in range(rng.randint(1, 12)))))
++            elif c < 0.65:
++                lines.append("LREM w %d %s" % (rng.choice([-7, -3, -2, -1, -1, 1, 1, 2, 3, 7, 0]), rng.choice(letters)))
++            elif c < 0.80:
++                lines.append("LINSERT w %s %s %s" % (rng.choice(["BEFORE", "AFTER"]), rng.choice(letters),
++                                                     rng.choice(letters)))
++            elif c < 0.84:
++                lines.append(rng.choice(["LPOP w 3", "RPOP w 3", "LSET w 0 a", "LSET w -1 b", "LTRIM w 2 -3"]))
++            elif c < 0.94:
++                lines.append(rng.choice(["BEGIN", "BEGIN", "COMMIT", "ROLLBACK", "ROLLBACK"]))
++            else:
++                lines.append("LRANGE w 0 -1")
++        lines += ["LRANGE w 0 -1"] + ["ROLLBACK", "LRANGE w 0 -1"] * 6
++        cases.append(("6k edits of one growing list (%d)" % variant, lines))
++    for name, lines in cases:
++        text = "\n".join(lines) + "\n"
++        with tempfile.TemporaryDirectory() as cwd:
++            t0 = time.time()
++            ok, got, want = run(text, cwd, {})
++            print("%-4s %-42s %.2fs" % ("ok" if ok else "FAIL", name, time.time() - t0))
++            if not ok:
++                bad += 1
++                report(text, got, want)
++    return bad
++
++
++def memory_cases():
++    """Outside transactions, the commands must not use more and more memory."""
++    bad = 0
++    with tempfile.TemporaryDirectory() as cwd:
++        for name, text in (
++                ("lrem cycles", "".join("RPUSH q a b%d a c a\nLREM q 0 a\nLREM q 1 c\nLPOP q\n" % i for i in range(200000))),
++                ("linsert/ltrim", "RPUSH q p\n" + "".join("LINSERT q AFTER p v%d\nLINSERT q BEFORE p w\nLTRIM q 1 1\n" % i
++                                                           for i in range(200000))),
++                ("ltrim window", "".join("RPUSH q job%d x y z\nLTRIM q -8 -1\n" % i for i in range(300000))),
++                ("copy list over list", "RPUSH src a b c d e f g h\n" + "".join("COPY src dst REPLACE\n" for i in range(300000))),
++                ("copy string", "SET src aaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" + "".join("COPY src dst REPLACE\n" for i in range(400000))),
++                ("copy hash over hash", "HSET src a 1 b 2 c 3\n" + "".join("COPY src dst REPLACE\nHDEL dst a\n" for i in range(50000))),
++                ("copy and del", "RPUSH src a b c d e f g h\n" + "".join("COPY src d%d\nDEL d%d\n" % (i % 50, i % 50)
++                                                                          for i in range(300000))),
++                ("rename cycles", "RPUSH a 1 2 3\nRPUSH b 4 5 6 7\n" + "".join(
++                    "RENAME a t\nRENAME b a\nRENAME t b\nRPUSH a x\nLPOP a\n" for i in range(150000))),
++                ("rename over list", "".join("RPUSH a x%d y z\nRPUSH b 1 2 3 4 5\nRENAME a b\nDEL b\n" % i
++                                             for i in range(150000)))):
++            with open(os.path.join(cwd, "in.txt"), "w") as f:
++                f.write(text)
++            t0 = time.time()
++            p = subprocess.run(["/usr/bin/time", "-f", "%M", BIN], stdin=open(os.path.join(cwd, "in.txt")),
++                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, cwd=cwd)
++            kb = int(p.stderr.split()[-1])
++            print("%-22s exit %d maxrss %d KB %.2fs" % (name, p.returncode, kb, time.time() - t0))
++            if p.returncode != 0 or kb > 12000:
++                bad += 1
++                print("FAIL", name)
++    return bad
++
++
++def main():
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 300
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    bad = 0
++    if "--no-fixed" not in sys.argv:
++        bad = fixed_cases() + memory_cases()
++    for i in range(iters):
++        rng = random.Random(seed * 7919 + i)
++        with tempfile.TemporaryDirectory() as cwd:
++            fs = {}
++            for _run in range(2):
++                text = gen(rng, rng.random() < 0.4, rng.randint(10, 500))
++                ok, got, want = run(text, cwd, fs)
++                if not ok:
++                    print("MISMATCH at iteration", i, "seed", seed)
++                    report(text, got, want)
++                    return 1
++    print("ok: %d cases" % iters if not bad else "FAILURES: %d" % bad)
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/model.py b/tests/model.py
+index 3c83ffe..aa6be5f 100644
+--- a/tests/model.py
++++ b/tests/model.py
+@@ -203,7 +203,9 @@ class Model:
+                   "LPUSH": "hdel", "RPUSH": "hdel", "LPOP": (2, 3), "RPOP": (2, 3), "LLEN": (2,),
+                   "LINDEX": (3,), "LRANGE": (4,), "LSET": (4,),
+                   "SELECT": (2,), "MOVE": (3,), "SWAPDB": (3,), "DBSIZE": (1,), "FLUSHDB": (1,),
+-                  "FLUSHALL": (1,), "KEYSPACE": (1,)}
++                  "FLUSHALL": (1,), "KEYSPACE": (1,),
++                  "TYPE": (2,), "RENAME": (3,), "RENAMENX": (3,), "COPY": (3, 4, 5, 6),
++                  "LTRIM": (4,), "LREM": (4,), "LINSERT": (5,)}
+         if cmd not in counts:
+             return ["ERR unknown command"]
+         if counts[cmd] == "hset":
+@@ -596,6 +598,120 @@ class Model:
+                 out.append("db%d keys=%d expires=%d" % (i, len(live), sum(1 for k in live if db[k][1] is not None)))
+         return ["(list) %d" % len(out)] + out
+ 
++    def c_TYPE(self, t):
++        if not self.alive(t[1]):
++            return ["none"]
++        v = self.store[t[1]][0]
++        return ["string" if isinstance(v, str) else "hash" if isinstance(v, dict) else "list"]
++
++    def rename(self, t, nx):
++        if not self.alive(t[1]):
++            return ["ERR no such key"]
++        if t[1] == t[2]:
++            return ["(integer) 0"] if nx else ["OK"]
++        if nx and self.alive(t[2]):
++            return ["(integer) 0"]
++        self.store[t[2]] = self.store.pop(t[1])
++        return ["(integer) 1"] if nx else ["OK"]
++
++    def c_RENAME(self, t):
++        return self.rename(t, False)
++
++    def c_RENAMENX(self, t):
++        return self.rename(t, True)
++
++    def c_COPY(self, t):
++        db, replace, seen_db = self.sel, False, False
++        i = 3
++        while i < len(t):
++            w = t[i].upper() if t[i].isascii() else ""
++            if w == "DB" and not seen_db:
++                if i + 1 >= len(t):
++                    return ["ERR syntax error"]
++                db = self.db_arg(t[i + 1])
++                if isinstance(db, str):
++                    return [db]
++                seen_db = True
++                i += 2
++            elif w == "REPLACE" and not replace:
++                replace = True
++                i += 1
++            else:
++                return ["ERR syntax error"]
++        if db == self.sel and t[1] == t[2]:
++            return ["ERR same key"]
++        if not self.alive(t[1]):
++            return ["(integer) 0"]
++        if self.alive(t[2], db) and not replace:
++            return ["(integer) 0"]
++        self.dbs[db][t[2]] = self.store[t[1]]
++        return ["(integer) 1"]
++
++    def c_LTRIM(self, t):
++        a = parse_int_arg(t[2])
++        if a is None:
++            return ["ERR not an integer"]
++        b = parse_int_arg(t[3])
++        if b is None:
++            return ["ERR not an integer"]
++        l = self.list_of(t[1])
++        if l is None:
++            return ["ERR wrong type"]
++        if not l[0]:
++            return ["OK"]
++        n = len(l[0])
++        if a < 0:
++            a += n
++        if b < 0:
++            b += n
++        if a < 0:
++            a = 0
++        if b > n - 1:
++            b = n - 1
++        self.put_list(t[1], l[0][a:b + 1] if a <= b else (), l[1])
++        return ["OK"]
++
++    def c_LREM(self, t):
++        count = parse_int_arg(t[2])
++        if count is None:
++            return ["ERR not an integer"]
++        l = self.list_of(t[1])
++        if l is None:
++            return ["ERR wrong type"]
++        if not l[0]:
++            return ["(integer) 0"]
++        items = list(l[0])
++        if count < 0:
++            items.reverse()
++        limit = abs(count) if count else len(items)
++        out, removed = [], 0
++        for e in items:
++            if e == t[3] and removed < limit:
++                removed += 1
++            else:
++                out.append(e)
++        if count < 0:
++            out.reverse()
++        if removed:
++            self.put_list(t[1], out, l[1])
++        return ["(integer) %d" % removed]
++
++    def c_LINSERT(self, t):
++        w = t[2].upper() if t[2].isascii() else ""
++        if w not in ("BEFORE", "AFTER"):
++            return ["ERR syntax error"]
++        l = self.list_of(t[1])
++        if l is None:
++            return ["ERR wrong type"]
++        if not l[0]:
++            return ["(integer) 0"]
++        items = list(l[0])
++        if t[3] not in items:
++            return ["(integer) -1"]
++        items.insert(items.index(t[3]) + (w == "AFTER"), t[4])
++        self.put_list(t[1], items, l[1])
++        return ["(integer) %d" % len(items)]
++
+     def c_BEGIN(self, t):
+         self.txns.append([dict(db) for db in self.dbs])
+         return ["OK"]
