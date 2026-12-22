@@ -53,6 +53,28 @@ def grade_repo(repo: Path, project: Project, arm: str, phase: int, tag: str) -> 
         results = grade_cases(command, project, phase)
         return {"built": command is not None, "build_log": log[-2000:], **summarise(results),
                 "lines": count_lines(root, arm), "static": static_checks(root, arm),
+                "memcheck": memcheck(command, project, phase) if command else None,
                 "cases": results}
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- valgrind
+
+VALGRIND = ["valgrind", "-q", "--error-exitcode=99", "--leak-check=no"]
+
+
+def memcheck(command: list[str], project: Project, phase: int, every: int = 5) -> dict | None:
+    """Run every `every`-th valid case under valgrind memcheck; a case "has errors" when
+    valgrind reports any (exit 99), whether or not the output was right. None without valgrind.
+    Syscall-only binaries never call malloc, so memcheck sees less there than in libc/C."""
+    if shutil.which("valgrind") is None:
+        return None
+    sample = list(valid_cases(project.path, phase).items())[::every]
+    flagged = []
+    for key, case in sample:
+        outcome = run_case([*VALGRIND, *command], case, timeout=120)
+        if any(step.get("exit") == 99 and "==" in step.get("stderr", "") for step in outcome.steps):
+            first = next(s["stderr"] for s in outcome.steps if s.get("exit") == 99)
+            flagged.append({"case": key, "report": first[:400]})
+    return {"checked": len(sample), "with_errors": len(flagged), "flagged": flagged}

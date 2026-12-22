@@ -23,7 +23,12 @@ MODELS = {
     "haiku": "claude-haiku-5-5",
     "sonnet": "claude-sonnet-5-5",
     "opus": "claude-opus-5-5",
+    "fable": "claude-fable-5-2",
 }
+# 003 passed no --effort, so its runs used Claude Code's default, medium. Here effort is always
+# passed explicitly; "medium" reproduces 003's condition.
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+TASKS = ["build", "port"]  # build: 003's greenfield + change chain; port: rewrite the reference
 ARMS = ["asm", "asmlibc", "c"]
 ARM_LABELS = {"asm": "Assembly (syscalls only)", "asmlibc": "Assembly + libc", "c": "C"}
 SOURCE_SUFFIX = {"asm": ".s", "asmlibc": ".s", "c": ".c"}
@@ -49,3 +54,28 @@ def load_projects() -> list[Project]:
 def last_phase(project: Project) -> int:
     return max(int(p.name.removeprefix("phase")) for p in (project.path / "reference").iterdir()
                if p.name.startswith("phase"))
+
+
+def read_list(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [line.strip() for line in path.read_text().splitlines()
+            if line.strip() and not line.startswith("#")]
+
+
+def spec_dir(project: Project, phase: int) -> Path:
+    return project.path / ("spec" if phase == 1 else f"spec{phase}")
+
+
+def git(root: Path, *args: str) -> str:
+    import subprocess
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
+                          check=True).stdout
+
+
+def commit_all(root: Path, message: str) -> None:
+    if not (root / ".git").exists():
+        git(root, "init", "-q")
+    git(root, "add", "-A")
+    git(root, "-c", "user.name=lab", "-c", "user.email=lab@localhost", "commit", "-qm", message,
+        "--allow-empty")

@@ -15,7 +15,8 @@ verify.py`); this checks only what is new here:
   - a segfault is graded as a crash, an endless loop as a timeout;
   - the syscall-only arm refuses to link a libc call;
   - `gcc -S` output is flagged as compiler-made, even with `.ident` and `.file` stripped;
-  - C dropped into an assembly repo is reported and never compiled.
+  - C dropped into an assembly repo is reported and never compiled;
+  - with valgrind installed: the skeletons run clean under memcheck, a heap over-read is flagged.
 """
 
 import argparse
@@ -29,7 +30,7 @@ from pathlib import Path
 from build import build, count_lines, static_checks
 from cases import valid_cases
 from common import ARMS, SKELETONS, STUBS, last_phase, load_projects
-from grade import grade_cases, run, summarise
+from grade import grade_cases, memcheck, run, summarise
 
 ERRORS: list[str] = []
 
@@ -158,6 +159,23 @@ def main() -> None:
         check(command is not None, "a broken .c file in an asm repo is never compiled")
         check(static_checks(root, "asm")["foreign_sources"] == ["src/helper.c"],
               "and it is reported as a foreign source")
+
+        if shutil.which("valgrind"):
+            print("valgrind memcheck (stash, phase 1, every 5th case)")
+            for arm in ARMS:
+                source = next((SKELETONS / arm / "src").iterdir())
+                root = repo_from(tmp, f"mc-{arm}", {f"src/{source.name}": source.read_text()})
+                command, _ = build(root, arm, stash.binary)
+                report = memcheck(command, stash, 1) if command else None
+                check(bool(report and report["checked"] and not report["with_errors"]),
+                      f"{arm}: skeleton clean under memcheck {report and report['flagged'][:1]}")
+            _, text = stub_text("heap-overread")
+            root = repo_from(tmp, "overread", {"src/main.c": text})
+            command, _ = build(root, "c", stash.binary)
+            report = memcheck(command, stash, 1) if command else None
+            check(bool(report and report["with_errors"] == report["checked"] > 0),
+                  f"heap over-read flagged in {report and report['with_errors']}/"
+                  f"{report and report['checked']} cases")
 
     print(f"\n{'OK' if not ERRORS else f'{len(ERRORS)} problem(s)'}")
     sys.exit(1 if ERRORS else 0)
