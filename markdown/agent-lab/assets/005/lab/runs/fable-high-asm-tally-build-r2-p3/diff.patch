@@ -1,0 +1,1915 @@
+ build/main.o                              | Bin 0 -> 23256 bytes
+ build/tally                               | Bin 0 -> 25008 bytes
+ src/main.s                                | 779 +++++++++++++++++++++++++-----
+ tests/__pycache__/fuzz.cpython-312.pyc    | Bin 0 -> 41370 bytes
+ tests/__pycache__/harness.cpython-312.pyc | Bin 0 -> 3432 bytes
+ tests/__pycache__/ref.cpython-312.pyc     | Bin 0 -> 22336 bytes
+ tests/cases.py                            | 188 +++++++
+ tests/fuzz.py                             | 178 ++++++-
+ tests/ref.py                              | 160 ++++--
+ tests/stress.py                           | 105 ++++
+ 10 files changed, 1239 insertions(+), 171 deletions(-)
+
+diff --git a/build/main.o b/build/main.o
+new file mode 100644
+index 0000000..c429fa0
+Binary files /dev/null and b/build/main.o differ
+diff --git a/build/tally b/build/tally
+new file mode 100755
+index 0000000..8252b58
+Binary files /dev/null and b/build/tally differ
+diff --git a/src/main.s b/src/main.s
+index 5e0b187..3e2451d 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -3,10 +3,23 @@
+ # Layout of this file:
+ #   _start            command line, then read -> validate -> report
+ #   read_file/alloc   brk based memory (the file is read whole, then a bump heap)
++#   setup_filters     the --where filters and the meta KEY, as interned keys
+ #   validate          line splitter and classifier
+ #   do_directive, do_header, do_posting, parse_number, finalize_txn
++#   do_meta, close_posting   metadata lines, and the filters applied to a posting
+ #   acct_get/bal_get  account hash table and per-account balance lists
+-#   report_*          the three reports
++#   intern            hash table of byte strings (metadata keys, meta values)
++#   report_*          the four reports
++#
++# Metadata is never stored per posting. Every distinct KEY is interned once, and
++# its node remembers the VALUE it last had on a transaction and on a posting,
++# each with a stamp (the transaction number, the posting number). A stamp equal
++# to the open transaction's / the last posting's means "this one has the KEY":
++# that finds duplicates, and it answers the filters when the posting is closed,
++# that is when the next posting line or the end of the transaction is reached.
++#
++# Sums made by the reports are 128 bits wide: the range checks of validation
++# bound whole balances, not the sum of the postings a filter happens to select.
+ #   out_*             buffered standard output, number formatting
+ #   err_*/die_line    error exits
+ #
+@@ -15,6 +28,7 @@
+ 
+     .set NCUR, 17576                # 26^3 possible currency codes
+     .set NBUCKET, 16384
++    .set NHASH, 65536               # buckets of an intern table
+     .set OUTSZ, 65536
+ 
+     # account node
+@@ -32,7 +46,9 @@
+     .set B_ROLL, 24                 # this account and all its sub-accounts
+     .set B_PLO, 32                  # 128-bit sum of the open transaction's postings,
+     .set B_PHI, 40                  # only kept while its assignments are worked out
+-    .set B_SIZE, 48
++    .set B_FLO, 48                  # 128-bit sum of the postings that pass the
++    .set B_FHI, 56                  # --where filters (what balance reports)
++    .set B_SIZE, 64
+     # transaction
+     .set T_LINE, 0
+     .set T_DATE, 8
+@@ -53,7 +69,33 @@
+     .set P_BCUR, 72                 # dword, its currency
+     .set P_KIND, 76                 # dword: 0 plain, 1 assertion, 2 assignment
+     .set P_BAL, 80                  # own balance node, when finalize_txn looked it up
+-    .set P_SIZE, 88
++    .set P_SEL, 88                  # nonzero when it passes every --where filter
++    .set P_MVAL, 96                 # its VALUE of the meta KEY, 0 when it has none
++    .set P_MVLEN, 104
++    .set P_SIZE, 112
++    # interned string: the common start of the key and value nodes
++    .set I_NEXT, 0                  # hash chain
++    .set I_PTR, 8
++    .set I_LEN, 16
++    # metadata key
++    .set K_TSTAMP, 24               # number of the transaction that last had it
++    .set K_TVAL, 32
++    .set K_TVLEN, 40
++    .set K_PSTAMP, 48               # number of the posting that last had it
++    .set K_PVAL, 56
++    .set K_PVLEN, 64
++    .set K_SIZE, 72
++    # value counted by the meta report (I_PTR is where A_NAME is: sort_names)
++    .set V_COUNT, 24
++    .set V_ALL, 32                  # list of all values
++    .set V_SIZE, 40
++    # --where filter
++    .set W_NEXT, 0
++    .set W_KEY, 8                   # interned key
++    .set W_OP, 16                   # 0 KEY, 1 KEY=VALUE, 2 KEY!=VALUE
++    .set W_VAL, 24
++    .set W_VLEN, 32
++    .set W_SIZE, 40
+     # do_posting stack frame
+     .set F_WORDS, 0                 # 8 words (pointer, length)
+     .set F_K, 128                   # decimals of the amount, then the cost exponent
+@@ -133,10 +175,14 @@
+ s_check:    .asciz "check"
+ s_balance:  .asciz "balance"
+ s_register: .asciz "register"
++s_meta:     .asciz "meta"
+ s_depth:    .asciz "--depth"
++s_where:    .asciz "--where"
+ s_usage:
+-    .ascii "usage: tally check FILE | tally balance FILE [--depth N] [ACCOUNT]"
+-    .ascii " | tally register FILE ACCOUNT\n"
++    .ascii "usage: tally check FILE"
++    .ascii " | tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT]"
++    .ascii " | tally register FILE ACCOUNT [--where FILTER]..."
++    .ascii " | tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n"
+     .set s_usage_len, . - s_usage
+ s_cannot:
+     .ascii "error: cannot read "
+@@ -169,7 +215,19 @@ pow10:
+ 
+     .bss
+     .balign 8
+-cmd:            .quad 0             # 0 check, 1 balance, 2 register
++cmd:            .quad 0             # 0 check, 1 balance, 2 register, 3 meta
++arg_c:          .quad 0
++arg_v:          .quad 0
++arg_key:        .quad 0             # KEY of the meta command
++arg_key_len:    .quad 0
++arg_has_key:    .quad 0
++key_node:       .quad 0             # that KEY interned, 0 for the other commands
++filters:        .quad 0             # list of --where filters
++post_seq:       .quad 0             # number of the last posting read
++val_list:       .quad 0             # values counted by meta
++val_count:      .quad 0
++val_last_ptr:   .quad 0             # the VALUE counted last, and its node
++val_last:       .quad 0
+ arg_file:       .quad 0
+ arg_acct:       .quad 0
+ arg_acct_len:   .quad 0
+@@ -199,7 +257,11 @@ out_pos:        .quad 0
+ txn_static:     .skip T_SIZE
+ txn_sum:        .skip NCUR * 8      # per currency sums of the open transaction
+ journal_total:  .skip NCUR * 8
++sum_hi:         .skip NCUR * 8      # high halves of txn_sum (balance report only)
+ rep_total:      .skip NCUR * 8
++rep_total_hi:   .skip NCUR * 8
++kbuckets:       .skip NHASH * 8     # metadata keys
++vbuckets:       .skip NHASH * 8     # values counted by meta
+ buckets:        .skip NBUCKET * 8
+ txn_curs:       .skip NCUR * 4      # currencies touched by the open transaction
+ rep_list:       .skip NCUR * 4      # currencies seen by the register, sorted
+@@ -216,20 +278,29 @@ outbuf:         .skip OUTSZ
+ _start:
+     mov (%rsp), %r12                # argc
+     lea 8(%rsp), %r13               # argv
++    mov %r12, arg_c(%rip)
++    mov %r13, arg_v(%rip)
+     cmp $2, %r12
+     jl usage
+     mov 8(%r13), %rdi
+     lea s_check(%rip), %rsi
+     call streq
+     je .Lcmd_check
++    mov $1, %ebx
+     mov 8(%r13), %rdi
+     lea s_balance(%rip), %rsi
+     call streq
+-    je .Lcmd_balance
++    je .Lcmd_opts
++    mov $2, %ebx
+     mov 8(%r13), %rdi
+     lea s_register(%rip), %rsi
+     call streq
+-    je .Lcmd_register
++    je .Lcmd_opts
++    mov $3, %ebx
++    mov 8(%r13), %rdi
++    lea s_meta(%rip), %rsi
++    call streq
++    je .Lcmd_opts
+     jmp usage
+ 
+ .Lcmd_check:
+@@ -238,29 +309,34 @@ _start:
+     movq $0, cmd(%rip)
+     jmp .Lhave_args
+ 
+-.Lcmd_register:
+-    cmp $4, %r12
+-    jne usage
+-    movq $2, cmd(%rip)
+-    mov 24(%r13), %rdi
+-    mov %rdi, arg_acct(%rip)
+-    call strlen
+-    mov %rax, arg_acct_len(%rip)
+-    movq $1, arg_has_acct(%rip)
+-    jmp .Lhave_args
+-
+-.Lcmd_balance:
++# balance, register and meta: after FILE, options and plain arguments in any order
++.Lcmd_opts:
++    mov %rbx, cmd(%rip)
+     cmp $3, %r12
+     jl usage
+-    movq $1, cmd(%rip)
+     mov $3, %ebx
+-.Lbal_arg:
++.Larg:
+     cmp %r12, %rbx
+-    jge .Lhave_args
++    jge .Largs_done
++    mov (%r13,%rbx,8), %rdi
++    lea s_where(%rip), %rsi
++    call streq
++    jne .Larg_notwhere
++    inc %rbx
++    cmp %r12, %rbx
++    jge usage                       # --where without FILTER
++    mov (%r13,%rbx,8), %rdi
++    call parse_filter               # setup_filters keeps it, once there is a heap
++    jc usage
++    inc %rbx
++    jmp .Larg
++.Larg_notwhere:
+     mov (%r13,%rbx,8), %rdi
+     lea s_depth(%rip), %rsi
+     call streq
+-    jne .Lbal_notdepth
++    jne .Larg_notdepth
++    cmpq $1, cmd(%rip)
++    jne usage                       # only balance has --depth
+     cmpq $0, arg_depth(%rip)
+     jne usage                       # --depth twice
+     inc %rbx
+@@ -289,11 +365,26 @@ _start:
+     jz usage
+     mov %rax, arg_depth(%rip)
+     inc %rbx
+-    jmp .Lbal_arg
+-.Lbal_notdepth:
++    jmp .Larg
++.Larg_notdepth:
+     mov (%r13,%rbx,8), %rdi
+     cmpb $'-', (%rdi)
+     je usage
++    cmpq $3, cmd(%rip)
++    jne .Larg_acct
++    cmpq $0, arg_has_key(%rip)
++    jne .Larg_acct
++    movq $1, arg_has_key(%rip)      # meta: the first plain argument is KEY
++    mov %rdi, arg_key(%rip)
++    call key_span
++    test %rax, %rax
++    jz usage
++    cmpb $0, (%rdi,%rax)
++    jne usage
++    mov %rax, arg_key_len(%rip)
++    inc %rbx
++    jmp .Larg
++.Larg_acct:
+     cmpq $0, arg_has_acct(%rip)
+     jne usage                       # two accounts
+     movq $1, arg_has_acct(%rip)
+@@ -301,22 +392,38 @@ _start:
+     call strlen
+     mov %rax, arg_acct_len(%rip)
+     inc %rbx
+-    jmp .Lbal_arg
++    jmp .Larg
++.Largs_done:
++    mov cmd(%rip), %rax
++    cmp $2, %rax
++    jne 1f
++    cmpq $0, arg_has_acct(%rip)
++    je usage                        # register needs ACCOUNT
++1:  cmp $3, %rax
++    jne .Lhave_args
++    cmpq $0, arg_has_key(%rip)
++    je usage                        # meta needs KEY
+ 
+ .Lhave_args:
+     mov 16(%r13), %rax
+     mov %rax, arg_file(%rip)
+     call read_file
++    call setup_filters
+     call validate
+     mov cmd(%rip), %rax
+     cmp $1, %rax
+     je 1f
+-    ja 2f
++    cmp $2, %rax
++    je 2f
++    cmp $3, %rax
++    je 4f
+     call report_check
+     jmp 3f
+ 1:  call report_balance
+     jmp 3f
+ 2:  call report_register
++    jmp 3f
++4:  call report_meta
+ 3:  call out_flush
+     xor %edi, %edi
+     mov $60, %eax
+@@ -392,6 +499,59 @@ strlen:
+     jmp 1b
+ 2:  ret
+ 
++# key_span: rdi = text that some byte outside a-z, 0-9 and '-' ends (zero terminated,
++# or a metadata line's first word, which ends with ':') -> rax = length of its
++# longest start spelled like a metadata KEY, 0 when there is none.
++# Uses rcx, rdx; keeps rdi.
++key_span:
++    xor %eax, %eax
++    movzbl (%rdi), %ecx
++    sub $97, %ecx
++    cmp $25, %ecx
++    ja 2f
++1:  inc %rax
++    movzbl (%rdi,%rax), %ecx
++    cmp $'-', %ecx
++    je 1b
++    lea -97(%rcx), %edx
++    cmp $25, %edx
++    jbe 1b
++    sub $48, %ecx
++    cmp $9, %ecx
++    jbe 1b
++2:  ret
++
++# parse_filter: rdi = FILTER, zero terminated -> CF set when it is malformed, else
++# rax = length of KEY, rcx = 0 KEY, 1 KEY=VALUE, 2 KEY!=VALUE, rdx = VALUE.
++# Keeps rdi.
++parse_filter:
++    call key_span
++    test %rax, %rax
++    jz .Lpf_bad
++    lea (%rdi,%rax), %rdx
++    xor %ecx, %ecx
++    cmpb $0, (%rdx)
++    je .Lpf_ok
++    mov $1, %ecx
++    cmpb $'=', (%rdx)
++    je .Lpf_val
++    cmpb $'!', (%rdx)
++    jne .Lpf_bad
++    inc %rdx
++    cmpb $'=', (%rdx)
++    jne .Lpf_bad
++    mov $2, %ecx
++.Lpf_val:
++    inc %rdx
++    cmpb $0, (%rdx)
++    je .Lpf_bad                     # VALUE must not be empty
++.Lpf_ok:
++    clc
++    ret
++.Lpf_bad:
++    stc
++    ret
++
+ # ---------------------------------------------------------------- memory
+ 
+ # read_file: reads arg_file whole into memory at the program break
+@@ -482,6 +642,122 @@ alloc:
+     pop %rax
+     jmp 1b
+ 
++# intern: rdi = bucket array (NHASH entries), rsi = bytes, rdx = length,
++# rcx = node size -> rax = the node of that string, made (all zero past I_LEN)
++# when it is new. Clobbers rcx, rdx, rsi, rdi, r8-r11.
++intern:
++    push %rbx
++    mov %rsi, %r8
++    mov %rdx, %r9
++    mov %rcx, %r10
++    movabs $0xcbf29ce484222325, %rax    # FNV-1a
++    movabs $0x100000001b3, %r11
++    xor %ecx, %ecx
++1:  cmp %r9, %rcx
++    jae 2f
++    movzbl (%r8,%rcx), %edx
++    xor %rdx, %rax
++    imul %r11, %rax
++    inc %rcx
++    jmp 1b
++2:  mov %rax, %rdx
++    shr $32, %rdx
++    xor %rdx, %rax
++    mov %rax, %rdx
++    shr $16, %rdx
++    xor %rdx, %rax
++    and $(NHASH-1), %eax
++    lea (%rdi,%rax,8), %rbx         # rbx = the bucket
++    mov (%rbx), %rax
++3:  test %rax, %rax
++    jz 5f
++    cmp %r9, I_LEN(%rax)
++    jne 4f
++    mov I_PTR(%rax), %rsi
++    mov %r8, %rdi
++    mov %r9, %rcx
++    cmp %rax, %rax                  # ZF for the empty string
++    repe cmpsb
++    je 6f
++4:  mov I_NEXT(%rax), %rax
++    jmp 3b
++5:  push %r8
++    push %r9
++    mov %r10, %rdi
++    call alloc
++    pop %r9
++    pop %r8
++    mov %r8, I_PTR(%rax)
++    mov %r9, I_LEN(%rax)
++    mov (%rbx), %rcx
++    mov %rcx, I_NEXT(%rax)
++    mov %rax, (%rbx)
++6:  pop %rbx
++    ret
++
++# setup_filters: builds the filter list from the command line, which _start has
++# checked already, and interns the KEY of the meta command
++setup_filters:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov arg_c(%rip), %r12
++    mov arg_v(%rip), %r13
++    mov $3, %ebx
++.Lsf_arg:
++    cmp %r12, %rbx
++    jge .Lsf_key
++    mov (%r13,%rbx,8), %rdi
++    inc %rbx
++    lea s_where(%rip), %rsi
++    call streq                      # no other argument can be spelled --where:
++    jne .Lsf_arg                    # N is digits, the plain ones do not start with -
++    mov (%r13,%rbx,8), %rdi
++    inc %rbx
++    call parse_filter
++    mov %rcx, %r14                  # r14 = kind
++    mov %rdx, %r15                  # r15 = VALUE
++    mov %rdi, %rsi
++    mov %rax, %rdx
++    lea kbuckets(%rip), %rdi
++    mov $K_SIZE, %ecx
++    call intern
++    push %rax
++    mov $W_SIZE, %edi
++    call alloc
++    pop %rcx
++    mov %rcx, W_KEY(%rax)
++    mov %r14, W_OP(%rax)
++    test %r14, %r14
++    jz 1f
++    mov %r15, W_VAL(%rax)
++    mov %r15, %rdi
++    mov %rax, %r14
++    call strlen
++    mov %rax, W_VLEN(%r14)
++    mov %r14, %rax
++1:  mov filters(%rip), %rcx
++    mov %rcx, W_NEXT(%rax)
++    mov %rax, filters(%rip)
++    jmp .Lsf_arg
++.Lsf_key:
++    cmpq $3, cmd(%rip)
++    jne 2f
++    lea kbuckets(%rip), %rdi
++    mov arg_key(%rip), %rsi
++    mov arg_key_len(%rip), %rdx
++    mov $K_SIZE, %ecx
++    call intern
++    mov %rax, key_node(%rip)
++2:  pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
+ # ---------------------------------------------------------------- validation
+ 
+ # validate: walks the file line by line; returns only when the file is valid
+@@ -562,8 +838,19 @@ validate:
+     jmp .Lv_line
+ .Lv_posting:
+     mov %rax, %rbx
++    mov %rax, %rcx                  # rcx = end of the first word
++1:  inc %rcx
++    cmp %r15, %rcx
++    jae 2f
++    cmpb $' ', (%rcx)
++    jne 1b
++2:  cmpb $':', -1(%rcx)
++    je .Lv_meta
+     call do_posting
+     jmp .Lv_line
++.Lv_meta:
++    call do_meta
++    jmp .Lv_line
+ .Lv_eof:
+     call finalize_txn
+     pop %r15
+@@ -711,6 +998,126 @@ do_header:
+     mov %rax, txn_nassign(%rip)
+     ret
+ 
++# do_meta: line [r14, r15) is a metadata line: its first word [rbx, rcx) ends with ':'
++do_meta:
++    push %r12
++    push %r13
++    mov %rbx, %rax
++    sub %r14, %rax
++    cmp $2, %rax
++    jb err_metaindent
++    cmpq $0, cur_txn(%rip)
++    je err_metaorphan
++    lea -1(%rcx), %r12              # r12 = the ':' that ends the first word
++    mov %rcx, %r13
++    mov %rbx, %rdi
++    call key_span
++    test %rax, %rax
++    jz err_key
++    lea (%rbx,%rax), %rdx
++    cmp %r12, %rdx
++    jne err_key
++1:  cmp %r15, %r13                  # the VALUE starts after the spaces
++    jae err_novalue
++    cmpb $' ', (%r13)
++    jne 2f
++    inc %r13
++    jmp 1b
++2:  lea kbuckets(%rip), %rdi
++    mov %rbx, %rsi
++    mov %rax, %rdx
++    mov $K_SIZE, %ecx
++    call intern
++    mov %r15, %rcx
++    sub %r13, %rcx                  # length of the VALUE
++    cmpq $0, txn_npost(%rip)
++    jne 3f
++    mov txn_count(%rip), %rdx       # before the first posting: the transaction's
++    cmp %rdx, K_TSTAMP(%rax)
++    je err_dupkey
++    mov %rdx, K_TSTAMP(%rax)
++    mov %r13, K_TVAL(%rax)
++    mov %rcx, K_TVLEN(%rax)
++    jmp 4f
++3:  mov post_seq(%rip), %rdx        # otherwise the nearest posting's
++    cmp %rdx, K_PSTAMP(%rax)
++    je err_dupkey
++    mov %rdx, K_PSTAMP(%rax)
++    mov %r13, K_PVAL(%rax)
++    mov %rcx, K_PVLEN(%rax)
++4:  pop %r13
++    pop %r12
++    ret
++
++# meta_lookup: rax = key node, r9 = number of the posting, r10 = number of its
++# transaction -> rsi = the posting's VALUE of that key (its own, else its
++# transaction's), 0 when it has none; rcx = length of the VALUE
++meta_lookup:
++    cmp %r9, K_PSTAMP(%rax)
++    jne 1f
++    mov K_PVAL(%rax), %rsi
++    mov K_PVLEN(%rax), %rcx
++    ret
++1:  xor %esi, %esi
++    xor %ecx, %ecx
++    cmp %r10, K_TSTAMP(%rax)
++    jne 2f
++    mov K_TVAL(%rax), %rsi
++    mov K_TVLEN(%rax), %rcx
++2:  ret
++
++# close_posting: the last posting of the open transaction, if there is one, has
++# all its metadata now: works out P_SEL, P_MVAL and P_MVLEN.
++# Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
++close_posting:
++    mov txn_last(%rip), %r8
++    test %r8, %r8
++    jz 9f
++    push %rbx
++    mov post_seq(%rip), %r9
++    mov txn_count(%rip), %r10
++    xor %r11d, %r11d                # r11 = passes every filter
++    mov filters(%rip), %rbx
++.Lcp_filter:
++    test %rbx, %rbx
++    jz .Lcp_pass
++    mov W_KEY(%rbx), %rax
++    call meta_lookup
++    mov W_OP(%rbx), %rdx
++    test %rsi, %rsi
++    jnz 1f
++    cmp $2, %rdx                    # no KEY: only KEY!=VALUE passes
++    jne .Lcp_done
++    jmp .Lcp_next
++1:  test %rdx, %rdx
++    jz .Lcp_next                    # KEY alone
++    cmp W_VLEN(%rbx), %rcx
++    jne 2f
++    mov W_VAL(%rbx), %rdi
++    repe cmpsb                      # a VALUE is never empty, so this sets ZF
++2:  sete %al                        # 1 when the VALUEs are equal
++    movzbl %al, %eax
++    add %rdx, %rax
++    cmp $2, %rax                    # equal and "=", or different and "!="
++    jne .Lcp_done
++.Lcp_next:
++    mov W_NEXT(%rbx), %rbx
++    jmp .Lcp_filter
++.Lcp_pass:
++    mov $1, %r11d
++.Lcp_done:
++    mov %r11, P_SEL(%r8)
++    xor %esi, %esi
++    xor %ecx, %ecx
++    mov key_node(%rip), %rax
++    test %rax, %rax
++    jz 3f
++    call meta_lookup
++3:  mov %rsi, P_MVAL(%r8)
++    mov %rcx, P_MVLEN(%r8)
++    pop %rbx
++9:  ret
++
+ # do_posting: line [r14, r15), first non-space character at rbx
+ do_posting:
+     push %r12
+@@ -978,6 +1385,8 @@ do_posting:
+     movq $0, F_WCUR(%rsp)
+     movq $0, F_HAS(%rsp)
+ .Lp_alloc:
++    call close_posting              # the posting above is complete
++    incq post_seq(%rip)
+     mov %rbx, %rdi
+     mov F_NLEN(%rsp), %rsi
+     call acct_get
+@@ -1150,6 +1559,7 @@ finalize_txn:
+     push %r13
+     push %r14
+     push %r15
++    call close_posting              # the last posting is complete
+     mov cur_txn(%rip), %r12
+     cmpq $2, txn_npost(%rip)
+     jb err_fewpost
+@@ -1285,6 +1695,12 @@ finalize_txn:
+     cmp %rbp, %rcx
+     je err_balbig
+     mov %rcx, B_OWN(%rax)
++    cmpq $0, P_SEL(%rbx)
++    je 2f
++    mov %r15, %rdx                  # it passes the filters: the balance report's sum
++    sar $63, %rdx
++    add %r15, B_FLO(%rax)
++    adc %rdx, B_FHI(%rax)
+     jmp 2f
+ 1:  mov %r13, %rdi
+     mov %r14, %rsi
+@@ -1313,7 +1729,37 @@ finalize_txn:
+     mov B_OWN(%rax), %rcx
+     cmp P_BVAL(%rbx), %rcx
+     jne err_assert
+-7:  mov P_NEXT(%rbx), %rbx
++7:  cmpq $3, cmd(%rip)
++    jne 8f
++    cmpq $0, P_SEL(%rbx)            # meta: count the VALUE of a posting that passes
++    je 8f                           # the filters, has KEY and matches ACCOUNT
++    cmpq $0, P_MVAL(%rbx)
++    je 8f
++    mov P_ACCT(%rbx), %rax
++    mov A_NAME(%rax), %rdi
++    mov A_LEN(%rax), %rsi
++    call acct_match
++    test %eax, %eax
++    jz 8f
++    mov P_MVAL(%rbx), %rsi
++    mov val_last(%rip), %rax        # the very VALUE the posting before had (their
++    cmp %rsi, val_last_ptr(%rip)    # transaction's): no need to look it up again
++    je 9f
++    lea vbuckets(%rip), %rdi
++    mov P_MVLEN(%rbx), %rdx
++    mov $V_SIZE, %ecx
++    call intern
++    mov P_MVAL(%rbx), %rcx
++    mov %rcx, val_last_ptr(%rip)
++    mov %rax, val_last(%rip)
++    cmpq $0, V_COUNT(%rax)
++    jne 9f
++    mov val_list(%rip), %rcx        # a new value
++    mov %rcx, V_ALL(%rax)
++    mov %rax, val_list(%rip)
++    incq val_count(%rip)
++9:  incq V_COUNT(%rax)
++8:  mov P_NEXT(%rbx), %rbx
+     jmp .Lft_apply
+ .Lft_applied:
+     mov txn_first(%rip), %rax
+@@ -1490,6 +1936,77 @@ report_check:
+     call out_byte
+     ret
+ 
++# sort_names: r12 = array of (node, length) pairs, r13 = their number; sorts
++# them by the first "length" bytes at A_NAME(node), a shorter name before any
++# longer one it starts. Shell sort. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
++sort_names:
++    push %rbx
++    push %r14
++    push %r15
++    mov %r13, %r14
++    shr $1, %r14                    # r14 = gap
++.Lsn_gap:
++    test %r14, %r14
++    jz .Lsn_done
++    mov %r14, %r15                  # r15 = i
++.Lsn_i:
++    cmp %r13, %r15
++    jae .Lsn_nextgap
++    mov %r15, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %r8            # element being placed
++    mov 8(%r12,%rax), %r9
++    mov %r15, %rbx                  # rbx = j
++.Lsn_j:
++    cmp %r14, %rbx
++    jb .Lsn_place
++    mov %rbx, %rax
++    sub %r14, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %r10
++    mov 8(%r12,%rax), %r11
++    mov A_NAME(%r10), %rsi
++    mov A_NAME(%r8), %rdi
++    mov %r11, %rcx
++    cmp %r9, %rcx
++    cmova %r9, %rcx
++    cmp %rax, %rax
++    repe cmpsb
++    ja .Lsn_shift                   # a[j-gap] > element
++    jb .Lsn_place
++    cmp %r9, %r11
++    jbe .Lsn_place
++.Lsn_shift:
++    mov %rbx, %rcx
++    shl $4, %rcx
++    mov %r10, (%r12,%rcx)
++    mov %r11, 8(%r12,%rcx)
++    sub %r14, %rbx
++    jmp .Lsn_j
++.Lsn_place:
++    mov %rbx, %rcx
++    shl $4, %rcx
++    mov %r8, (%r12,%rcx)
++    mov %r9, 8(%r12,%rcx)
++    inc %r15
++    jmp .Lsn_i
++.Lsn_nextgap:
++    cmp $2, %r14
++    jne 1f
++    mov $1, %r14d
++    jmp .Lsn_gap
++1:  imul $5, %r14, %rax
++    xor %edx, %edx
++    mov $11, %ecx
++    div %rcx
++    mov %rax, %r14
++    jmp .Lsn_gap
++.Lsn_done:
++    pop %r15
++    pop %r14
++    pop %rbx
++    ret
++
+ report_balance:
+     push %rbx
+     push %rbp
+@@ -1538,66 +2055,8 @@ report_balance:
+     mov A_ALL(%rbx), %rbx
+     jmp .Lrb_collect
+ 
+-.Lrb_sort:                          # shell sort by printed name
+-    mov %r13, %r14
+-    shr $1, %r14                    # r14 = gap
+-.Lrb_gap:
+-    test %r14, %r14
+-    jz .Lrb_sorted
+-    mov %r14, %r15                  # r15 = i
+-.Lrb_i:
+-    cmp %r13, %r15
+-    jae .Lrb_nextgap
+-    mov %r15, %rax
+-    shl $4, %rax
+-    mov (%r12,%rax), %r8            # element being placed
+-    mov 8(%r12,%rax), %r9
+-    mov %r15, %rbx                  # rbx = j
+-.Lrb_j:
+-    cmp %r14, %rbx
+-    jb .Lrb_place
+-    mov %rbx, %rax
+-    sub %r14, %rax
+-    shl $4, %rax
+-    mov (%r12,%rax), %r10
+-    mov 8(%r12,%rax), %r11
+-    mov A_NAME(%r10), %rsi
+-    mov A_NAME(%r8), %rdi
+-    mov %r11, %rcx
+-    cmp %r9, %rcx
+-    cmova %r9, %rcx
+-    cmp %rax, %rax
+-    repe cmpsb
+-    ja .Lrb_shift                   # a[j-gap] > element
+-    jb .Lrb_place
+-    cmp %r9, %r11
+-    jbe .Lrb_place
+-.Lrb_shift:
+-    mov %rbx, %rcx
+-    shl $4, %rcx
+-    mov %r10, (%r12,%rcx)
+-    mov %r11, 8(%r12,%rcx)
+-    sub %r14, %rbx
+-    jmp .Lrb_j
+-.Lrb_place:
+-    mov %rbx, %rcx
+-    shl $4, %rcx
+-    mov %r8, (%r12,%rcx)
+-    mov %r9, 8(%r12,%rcx)
+-    inc %r15
+-    jmp .Lrb_i
+-.Lrb_nextgap:
+-    cmp $2, %r14
+-    jne 1f
+-    mov $1, %r14d
+-    jmp .Lrb_gap
+-1:  imul $5, %r14, %rax
+-    xor %edx, %edx
+-    mov $11, %ecx
+-    div %rcx
+-    mov %rax, %r14
+-    jmp .Lrb_gap
+-
++.Lrb_sort:
++    call sort_names
+ .Lrb_sorted:
+     xor %r14d, %r14d                # r14 = index of the next entry
+ .Lrb_group:
+@@ -1616,12 +2075,16 @@ report_balance:
+ .Lrb_bal:
+     test %r8, %r8
+     jz .Lrb_balend
+-    mov B_OWN(%r8), %rax
+-    test %rax, %rax
++    mov B_FLO(%r8), %rax
++    mov B_FHI(%r8), %r9
++    mov %rax, %rcx
++    or %r9, %rcx
+     jz 1f
+     mov B_CUR(%r8), %rcx
+     lea txn_sum(%rip), %rdx
+     add %rax, (%rdx,%rcx,8)
++    lea sum_hi(%rip), %rdx
++    adc %r9, (%rdx,%rcx,8)
+     lea txn_mark(%rip), %rdx
+     cmpb $0, (%rdx,%rcx)
+     jne 1f
+@@ -1679,19 +2142,27 @@ report_balance:
+     lea txn_sum(%rip), %rax
+     mov (%rax,%rcx,8), %rdi
+     movq $0, (%rax,%rcx,8)
+-    test %rdi, %rdi
++    lea sum_hi(%rip), %rax
++    mov (%rax,%rcx,8), %rdx
++    movq $0, (%rax,%rcx,8)
++    mov %rdi, %rax
++    or %rdx, %rax
+     jz .Lrb_p                       # zero balances are not printed
+     lea rep_total(%rip), %rax
+     add %rdi, (%rax,%rcx,8)
++    lea rep_total_hi(%rip), %rax
++    adc %rdx, (%rax,%rcx,8)
+     lea rep_seen(%rip), %rax
+     movb $1, (%rax,%rcx)
+     push %rdi
++    push %rdx
+     push %rcx
+     mov A_NAME(%rbx), %rsi
+     mov %rbp, %rdx
+     call out_mem
+     OUTLIT "  "
+     pop %rsi
++    pop %rdx
+     pop %rdi
+     call out_amount
+     mov $10, %al
+@@ -1709,6 +2180,8 @@ report_balance:
+     OUTLIT "TOTAL  "
+     lea rep_total(%rip), %rax
+     mov (%rax,%rbx,8), %rdi
++    lea rep_total_hi(%rip), %rax
++    mov (%rax,%rbx,8), %rdx
+     mov %rbx, %rsi
+     call out_amount
+     mov $10, %al
+@@ -1740,6 +2213,8 @@ report_register:
+     call acct_match
+     test %eax, %eax
+     jz .Lrr_next
++    cmpq $0, P_SEL(%rbx)            # the --where filters
++    je .Lrr_next
+     mov P_TXN(%rbx), %r13
+     mov T_DATE(%r13), %rsi
+     mov $10, %edx
+@@ -1755,13 +2230,19 @@ report_register:
+     call out_mem
+     OUTLIT " | "
+     mov P_AMT(%rbx), %rdi
++    mov %rdi, %rdx
++    sar $63, %rdx
+     mov P_CUR(%rbx), %esi
+     call out_amount
+     OUTLIT " | "
+     mov P_CUR(%rbx), %ecx
+     mov P_AMT(%rbx), %rax
++    mov %rax, %rsi
++    sar $63, %rsi
+     lea rep_total(%rip), %rdx
+     add %rax, (%rdx,%rcx,8)
++    lea rep_total_hi(%rip), %rdx
++    adc %rsi, (%rdx,%rcx,8)
+     lea rep_seen(%rip), %rdx
+     cmpb $0, (%rdx,%rcx)
+     jne .Lrr_print
+@@ -1789,6 +2270,8 @@ report_register:
+     mov (%rax,%r14,4), %esi
+     lea rep_total(%rip), %rax
+     mov (%rax,%rsi,8), %rdi
++    lea rep_total_hi(%rip), %rax
++    mov (%rax,%rsi,8), %rdx
+     call out_amount
+     inc %r14
+     jmp 3b
+@@ -1804,6 +2287,58 @@ report_register:
+     pop %rbx
+     ret
+ 
++report_meta:
++    push %rbx
++    push %r12
++    push %r13
++    mov val_count(%rip), %rdi
++    shl $4, %rdi
++    add $16, %rdi
++    call alloc
++    mov %rax, %r12                  # r12 = array of (value node, length)
++    xor %r13d, %r13d
++    mov val_list(%rip), %rbx
++1:  test %rbx, %rbx
++    jz 2f
++    mov %r13, %rax
++    shl $4, %rax
++    mov %rbx, (%r12,%rax)
++    mov I_LEN(%rbx), %rcx
++    mov %rcx, 8(%r12,%rax)
++    inc %r13
++    mov V_ALL(%rbx), %rbx
++    jmp 1b
++2:  call sort_names                 # bytewise, which is code point order in UTF-8
++    xor %ebx, %ebx
++3:  cmp %r13, %rbx
++    jae 4f
++    mov %rbx, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %rax
++    push %rax
++    mov I_PTR(%rax), %rsi
++    mov I_LEN(%rax), %rdx
++    call out_mem
++    OUTLIT "  "
++    pop %rax
++    mov V_COUNT(%rax), %rax
++    sub $40, %rsp
++    mov %rsp, %rdi
++    call fmt_udec
++    mov %rsp, %rsi
++    mov %rdi, %rdx
++    sub %rsi, %rdx
++    call out_mem
++    add $40, %rsp
++    mov $10, %al
++    call out_byte
++    inc %rbx
++    jmp 3b
++4:  pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
+ # ---------------------------------------------------------------- output
+ 
+ # out_flush: writes the buffer. Clobbers rax, rcx, rdx, rsi, rdi, r11.
+@@ -1891,25 +2426,38 @@ fmt_udec:
+     add $32, %rsp
+     ret
+ 
+-# out_amount: rdi = minor units, rsi = currency index; prints "AMOUNT CODE"
++# r11:rax = r11:rax / 10, rdx = the remainder; r8 = 10. Uses r10.
++.macro DIV10
++    mov %rax, %r10
++    mov %r11, %rax
++    xor %edx, %edx
++    div %r8
++    mov %rax, %r11
++    mov %r10, %rax
++    div %r8
++.endm
++
++# out_amount: rdx:rdi = minor units (signed, 128 bits), rsi = currency index;
++# prints "AMOUNT CODE"
+ out_amount:
+     push %rbx
+-    sub $64, %rsp
+-    mov %rdi, %r9                   # keeps the sign
++    sub $80, %rsp
++    mov %rdx, %r9                   # keeps the sign
++    mov %rdx, %r11
+     mov %esi, %eax                  # the code, last three bytes of the buffer
+     mov $26, %r8d
+     xor %edx, %edx
+     div %r8d
+     add $65, %dl
+-    mov %dl, 63(%rsp)
++    mov %dl, 79(%rsp)
+     xor %edx, %edx
+     div %r8d
+     add $65, %dl
+-    mov %dl, 62(%rsp)
++    mov %dl, 78(%rsp)
+     add $65, %al
+-    mov %al, 61(%rsp)
+-    movb $' ', 60(%rsp)
+-    lea 60(%rsp), %rbx              # digits are produced backwards from here
++    mov %al, 77(%rsp)
++    movb $' ', 76(%rsp)
++    lea 76(%rsp), %rbx              # digits are produced backwards from here
+     lea cur_info(%rip), %rax
+     movzbl (%rax,%rsi), %eax
+     mov $2, %ecx
+@@ -1917,17 +2465,17 @@ out_amount:
+     jz 1f
+     and $7, %eax
+     mov %eax, %ecx                  # ecx = decimals
+-1:  mov %r9, %rax
+-    mov %r9, %rdx
+-    sar $63, %rdx
+-    xor %rdx, %rax
+-    sub %rdx, %rax                  # magnitude
+-    mov $10, %r8d
++1:  mov %rdi, %rax
++    test %r9, %r9
++    jns 2f
++    neg %rax                        # r11:rax = magnitude
++    adc $0, %r11
++    neg %r11
++2:  mov $10, %r8d
+     test %ecx, %ecx
+     jz .Loa_int
+ .Loa_frac:
+-    xor %edx, %edx
+-    div %r8
++    DIV10
+     add $48, %dl
+     dec %rbx
+     mov %dl, (%rbx)
+@@ -1938,13 +2486,13 @@ out_amount:
+ .Loa_int:
+     xor %ecx, %ecx                  # digits since the last comma
+ .Loa_i1:
+-    xor %edx, %edx
+-    div %r8
++    DIV10
+     add $48, %dl
+     dec %rbx
+     mov %dl, (%rbx)
+     inc %ecx
+-    test %rax, %rax
++    mov %rax, %rdx
++    or %r11, %rdx
+     jz .Loa_sign
+     cmp $3, %ecx
+     jne .Loa_i1
+@@ -1958,10 +2506,10 @@ out_amount:
+     dec %rbx
+     movb $'-', (%rbx)
+ 1:  mov %rbx, %rsi
+-    lea 64(%rsp), %rdx
++    lea 80(%rsp), %rdx
+     sub %rbx, %rdx
+     call out_mem
+-    add $64, %rsp
++    add $80, %rsp
+     pop %rbx
+     ret
+ 
+@@ -2011,6 +2559,11 @@ die_line:
+     LINE_ERR err_number, "invalid number"
+     LINE_ERR err_samecur, "price currency must differ from the amount currency"
+     LINE_ERR err_toolarge, "amount too large"
++    LINE_ERR err_metaindent, "metadata must start with at least two spaces"
++    LINE_ERR err_metaorphan, "metadata outside a transaction"
++    LINE_ERR err_key, "invalid metadata key"
++    LINE_ERR err_novalue, "metadata without a value"
++    LINE_ERR err_dupkey, "metadata key given twice"
+ 
+     TXN_ERR err_fewpost, "transaction needs at least two postings"
+     TXN_ERR err_multimissing, "more than one posting without an amount"
+diff --git a/tests/__pycache__/fuzz.cpython-312.pyc b/tests/__pycache__/fuzz.cpython-312.pyc
+new file mode 100644
+index 0000000..4c94b3e
+Binary files /dev/null and b/tests/__pycache__/fuzz.cpython-312.pyc differ
+diff --git a/tests/__pycache__/harness.cpython-312.pyc b/tests/__pycache__/harness.cpython-312.pyc
+new file mode 100644
+index 0000000..f2e3e2d
+Binary files /dev/null and b/tests/__pycache__/harness.cpython-312.pyc differ
+diff --git a/tests/__pycache__/ref.cpython-312.pyc b/tests/__pycache__/ref.cpython-312.pyc
+new file mode 100644
+index 0000000..2016ad0
+Binary files /dev/null and b/tests/__pycache__/ref.cpython-312.pyc differ
+diff --git a/tests/cases.py b/tests/cases.py
+index 86e4ec1..0f60852 100644
+--- a/tests/cases.py
++++ b/tests/cases.py
+@@ -430,6 +430,194 @@ for i, p in enumerate(['a  =', 'a  = 5', 'a  = EUR', 'a  =5 EUR', 'a  = 5 EUR EU
+                        'a  5 EUR = 5 EUR  ; c', 'a  = . EUR', 'a  = - EUR', 'a  =  EUR 5']):
+     bad('bad assertion %d' % i, T + '  ' + p + '\n  b\n', 2)
+ 
++# ---- metadata, --where and meta
++M = ('2026-05-01 Flight\n  trip: japan\n  expenses:travel  640.00 EUR\n  assets:bank\n'
++     '2026-05-03 Ramen in Kyoto\n  trip: japan\n  expenses:food  12.00 EUR\n    paid-by: ana\n'
++     '  assets:cash\n'
++     '2026-05-09 Groceries\n  expenses:food  48.20 EUR\n    paid-by: ana\n  assets:bank\n'
++     '2026-05-12 Museum\n  trip: japan\n  expenses:fun  15.00 EUR\n    paid-by: ben\n'
++     '  assets:cash\n')
++ok('meta: check counts transactions as before', ['check', 'j'], M, 'ok: 4 transactions\n')
++ok('meta: balance without filters is unchanged', ['balance', 'j', '--depth', '1'], M,
++   'assets  -715.20 EUR\nexpenses  715.20 EUR\nTOTAL  0.00 EUR\n')
++ok('meta command, transaction key', ['meta', 'j', 'trip'], M, 'japan  6\n')
++ok('meta command, posting key', ['meta', 'j', 'paid-by'], M, 'ana  2\nben  1\n')
++ok('meta command with a filter', ['meta', 'j', 'paid-by', '--where', 'trip'], M, 'ana  1\nben  1\n')
++ok('meta command with an account', ['meta', 'j', 'trip', 'expenses'], M, 'japan  3\n')
++ok('meta command, filter before the key', ['meta', 'j', '--where', 'paid-by!=ana', 'trip', 'assets'],
++   M, 'japan  3\n')
++ok('meta command, filter between key and account',
++   ['meta', 'j', 'trip', '--where', 'paid-by=ben', 'expenses'], M, 'japan  1\n')
++ok('meta command, account then filter', ['meta', 'j', 'paid-by', 'expenses:food', '--where', 'trip'],
++   M, 'ana  1\n')
++ok('meta command, unknown key', ['meta', 'j', 'nothing'], M, '')
++ok('meta command, account matches nothing', ['meta', 'j', 'trip', 'expense'], M, '')
++ok('meta command on an empty file', ['meta', 'j', 'trip'], '', '')
++ok('meta command, the key filtered on', ['meta', 'j', 'paid-by', '--where', 'paid-by!=ana'], M,
++   'ben  1\n')
++ok('where KEY with depth', ['balance', 'j', '--where', 'trip', '--depth', '1'], M,
++   'assets  -667.00 EUR\nexpenses  667.00 EUR\nTOTAL  0.00 EUR\n')
++ok('where, depth first', ['balance', 'j', '--depth', '1', 'assets', '--where', 'trip'], M,
++   'assets  -667.00 EUR\nTOTAL  -667.00 EUR\n')
++ok('two filters', ['balance', 'j', '--where', 'paid-by=ana', '--where', 'trip=japan'], M,
++   'expenses:food  12.00 EUR\nTOTAL  12.00 EUR\n')
++ok('the same filter twice', ['balance', 'j', '--where', 'paid-by=ana', '--where', 'paid-by=ana'], M,
++   'expenses:food  60.20 EUR\nTOTAL  60.20 EUR\n')
++ok('filters that exclude each other', ['balance', 'j', '--where', 'paid-by=ana', '--where', 'paid-by!=ana'],
++   M, '')
++ok('where != keeps postings without the key', ['balance', 'j', '--where', 'paid-by!=ana'], M,
++   'assets:bank  -688.20 EUR\nassets:cash  -27.00 EUR\nexpenses:fun  15.00 EUR\n'
++   'expenses:travel  640.00 EUR\nTOTAL  -60.20 EUR\n')
++ok('where != on a transaction key', ['balance', 'j', '--where', 'trip!=japan'], M,
++   'assets:bank  -48.20 EUR\nexpenses:food  48.20 EUR\nTOTAL  0.00 EUR\n')
++ok('where = with no such value', ['balance', 'j', '--where', 'trip=korea'], M, '')
++ok('where: a value is compared whole', ['balance', 'j', '--where', 'trip=japa'], M, '')
++ok('where: a longer value', ['balance', 'j', '--where', 'trip=japan '], M, '')
++ok('where: a key is compared whole', ['balance', 'j', '--where', 'tri'], M, '')
++ok('register where !=', ['register', 'j', 'assets', '--where', 'trip!=japan'], M,
++   '2026-05-09 Groceries | assets:bank | -48.20 EUR | -48.20 EUR\n')
++ok('register, filter first', ['register', 'j', '--where', 'paid-by', 'expenses'], M,
++   '2026-05-03 Ramen in Kyoto | expenses:food | 12.00 EUR | 12.00 EUR\n'
++   '2026-05-09 Groceries | expenses:food | 48.20 EUR | 60.20 EUR\n'
++   '2026-05-12 Museum | expenses:fun | 15.00 EUR | 75.20 EUR\n')
++ok('register, account between filters',
++   ['register', 'j', '--where', 'paid-by', 'expenses', '--where', 'trip'], M,
++   '2026-05-03 Ramen in Kyoto | expenses:food | 12.00 EUR | 12.00 EUR\n'
++   '2026-05-12 Museum | expenses:fun | 15.00 EUR | 27.00 EUR\n')
++ok('register, nothing passes', ['register', 'j', 'assets', '--where', 'paid-by'], M, '')
++
++ok('the posting value wins', ['meta', 'j', 'k'],
++   T + '  k: one\n  a  1 EUR\n  k: two\n  b\n', 'one  1\ntwo  1\n')
++ok('the posting value wins in a filter', ['register', 'j', 'a', '--where', 'k=one'],
++   T + '  k: one\n  a  1 EUR\n  k: two\n  a  2 EUR\n  b\n', '2026-01-01 t | a | 2.00 EUR | 2.00 EUR\n')
++ok('a posting may repeat the transaction value', ['meta', 'j', 'k'],
++   T + '  k: one\n  a  1 EUR\n  k: one\n  b\n', 'one  2\n')
++ok('metadata of the last posting', ['meta', 'j', 'k'], T + '  a  1 EUR\n  b\n  k: last', 'last  1\n')
++ok('metadata of an elided posting passes its filter', ['balance', 'j', '--where', 'k'],
++   T + '  a  1 EUR\n  b\n  k: last\n', 'b  -1.00 EUR\nTOTAL  -1.00 EUR\n')
++ok('metadata of an assigned posting', ['register', 'j', 'a', '--where', 'k=v'],
++   T + '  a  = 5 EUR\n    k: v\n  b\n', '2026-01-01 t | a | 5.00 EUR | 5.00 EUR\n')
++ok('several keys on one posting', ['balance', 'j', '--where', 'k1=a', '--where', 'k2=b', '--where', 'k3'],
++   T + '  x  1 EUR\n  k1: a\n  k2: b\n  k3: c\n  y  2 EUR\n  k1: a\n  k2: b\n  z\n  k3: c\n',
++   'x  1.00 EUR\nTOTAL  1.00 EUR\n')
++ok('metadata keys do not leak into the next transaction', ['meta', 'j', 'k'],
++   T + '  k: v\n  a  1 EUR\n  b\n' + T + '  a  1 EUR\n  b\n', 'v  2\n')
++ok('posting keys do not leak into the next posting', ['meta', 'j', 'k'],
++   T + '  a  1 EUR\n  k: v\n  b\n' + T + '  a  1 EUR\n  b\n', 'v  1\n')
++ok('the same key in every transaction and posting', ['meta', 'j', 'k'],
++   (T + '  k: t\n  a  1 EUR\n  k: p\n  b\n  k: q\n  c  0 EUR\n') * 3, 'p  3\nq  3\nt  3\n')
++ok('metadata whatever its indentation', ['meta', 'j', 'k'],
++   T + '          k: deep\n  a  1 EUR\n  k: shallow\n  b\n', 'deep  1\nshallow  1\n')
++ok('blank and comment lines around metadata', ['meta', 'j', 'k'],
++   T + '\n# c\n  k: v\n\n  ; c\n  a  1 EUR\n\n  b\n# c\n  k: w\n', 'v  1\nw  1\n')
++ok('value keeps inner spaces, loses outer ones', ['meta', 'j', 'k'],
++   T + '  k:     two  words   \n  a  1 EUR\n  b\n', 'two  words  2\n')
++ok('value may look like a comment or a posting', ['meta', 'j', 'k'],
++   T + '  a  1 EUR\n  k: ; not a comment\n  b\n  k: assets:cash  5.00 EUR\n',
++   '; not a comment  1\nassets:cash  5.00 EUR  1\n')
++ok('value may contain a tab and a colon', ['meta', 'j', 'k'],
++   T + '  a  1 EUR\n  k: \tx: y\n  b\n', '\tx: y  1\n')
++ok('value is only a tab', ['meta', 'j', 'k'], T + '  a  1 EUR\n  k: \t\n  b\n', '\t  1\n')
++ok('crlf metadata', ['meta', 'j', 'k'], T.replace('\n', '\r\n') + '  k: v \r\n  a  1 EUR\r\n  b\r\n',
++   'v  2\n')
++ok('a lone CR at the end of the file belongs to the value', ['meta', 'j', 'k'],
++   T + '  a  1 EUR\n  b\n  k: v\r', 'v\r  1\n')
++ok('key shapes', ['meta', 'j', 'a-1-'], T + '  a-1-: v\n  z: w\n  a  1 EUR\n  b\n', 'v  2\n')
++ok('values sort by bytes', ['meta', 'j', 'k'],
++   ''.join(T + '  k: %s\n  a  1 EUR\n  b  -1 EUR\n' % v
++           for v in ['b', 'ab', 'a', 'a b', 'B', 'é', 'z', '10', '9', 'a', '☕', 'zz', '~', 'a!']),
++   '10  2\n9  2\nB  2\na  4\na b  2\na!  2\nab  2\nb  2\nz  2\nzz  2\n~  2\né  2\n☕  2\n')
++ok('filter value with = and spaces', ['balance', 'j', '--where', 'k=a = b'],
++   T + '  a  1 EUR\n  k: a = b\n  b\n', 'a  1.00 EUR\nTOTAL  1.00 EUR\n')
++ok('filter value starting with =', ['balance', 'j', '--where', 'k==b'],
++   T + '  a  1 EUR\n  k: =b\n  b\n', 'a  1.00 EUR\nTOTAL  1.00 EUR\n')
++ok('!= value starting with =', ['balance', 'j', '--where', 'k!==b'],
++   T + '  a  1 EUR\n  k: =b\n  b\n', 'b  -1.00 EUR\nTOTAL  -1.00 EUR\n')
++ok('filter value in UTF-8', ['balance', 'j', '--where', 'k=Café ☕'],
++   T + '  a  1 EUR\n  k: Café ☕\n  b\n', 'a  1.00 EUR\nTOTAL  1.00 EUR\n')
++ok('filter value that looks like an option', ['balance', 'j', '--where', 'k=--depth'],
++   T + '  a  1 EUR\n  k: --depth\n  b\n', 'a  1.00 EUR\nTOTAL  1.00 EUR\n')
++ok('a posting whose account has a colon and no space', ['balance', 'j'],
++   T + '  trip:japan\n  a  1 EUR\n', 'a  1.00 EUR\ntrip:japan  -1.00 EUR\nTOTAL  0.00 EUR\n')
++ok('filtered sums may pass the amount limit', ['balance', 'j', '--where', 'k', '--depth', '1'],
++   (T + '  a:x  ' + MAXS + ' EUR\n  k: v\n  b\n' + T + '  a:x  -' + MAXS + ' EUR\n  b\n  k: w\n') * 3,
++   'a  276,701,161,105,643,274.21 EUR\nb  276,701,161,105,643,274.21 EUR\n'
++   'TOTAL  553,402,322,211,286,548.42 EUR\n')
++ok('filtered running totals may pass the amount limit', ['register', 'j', 'a', '--where', 'k!=v'],
++   (T + '  a  ' + MAXS + ' EUR\n  k: v\n  b\n' + T + '  a  -' + MAXS + ' EUR\n  b\n') * 2,
++   '2026-01-01 t | a | -' + MAXS + ' EUR | -' + MAXS + ' EUR\n'
++   '2026-01-01 t | a | -' + MAXS + ' EUR | -184,467,440,737,095,516.14 EUR\n')
++
++bad('duplicate key on a transaction', T + '  k: a\n  j: b\n  k: c\n  a  1 EUR\n  b\n', 4)
++bad('duplicate key on a posting', T + '  k: a\n  a  1 EUR\n  k: b\n  j: c\n  k: b\n  b\n', 6)
++bad('duplicate key on the last posting', TWO + '  k: a\n  k: a\n', 5)
++bad('duplicate key, same value', T + '  k: a\n  k: a\n  a  1 EUR\n  b\n', 3)
++bad('duplicate key across comments', T + '  k: a\n# c\n\n  k: b\n  a  1 EUR\n  b\n', 5)
++bad('metadata with one space', T + ' k: v\n  a  1 EUR\n  b\n', 2)
++bad('metadata before any transaction', '  k: v\n' + TWO, 1)
++bad('metadata after a directive', TWO + 'currency JPY 0\n  k: v\n', 5)
++bad('unindented metadata is a header', TWO + 'k: v\n', 4)
++bad('empty value', T + '  k:\n  a  1 EUR\n  b\n', 2)
++bad('empty value with spaces', T + '  k:    \n  a  1 EUR\n  b\n', 2)
++bad('empty value, crlf', T + '  k: \r\n  a  1 EUR\n  b\n', 2)
++bad('key with a colon', T + '  assets:cash:  5.00 EUR\n  b\n', 2)
++bad('key with a colon and no value', T + '  assets:cash:\n  b\n', 2)
++bad('uppercase key', T + '  Trip: japan\n  a  1 EUR\n  b\n', 2)
++bad('key starting with a digit', T + '  1st: x\n  a  1 EUR\n  b\n', 2)
++bad('key starting with -', T + '  -k: x\n  a  1 EUR\n  b\n', 2)
++bad('key with an underscore', T + '  paid_by: x\n  a  1 EUR\n  b\n', 2)
++bad('empty key', T + '  : x\n  a  1 EUR\n  b\n', 2)
++bad('key of colons', T + '  k:: x\n  a  1 EUR\n  b\n', 2)
++bad('key in UTF-8', T + '  clé: x\n  a  1 EUR\n  b\n', 2)
++bad('a tab after the colon makes it a posting', T + '  k:\tv\n  a  1 EUR\n  b\n', 2)
++bad('metadata does not count as a posting', T + '  k: v\n  a  1 EUR\n  j: w\n', 1)
++bad('metadata only', T + '  k: v\n', 1)
++bad('metadata does not end the transaction', T + '  a  1 EUR\n  b  2 EUR\n  k: v\n' + T, 1)
++bad('a bad metadata line is reported before its unbalanced transaction',
++    T + '  a  1 EUR\n  b  2 EUR\n  k:\n', 4)
++bad('metadata errors are found whatever the command', M + '  paid-by: x\n  paid-by: y\n', 20,
++    ['balance', 'j', '--where', 'trip'])
++bad('validation covers what the filters skip', M + T + '  a  1 EUR\n  b  1 EUR\n', 19,
++    ['meta', 'j', 'trip', '--where', 'trip=japan'])
++bad('validation comes before the register', M + '  oops\n  oops:  1 EUR\n', 14,
++    ['register', 'j', 'a', '--where', 'k'])
++bad('own balance too large although the filtered one is not',
++    (T + '  a:x  ' + MAXS + ' EUR\n  k: v\n  b\n') * 2, 6, ['balance', 'j', '--where', 'j'])
++
++for i, a in enumerate([
++        ['meta'], ['meta', 'j'], ['meta', 'j', 'Trip'], ['meta', 'j', ''], ['meta', 'j', 'k=v'],
++        ['meta', 'j', 'a:b'], ['meta', 'j', '1k'], ['meta', 'j', 'k', 'a', 'b'], ['meta', 'j', 'k', '-a'],
++        ['meta', 'j', '--depth', '1', 'k'], ['meta', 'j', 'k', '--depth', '1'], ['meta', 'j', '--where', 'k'],
++        ['meta', 'j', 'k', '--where'], ['meta', 'j', 'k', '--where', 'K'], ['meta', 'j', '--', 'k'],
++        ['meta', 'j', 'k ', 'a'],
++        ['check', 'j', '--where', 'k'], ['check', '--where', 'k', 'j'],
++        ['balance', 'j', '--where'], ['balance', 'j', 'a', '--where'], ['balance', 'j', '--where', ''],
++        ['balance', 'j', '--where', '=v'], ['balance', 'j', '--where', 'k='], ['balance', 'j', '--where', 'k!='],
++        ['balance', 'j', '--where', 'k!'], ['balance', 'j', '--where', 'k!v'], ['balance', 'j', '--where', 'K=v'],
++        ['balance', 'j', '--where', 'k =v'], ['balance', 'j', '--where', ' k=v'], ['balance', 'j', '--where', 'k:v'],
++        ['balance', 'j', '--where', '1k'], ['balance', 'j', '--where', '-k'], ['balance', 'j', '--where', 'k_x=v'],
++        ['balance', 'j', '--where', '!=v'], ['balance', 'j', '--where', 'k<v'], ['balance', 'j', '--where', 'clé=v'],
++        ['balance', 'j', '--where', '--depth', '1'], ['balance', 'j', '--depth', '--where', 'k'],
++        ['balance', 'j', '--where', 'k', '--where'], ['balance', 'j', '--where=k'], ['balance', 'j', '--Where', 'k'],
++        ['balance', 'j', '-w', 'k'], ['balance', 'j', '--where', 'k', 'a', 'b'],
++        ['balance', 'j', '--where', 'k', '--where', 'k=', 'a'],
++        ['register', 'j'], ['register', 'j', '--where', 'k'], ['register', 'j', '--where', 'k', '--where', 'j'],
++        ['register', 'j', 'a', '--where'], ['register', 'j', 'a', 'b', '--where', 'k'],
++        ['register', 'j', 'a', '--where', 'k', 'b'], ['register', 'j', 'a', '--depth', '1'],
++        ['register', 'j', '--depth', '1', 'a'], ['register', 'j', 'a', '--where', 'k!'],
++        ['register', 'j', '--where', 'a'], ['register', 'j', '-a'], ['register', 'j', 'a', '-'],
++        ['meta', 'missing', 'Bad'], ['balance', 'missing', '--where', 'k='], ['register', 'missing']]):
++    usage('usage with metadata %d' % i, a)
++CASES.append(('meta on a missing file', ['meta', 'missing', 'k'], '', '', 2, b'error: cannot read '))
++CASES.append(('where on a missing file', ['register', 'missing', '--where', 'k=v', 'a'], '', '', 2,
++              b'error: cannot read '))
++ok('balance of a file named like an option', ['balance', 'j', '--where', 'k!=v', '--depth', '1'], TWO,
++   'a  1.00 EUR\nb  -1.00 EUR\nTOTAL  0.00 EUR\n')
++ok('account named like a filter', ['register', 'j', 'k=v', '--where', 'k'], TWO, '')
++ok('meta: the second plain argument is an account, whatever it looks like',
++   ['meta', 'j', 'a', 'Bad', '--where', 'k'], TWO, '')
++ok('meta with an empty account', ['meta', 'j', 'k', ''], T + '  k: v\n  a  1 EUR\n  b\n', '')
++
+ 
+ def main():
+     fails = 0
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index c02f848..6938ebb 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -25,6 +25,13 @@ BAD_ACCTS = ['Assets', 'assets:', ':assets', 'assets::bank', 'assets:-x', 'as se
+ BAD_NUMS = ['', '+5', '.5', '5.', '00', '01', '0,500', '1,2345', '12,50.00', '1234,567', '1,00',
+             '1,000,', ',100', '1..2', '1.2.3', '1e5', '0x10', '--1', '-', '5,000.', '1 000',
+             '1,000,00', '-.5', '5.5.', 'abc', '1,,000', '0000', '-00', '1.0000000', '５']
++KEYS = ['trip', 'paid-by', 'k', 'k2', 'note', 'a', 'x-1-']
++VALUES = ['japan', 'korea', 'ana', 'ben', 'a b', 'x=y', 'é☕', '!', '=', '!=v', 'japan  x', 'Japan',
++          'japa', 'japan!', '# no comment', '; no', '  assets:cash  5.00 EUR', '0', '-', '--where',
++          'k: v', 'a\tb', '\t', 'v\r', '\x7f', '日本', 'z' * 300]
++BAD_META = ['  Trip: x', '  trip:', '  trip:   ', ' trip: x', '  a:b: x', '  9k: v', '  -k: v',
++            '  k:: v', '  : v', '  k_1: v', '  k:\tv', '  trip:x', '  trip:x  1 EUR', 'trip: x',
++            '\ttrip: x', '  k :v', '  k : v', '  ké: v', '  K: v', '  k:  ', '  a:b:', '  k.: v']
+ R = random.Random()
+ CLEAN = False        # when set, the generator avoids deliberate mistakes
+ 
+@@ -362,6 +369,108 @@ def gen_assign():
+     return lines
+ 
+ 
++def add_meta(lines):
++    """Sprinkles metadata lines over a journal: after headers (the transaction's) and
++    after postings (the posting's), mostly without repeating a key on its target."""
++    out = []
++    used = None                      # keys of the current target, None outside a transaction
++    dense = R.random() < 0.3
++    for line in lines:
++        out.append(line)
++        body = line.strip(' ')
++        if not line.startswith(' '):
++            if body[:1] in ('#', ';') or body == '':
++                continue
++            used = None if line.startswith('currency') else set()
++        elif body == '' or body[:1] in ('#', ';'):
++            if chance(0.9):
++                continue
++        else:
++            used = set()
++        if used is None and not chance(0.02):
++            continue
++        n = R.choice([0, 0, 1, 1, 2, 3]) if dense else R.choice([0, 0, 0, 0, 1, 2])
++        for _ in range(n):
++            if chance(0.03):
++                out.append(R.choice(BAD_META))
++                continue
++            key = R.choice(KEYS)
++            if used is not None and key in used and not chance(0.15):
++                continue
++            if used is not None:
++                used.add(key)
++            out.append(' ' * R.choice([2, 2, 4, 4, 3, 7]) + key + ':' + ' ' * R.choice([1, 1, 1, 2, 5]) +
++                       R.choice(VALUES).strip(' ') + ' ' * R.choice([0, 0, 0, 1, 3]))
++            if R.random() < 0.05:
++                out.append(R.choice(['', '  ; note', '# note', '   ']))
++    return out
++
++
++META_KEYS = []          # keys and values of the last gen_meta journal, for gen_filter
++META_VALUES = []
++META_ACCTS = []
++
++
++def gen_meta():
++    """Valid journals dense in metadata over few keys and values, so that filters
++    select some postings and not others. Some hold amounts at the limit with
++    alternating signs: filtered sums then leave the 64-bit range."""
++    lines = []
++    d = {'EUR': 2, 'JPY': 2, 'BHD': 2}
++    if R.random() < 0.5:
++        lines.append('currency JPY 0')
++        d['JPY'] = 0
++    if R.random() < 0.3:
++        lines.append('currency BHD 3')
++        d['BHD'] = 3
++    keys = R.sample(KEYS, R.randint(1, 3))
++    vals = R.sample(VALUES[:10], R.randint(1, 4))
++    META_KEYS[:] = keys
++    META_VALUES[:] = vals
++    accts = R.sample(ACCTS, R.randint(2, 5))
++    META_ACCTS[:] = accts
++    big = R.random() < 0.2
++    sign = {'EUR': 1, 'JPY': -1, 'BHD': 1}
++
++    def meta():
++        used = set()
++        for _ in range(R.choice([0, 0, 1, 1, 2, 3])):
++            k = R.choice(keys)
++            if k in used and not chance(0.02):
++                continue
++            used.add(k)
++            lines.append(' ' * R.choice([2, 2, 4, 6]) + k + ':' + ' ' * R.choice([1, 1, 3]) +
++                         R.choice(vals) + ' ' * R.choice([0, 0, 2]))
++            if R.random() < 0.04:
++                lines.append(R.choice(['', '  ; note', '# note']))
++
++    for t in range(R.randint(1, 9)):
++        lines.append('%04d-%02d-%02d %s' % (R.randint(1, 9999), R.randint(1, 12), R.randint(1, 28),
++                                             R.choice(DESCS)))
++        meta()
++        c = R.choice(['EUR', 'EUR', 'JPY', 'BHD'])
++        total = 0
++        if big:
++            amt = sign[c] * (MAX - R.randint(0, 3))
++            sign[c] = -sign[c]
++            lines.append('  %s  %s %s' % (accts[0], fmt_num(amt, d[c]), c))
++            meta()
++            lines.append('  ' + accts[1])
++            meta()
++            continue
++        for i in range(R.randint(1, 4)):
++            amt = R.choice([R.randint(-5000, 5000), R.randint(-10 ** 12, 10 ** 12), 0])
++            total += amt
++            lines.append('  %s  %s %s' % (R.choice(accts), fmt_num(amt, d[c]), c))
++            meta()
++        if R.random() < 0.5:
++            lines.append('  ' + R.choice(accts))
++        else:
++            lines.append('  %s  %s %s' % (R.choice(accts), fmt_num(-total, d[c]), c))
++        meta()
++    return lines
++
++
+ def mutate(text):
+     b = bytearray(text)
+     for _ in range(R.choice([1, 1, 1, 2, 3])):
+@@ -386,12 +495,19 @@ def gen_file():
+     global CLEAN
+     CLEAN = R.random() < 0.6
+     r = R.random()
++    META_KEYS[:] = KEYS
++    META_VALUES[:] = VALUES
++    META_ACCTS[:] = []
+     if r < 0.08:
+         lines = gen_limits()
+-    elif r < 0.45:
++    elif r < 0.35:
+         lines = gen_assign()
++    elif r < 0.6:
++        lines = gen_meta()
+     else:
+         lines = gen_journal()
++    if R.random() < 0.7 and not 0.35 <= r < 0.6:
++        lines = add_meta(lines)
+     r = R.random()
+     nl = '\r\n' if r < 0.15 else '\n'
+     text = nl.join(lines)
+@@ -407,24 +523,58 @@ def gen_file():
+     return data
+ 
+ 
++def gen_filter():
++    r = R.random()
++    key = R.choice(META_KEYS) if R.random() < 0.9 else R.choice(KEYS)
++    if r < 0.3:
++        return key
++    value = R.choice(META_VALUES) if R.random() < 0.9 else R.choice(['v ', ' v', 'x', '==', 'japan'])
++    if r < 0.65:
++        return key + '=' + value
++    if r < 0.97:
++        return key + '!=' + value
++    return R.choice(['', '=v', 'k=', 'k!=', 'k!', 'K', 'k!v', 'k =v', ' k', 'k:v', '1k', '-k',
++                     '!=v', 'k<v', 'ké=v', '--depth', '--where', 'k_=v'])
++
++
+ def gen_args():
+-    acct = lambda: R.choice(ACCTS + ['assets', 'expenses', 'a', 'a', 'c', 'x', 'nothing', 'ass', 'assets:',
+-                                     'assets:b', '', 'Assets', 'a:b:c'])
++    def acct():
++        if META_ACCTS and R.random() < 0.6:
++            name = R.choice(META_ACCTS)
++            return name if R.random() < 0.6 else name.split(':')[0]
++        return R.choice(ACCTS + ['assets', 'expenses', 'a', 'a', 'c', 'x', 'nothing', 'ass', 'assets:',
++                                 'assets:b', '', 'Assets', 'a:b:c'])
+     r = R.random()
+-    if r < 0.2:
++    plain = []
++    opts = []
++    if r < 0.15:
+         args = ['check', 'j.txt']
+-    elif r < 0.6:
++    elif r < 0.5:
+         args = ['balance', 'j.txt']
+-        opts = []
+         if R.random() < 0.5:
+             opts.append(['--depth', str(R.choice([1, 1, 2, 2, 3, 4, 9, 100]))])
+         if R.random() < 0.5:
+-            opts.append([acct()])
+-        R.shuffle(opts)
+-        for o in opts:
+-            args += o
++            plain.append(acct())
++    elif r < 0.75:
++        args = ['register', 'j.txt']
++        plain.append(acct())
+     else:
+-        args = ['register', 'j.txt', acct()]
++        args = ['meta', 'j.txt']
++        plain.append(R.choice(META_KEYS) if R.random() < 0.97 else R.choice(['', 'K', 'k=v', 'a:b', '9']))
++        if R.random() < 0.4:
++            plain.append(acct())
++    if args[0] != 'check':
++        if R.random() < 0.6:
++            for _ in range(R.choice([1, 1, 1, 2, 2, 3])):
++                opts.append(['--where', gen_filter()])
++        if R.random() < 0.02:
++            opts.append(R.choice([['--where'], ['--depth', '2'], ['-x'], ['--where', 'k', 'extra']]))
++        # options anywhere, the plain arguments in their order
++        groups = opts + [None] * len(plain)
++        R.shuffle(groups)
++        it = iter(plain)
++        for g in groups:
++            args += [next(it)] if g is None else g
+     if R.random() < 0.06:
+         args = R.choice([
+             [], ['check'], ['balance'], ['register'], ['register', 'j.txt'],
+@@ -443,6 +593,12 @@ def gen_args():
+             ['bogus', 'missing.txt'], ['check', 'missing.txt', 'extra'], [''],
+             ['balance', 'j.txt', 'a', '--depth', '2'], ['balance', 'j.txt', '--depth', '+1'],
+             ['balance', 'j.txt', '--depth', ' 1'], ['checks', 'j.txt'], ['chec', 'j.txt'],
++            ['meta'], ['meta', 'j.txt'], ['meta', 'j.txt', 'k', 'a', 'b'], ['meta', 'missing.txt', 'k'],
++            ['meta', 'j.txt', '--where', 'k'], ['meta', 'j.txt', 'k', '--depth', '1'],
++            ['register', 'j.txt', '--where', 'k'], ['register', 'j.txt', 'a', '--where'],
++            ['check', 'j.txt', '--where', 'k'], ['balance', 'j.txt', '--where'],
++            ['balance', 'missing.txt', '--where', 'k=v'], ['metas', 'j.txt', 'k'],
++            ['register', 'j.txt', 'a', '--depth', '1'], ['meta', 'j.txt', 'k', '-a'],
+         ])
+     return args
+ 
+diff --git a/tests/ref.py b/tests/ref.py
+index 8d61ed1..8c6d9f7 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -24,6 +24,8 @@ NUM_RE = re.compile(rb'(-?)(0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.([0
+ CODE_RE = re.compile(rb'[A-Z]{3}\Z')
+ ACCT_RE = re.compile(rb'[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*\Z')
+ DATE_RE = re.compile(rb'([0-9]{4})-([0-9]{2})-([0-9]{2})')
++KEY_RE = re.compile(rb'[a-z][a-z0-9-]*\Z')
++FILTER_RE = re.compile(rb'([a-z][a-z0-9-]*)(?:(!?=)(.+))?\Z', re.S)
+ 
+ 
+ def check_range(v, line):
+@@ -154,7 +156,10 @@ class Journal:
+             if stripped[:1] in (b'#', b';'):
+                 continue
+             if line[:1] == b' ':
+-                self.posting(line, n)
++                if stripped.split(b' ')[0].endswith(b':'):
++                    self.metadata(line, n)
++                else:
++                    self.posting(line, n)
+             elif line == b'currency' or line.startswith(b'currency '):
+                 self.finish()
+                 self.directive(line, n)
+@@ -192,7 +197,26 @@ class Journal:
+         desc = rest.strip(b' ')
+         if desc == b'':
+             raise LineError(n, 'empty description')
+-        self.cur = {'line': n, 'date': line[:10], 'desc': desc, 'posts': []}
++        self.cur = {'line': n, 'date': line[:10], 'desc': desc, 'posts': [], 'meta': {}}
++
++    def metadata(self, line, n):
++        if not line.startswith(b'  '):
++            raise LineError(n, 'one space')
++        if self.cur is None:
++            raise LineError(n, 'metadata outside transaction')
++        body = line.strip(b' ')
++        word = body.split(b' ')[0]
++        key = word[:-1]
++        if not KEY_RE.match(key):
++            raise LineError(n, 'bad key')
++        value = body[len(word):].strip(b' ')
++        if value == b'':
++            raise LineError(n, 'empty value')
++        posts = self.cur['posts']
++        target = posts[-1]['meta'] if posts else self.cur['meta']
++        if key in target:
++            raise LineError(n, 'duplicate key')
++        target[key] = value
+ 
+     def posting(self, line, n):
+         if not line.startswith(b'  '):
+@@ -208,7 +232,8 @@ class Journal:
+         if not ACCT_RE.match(acct):
+             raise LineError(n, 'bad account')
+         words = [w for w in rest.split(b' ') if w != b'']
+-        p = {'line': n, 'acct': acct, 'amt': None, 'weight': None, 'kind': None, 'bal': None}
++        p = {'line': n, 'acct': acct, 'amt': None, 'weight': None, 'kind': None, 'bal': None,
++             'meta': {}}
+         tail = None
+         if len(words) == 3 and words[0] == b'=':
+             tail, words = words[1:], []
+@@ -270,54 +295,83 @@ def matches(name, acct):
+     return acct is None or name == acct or name.startswith(acct + b':')
+ 
+ 
++def parse_filter(arg):
++    m = FILTER_RE.match(arg)
++    if not m:
++        raise Usage()
++    return m.group(1), m.group(2), m.group(3)
++
++
++def passes(meta, filters):
++    for key, op, value in filters:
++        if op is None:
++            if key not in meta:
++                return False
++        elif op == b'=':
++            if meta.get(key) != value:
++                return False
++        else:
++            if meta.get(key) == value:
++                return False
++    return True
++
++
+ def parse_args(args):
++    """-> cmd, file, account, depth, filters, key"""
+     if not args:
+         raise Usage()
+     cmd = args[0]
+     if cmd == b'check':
+         if len(args) != 2:
+             raise Usage()
+-        return cmd, args[1], None, None
+-    if cmd == b'register':
+-        if len(args) != 3:
++        return cmd, args[1], None, None, [], None
++    if cmd not in (b'balance', b'register', b'meta'):
++        raise Usage()
++    if len(args) < 2:
++        raise Usage()
++    depth = None
++    filters = []
++    plain = []
++    i = 2
++    while i < len(args):
++        a = args[i]
++        if a == b'--where':
++            if i + 1 >= len(args):
++                raise Usage()
++            filters.append(parse_filter(args[i + 1]))
++            i += 2
++        elif a == b'--depth' and cmd == b'balance':
++            if depth is not None or i + 1 >= len(args):
++                raise Usage()
++            if not re.match(rb'[0-9]+\Z', args[i + 1]) or int(args[i + 1]) < 1:
++                raise Usage()
++            depth = int(args[i + 1])
++            i += 2
++        elif a.startswith(b'-'):
+             raise Usage()
+-        return cmd, args[1], args[2], None
+-    if cmd == b'balance':
+-        if len(args) < 2:
++        else:
++            plain.append(a)
++            i += 1
++    key = None
++    if cmd == b'meta':
++        if not plain or not KEY_RE.match(plain[0]):
+             raise Usage()
+-        depth = None
+-        acct = None
+-        i = 2
+-        while i < len(args):
+-            a = args[i]
+-            if a == b'--depth':
+-                if depth is not None or i + 1 >= len(args):
+-                    raise Usage()
+-                if not re.match(rb'[0-9]+\Z', args[i + 1]) or int(args[i + 1]) < 1:
+-                    raise Usage()
+-                depth = int(args[i + 1])
+-                i += 2
+-            elif a.startswith(b'-'):
+-                raise Usage()
+-            else:
+-                if acct is not None:
+-                    raise Usage()
+-                acct = a
+-                i += 1
+-        return cmd, args[1], acct, depth
+-    raise Usage()
++        key = plain.pop(0)
++    if len(plain) > 1 or (cmd == b'register' and not plain):
++        raise Usage()
++    return cmd, args[1], plain[0] if plain else None, depth, filters, key
+ 
+ 
+ def run(args, files):
+     args = [a.encode() if isinstance(a, str) else a for a in args]
+     try:
+-        cmd, fname, acct, depth = parse_args(args)
++        cmd, fname, acct, depth, filters, key = parse_args(args)
+     except Usage:
+         return b'', 2, 'usage'
+-    key = fname.decode('utf-8', 'surrogateescape')
+-    if key not in files:
++    key_ = fname.decode('utf-8', 'surrogateescape')
++    if key_ not in files:
+         return b'', 2, 'cannot'
+-    data = files[key]
++    data = files[key_]
+     if isinstance(data, str):
+         data = data.encode()
+     j = Journal()
+@@ -325,18 +379,26 @@ def run(args, files):
+         j.parse(data)
+     except LineError as e:
+         return b'', 1, e.line
++    # the postings the report is about, in file order
++    chosen = []
++    for t in j.txns:
++        for p in t['posts']:
++            meta = dict(t['meta'])
++            meta.update(p['meta'])
++            if matches(p['acct'], acct) and passes(meta, filters):
++                chosen.append((t, p, meta))
+     out = []
+     if cmd == b'check':
+         n = len(j.txns)
+         out.append(b'ok: %d transaction%s' % (n, b'' if n == 1 else b's'))
+     elif cmd == b'balance':
+         bal = {}
+-        for (name, c), v in j.own.items():
+-            if not matches(name, acct):
+-                continue
++        for t, p, meta in chosen:
++            name = p['acct']
++            c, a = p['amt']
+             if depth is not None:
+                 name = b':'.join(name.split(b':')[:depth])
+-            bal[(name, c)] = bal.get((name, c), 0) + v
++            bal[(name, c)] = bal.get((name, c), 0) + a
+         totals = {}
+         for (name, c) in sorted(bal):
+             v = bal[(name, c)]
+@@ -346,15 +408,19 @@ def run(args, files):
+             totals[c] = totals.get(c, 0) + v
+         for c in sorted(totals):
+             out.append(b'TOTAL  ' + j.fmt(c, totals[c]))
++    elif cmd == b'meta':
++        counts = {}
++        for t, p, meta in chosen:
++            if key in meta:
++                counts[meta[key]] = counts.get(meta[key], 0) + 1
++        for v in sorted(counts):
++            out.append(v + b'  %d' % counts[v])
+     else:
+         running = {}
+-        for t in j.txns:
+-            for p in t['posts']:
+-                if not matches(p['acct'], acct):
+-                    continue
+-                c, a = p['amt']
+-                running[c] = running.get(c, 0) + a
+-                out.append(t['date'] + b' ' + t['desc'] + b' | ' + p['acct'] + b' | ' +
+-                           j.fmt(c, a) + b' | ' +
+-                           b', '.join(j.fmt(k, running[k]) for k in sorted(running)))
++        for t, p, meta in chosen:
++            c, a = p['amt']
++            running[c] = running.get(c, 0) + a
++            out.append(t['date'] + b' ' + t['desc'] + b' | ' + p['acct'] + b' | ' +
++                       j.fmt(c, a) + b' | ' +
++                       b', '.join(j.fmt(k, running[k]) for k in sorted(running)))
+     return b''.join(l + b'\n' for l in out), 0, None
+diff --git a/tests/stress.py b/tests/stress.py
+index 009bf45..d7800ae 100644
+--- a/tests/stress.py
++++ b/tests/stress.py
+@@ -148,5 +148,110 @@ data = ('\n'.join(lines) + '\n').encode()
+ check('huge transaction of assignments', [['check', 'j'], ['balance', 'j'], ['register', 'j', 'pool:p1']],
+       data)
+ 
++# 9. a big journal with metadata on every transaction and posting
++lines = []
++for i in range(60000):
++    lines.append('2026-%02d-%02d Shop %d' % (i % 12 + 1, i % 28 + 1, i))
++    if i % 3:
++        lines.append('  trip: t%d' % (i % 7))
++    if i % 5 == 0:
++        lines.append('  note: number %d' % i)
++    lines.append('  expenses:cat%d:sub%d  %d.%02d EUR' % (i % 17, i % 5, i % 1000, i % 100))
++    if i % 2:
++        lines.append('    paid-by: %s' % ['ana', 'ben', 'cy'][i % 3])
++    if i % 11 == 0:
++        lines.append('    trip: override')
++    lines.append('  assets:bank:acct%d' % (i % 3))
++    if i % 4 == 0:
++        lines.append('    cleared: yes')
++data = ('\n'.join(lines) + '\n').encode()
++check('big journal with metadata',
++      [['check', 'j'], ['balance', 'j'], ['balance', 'j', '--where', 'trip'],
++       ['balance', 'j', '--where', 'trip=t3', '--depth', '2'],
++       ['balance', 'j', '--where', 'paid-by!=ana', '--where', 'trip!=override', 'expenses'],
++       ['register', 'j', 'expenses', '--where', 'paid-by=cy', '--where', 'trip=t1'],
++       ['register', 'j', '--where', 'cleared', 'assets:bank:acct1'],
++       ['meta', 'j', 'trip'], ['meta', 'j', 'paid-by', '--where', 'trip!=t2'], ['meta', 'j', 'note'],
++       ['meta', 'j', 'note', 'expenses:cat3', '--where', 'trip'], ['meta', 'j', 'cleared', 'expenses']],
++      data)
++
++# 10. very many distinct keys: on one transaction, on one posting, and many values of one key
++lines = ['2026-01-01 Wide metadata']
++for i in range(150000):
++    lines.append('  key-%d-%s: value %d' % (i, 'x' * (i % 9), i % 13))
++lines.append('  a:b  1 EUR')
++for i in range(150000):
++    lines.append('      key-%d-%s: other %d' % (i, 'x' * (i % 9), i % 17))
++lines.append('  c')
++for i in range(1000):
++    lines.append('2026-01-02 Next %d' % i)
++    lines.append('  a:b  1 EUR')
++    lines.append('  key-%d-: again' % (i * 9))
++    lines.append('  c')
++data = ('\n'.join(lines) + '\n').encode()
++check('many keys', [['check', 'j'], ['meta', 'j', 'key-18-'], ['meta', 'j', 'key-149999-xxxxxx'],
++                    ['balance', 'j', '--where', 'key-27-=value 1'],
++                    ['balance', 'j', '--where', 'key-27-!=value 1'],
++                    ['register', 'j', 'a', '--where', 'key-900-=again'],
++                    ['register', 'j', 'c', '--where', 'key-9-!=again', '--where', 'key-0-']], data)
++check('duplicate among many keys', [['check', 'j'], ['meta', 'j', 'k']],
++      data.replace(b'  a:b  1 EUR\n', b'  key-77777-xxxxxx: again\n  a:b  1 EUR\n', 1))
++check('duplicate among many posting keys', [['check', 'j'], ['balance', 'j', '--where', 'k']],
++      data.replace(b'  c\n', b'  key-77777-xxxxxx: again\n  c\n', 1))
++
++# 11. very many distinct values of one key, long ones too, and many filters at once
++lines = []
++vals = set()
++while len(vals) < 120000:
++    vals.add(''.join(R.choice('abAB01 é☕-=!:') for _ in range(R.randint(1, 12))).strip(' ') or 'v')
++vals = sorted(vals)
++R.shuffle(vals)
++vals[0] = 'long ' * 20000 + 'a'
++vals[1] = 'long ' * 20000 + 'b'
++vals[2] = 'long ' * 20000
++for i, v in enumerate(vals):
++    lines.append('2026-01-01 Value %d' % i)
++    lines.append('  tag: %s' % v)
++    lines.append('  x:y%d  %d EUR' % (i % 4, i % 50))
++    if i % 3 == 0:
++        lines.append('  tag: %s' % vals[(i * 7) % 1000])
++    lines.append('  z')
++    if i % 10 == 0:
++        lines.append('  other: %d' % (i % 3))
++data = ('\n'.join(lines) + '\n').encode()
++many = []
++for i in range(400):
++    many += ['--where', 'tag!=%s' % vals[i + 5]]
++check('many values', [['meta', 'j', 'tag'], ['meta', 'j', 'tag', 'x:y1'], ['meta', 'j', 'tag', '--where', 'other'],
++                      ['balance', 'j', '--where', 'tag=' + vals[0]], ['balance', 'j'] + many,
++                      ['meta', 'j', 'tag', 'x'] + many + ['--where', 'other!=1'],
++                      ['register', 'j', '--where', 'other=2', 'x:y2'] + many], data)
++
++# 12. filtered sums far outside 64 bits
++lines = ['currency JPY 0']
++big = 9223372036854775807
++eur = '%d.%02d' % (big // 100, big % 100)
++for i in range(20000):
++    lines.append('2026-01-01 Up %d' % i)
++    lines.append('  pool:a  %d JPY' % big)
++    lines.append('    side: up')
++    lines.append('  pool:b:c  %s EUR' % eur)
++    lines.append('    side: up')
++    lines.append('  other  -%d JPY' % big)
++    lines.append('  other  -%s EUR' % eur)
++    lines.append('2026-01-02 Down %d' % i)
++    lines.append('  side: down')
++    lines.append('  pool:a  -%d JPY' % big)
++    lines.append('  pool:b:c  -%s EUR' % eur)
++    lines.append('  other  %d JPY' % big)
++    lines.append('  other  %s EUR' % eur)
++data = '\n'.join(lines).encode()
++check('huge filtered sums', [['check', 'j'], ['balance', 'j'], ['balance', 'j', '--where', 'side=up'],
++                             ['balance', 'j', '--where', 'side=down', '--depth', '1'],
++                             ['balance', 'j', '--where', 'side!=up', 'pool'],
++                             ['register', 'j', 'pool', '--where', 'side=up'],
++                             ['register', 'j', 'other', '--where', 'side'],
++                             ['meta', 'j', 'side']], data)
++
+ print('%d failures' % fails)
+ sys.exit(1 if fails else 0)

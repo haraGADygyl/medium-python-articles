@@ -1,0 +1,2202 @@
+ build/ember           | Bin 0 -> 78136 bytes
+ src/main.c            | 647 ++++++++++++++++++++++++++++++++++++++++----------
+ tests/edge_blocks.py  | 348 +++++++++++++++++++++++++++
+ tests/fuzz_blocks.py  | 379 +++++++++++++++++++++++++++++
+ tests/fuzz_strbuf.py  | 163 +++++++++++++
+ tests/ref.py          | 234 ++++++++++++++++--
+ tests/ref_examples.py |  39 +++
+ 7 files changed, 1671 insertions(+), 139 deletions(-)
+
+diff --git a/build/ember b/build/ember
+new file mode 100755
+index 0000000..897a82f
+Binary files /dev/null and b/build/ember differ
+diff --git a/src/main.c b/src/main.c
+index 347ea08..451f213 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -2,12 +2,14 @@
+  * ember - interpreter for the Ember expression language.
+  *
+  * Layout: a lazy lexer feeds a non-recursive operator-precedence parser that
+- * emits stack bytecode for the whole file; only when the file is free of
+- * syntax errors does the VM run it. Neither the parser nor the VM recurses on
++ * emits stack bytecode for the whole file, statements and blocks included, as
++ * one program; only when the file is free of syntax errors does the VM run
++ * it. Neither the parser nor the VM recurses on
+  * the C stack, so nesting depth and call depth are bounded only by the heap
+  * (and by the language's own 10000-call limit).
+  *
+- * A value is an integer, a reference-counted immutable UTF-8 string, a
++ * A value is an integer, a reference-counted immutable UTF-8 string (short,
++ * or a window onto shared storage), a
+  * reference-counted immutable list (a window onto shared storage), a
+  * reference-counted immutable function (a built-in, or a prototype plus the
+  * values it captured), or a reference-counted immutable dictionary (a
+@@ -74,14 +76,36 @@ typedef struct {
+ #define AS_FN(v) ((Func *)(v).o)
+ #define AS_DICT(v) ((Dict *)(v).o)
+ 
++/*
++ * Storage shared by long strings, in the manner of the list buffers below:
++ * bytes [lo, hi) of `data` are in use and never change once written, and the
++ * buffer only ever grows, at either end. A string made by concatenation is a
++ * window onto such a buffer, and concatenating onto a string whose window
++ * touches the matching end of its buffer writes the new bytes in place, so
++ * building a string piece by piece (in a loop, or with fold) costs amortised
++ * constant time per byte added. Windows address bytes by a logical offset
++ * that survives regrowth: the physical offset is logical + shift.
++ */
++typedef struct {
++    size_t ref; /* windows onto this buffer */
++    unsigned char *data;
++    size_t cap, lo, hi;
++    ptrdiff_t shift;
++} SBuf;
++
+ typedef struct {
+     Obj h;
+-    size_t len;  /* bytes */
+-    size_t ncp;  /* code points */
+-    size_t *idx; /* lazily built: byte offset of every 64th code point */
+-    unsigned char data[];
++    size_t len;    /* bytes */
++    size_t ncp;    /* code points */
++    size_t *idx;   /* lazily built: byte offset of every 64th code point */
++    SBuf *buf;     /* NULL: the bytes are in `inl` */
++    ptrdiff_t off; /* window: logical offset of the first byte */
++    unsigned char inl[];
+ } Str;
+ 
++/* The bytes of a string (not terminated). */
++#define STR_DATA(s) ((s)->buf ? (s)->buf->data + ((s)->off + (s)->buf->shift) : (s)->inl)
++
+ /*
+  * Storage shared by lists. Slots [lo, hi) of `items` are in use and never
+  * change once written; the buffer only ever grows, at either end. A list is a
+@@ -181,10 +205,17 @@ static Str *str_alloc(size_t len, size_t ncp) {
+     r->len = len;
+     r->ncp = ncp;
+     r->idx = NULL;
++    r->buf = NULL;
++    r->off = 0;
+     return r;
+ }
+ 
+ static inline void str_free(Str *s) {
++    SBuf *b = s->buf;
++    if (b && --b->ref == 0) {
++        free(b->data);
++        free(b);
++    }
+     free(s->idx);
+     free(s);
+ }
+@@ -373,6 +404,7 @@ static void add_builtins(void) {
+ enum {
+     T_END, T_INT, T_STR, T_NAME,
+     T_LET, T_FN, T_PRINT, T_IF, T_THEN, T_ELSE, T_AND, T_OR, T_NOT, T_IN,
++    T_SET, T_WHILE, T_DO, T_FOR, T_KEND /* the word `end` */, T_BREAK, T_CONTINUE,
+     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_POW,
+     T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
+     T_ASSIGN, T_LPAREN, T_RPAREN, T_COMMA, T_LBRACKET, T_RBRACKET, T_ARROW,
+@@ -411,6 +443,9 @@ static const struct {
+     {"if", T_IF},     {"then", T_THEN}, {"else", T_ELSE},
+     {"and", T_AND},   {"or", T_OR},     {"not", T_NOT},
+     {"in", T_IN},
++    {"set", T_SET},   {"while", T_WHILE}, {"do", T_DO},
++    {"for", T_FOR},   {"end", T_KEND},  {"break", T_BREAK},
++    {"continue", T_CONTINUE},
+ };
+ 
+ /*
+@@ -494,7 +529,7 @@ static void advance(void) {
+             q += u;
+         }
+         Str *str = str_alloc(len, ncp);
+-        if (len) memcpy(str->data, strbuf, len);
++        if (len) memcpy(str->inl, strbuf, len);
+         GROW(strconsts, capstrconsts, nstrconsts + 1, Str *);
+         strconsts[nstrconsts] = str;
+         tok.type = T_STR;
+@@ -606,7 +641,18 @@ enum {
+     OP_JZ,      /* pop; jump to a when zero */
+     OP_JMP,
+     OP_RET,     /* return from a user function */
+-    OP_HALT     /* end of a statement's code */
++    OP_DEFG,    /* `let` outside blocks: move the top of the stack into global a */
++    OP_DEFFN,   /* `fn` statement: bind global a to the function of prototype b */
++    OP_PRINT,   /* write the top a values on one line and drop them */
++    OP_CHECKG,  /* `set`: global a must be bound */
++    OP_STOREG,  /* move the top of the stack into global a, which is bound */
++    OP_STOREL,  /* move the top of the stack into local a, replacing its value */
++    OP_SETIDXG, /* i v -> ; replace element i of global a by v */
++    OP_SETIDXL, /* the same for local a */
++    OP_POPL,    /* drop the newest a locals */
++    OP_FORPREP, /* `for`: move the top of the stack and a counter into two new locals */
++    OP_FORNEXT, /* bind the next element of the loop at local b, or jump to a */
++    OP_HALT     /* end of the program */
+ };
+ 
+ enum {
+@@ -674,27 +720,6 @@ static int new_proto(int sym) {
+     return (int)nprotos++;
+ }
+ 
+-enum { S_LET, S_FN, S_PRINT };
+-
+-typedef struct {
+-    int type;
+-    int sym;   /* S_LET, S_FN */
+-    int entry; /* S_LET, S_PRINT: code to run */
+-    int n;     /* S_PRINT: number of values; S_FN: prototype index */
+-} Stmt;
+-
+-static Stmt *stmts;
+-static size_t nstmts, capstmts;
+-
+-static void add_stmt(int type, int sym, int entry, int n) {
+-    GROW(stmts, capstmts, nstmts + 1, Stmt);
+-    Stmt *st = &stmts[nstmts++];
+-    st->type = type;
+-    st->sym = sym;
+-    st->entry = entry;
+-    st->n = n;
+-}
+-
+ /* --------------------------------------------------------------- parser */
+ 
+ static void syntax_error(const Tok *t, const char *msg) {
+@@ -707,13 +732,13 @@ static void syntax_error(const Tok *t, const char *msg) {
+ }
+ 
+ /*
+- * Local names. Every parameter and `let ... in` name in scope has a binding;
+- * a symbol points at its innermost one, which remembers the one it hides.
+- * Bindings open and close in stack order.
++ * Local names. Every parameter, `let ... in` name and block-local name in
++ * scope has a binding; a symbol points at its innermost one, which remembers
++ * the one it hides. Bindings open and close in stack order.
+  *
+- * Code is compiled for a stack of functions: level 0 is the statement (or
+- * the body of a `fn` statement), each anonymous function being parsed adds a
+- * level. A name bound at a lower level than the one using it is captured:
++ * Code is compiled for a stack of functions: level 0 is the top level (or
++ * the body of a `fn` statement, which never lies inside a block, so the two
++ * never mix), each anonymous function being parsed adds a level. A name bound at a lower level than the one using it is captured:
+  * every function in between gets a capture entry that passes it down.
+  */
+ typedef struct {
+@@ -757,27 +782,22 @@ static void fstate_push(int proto) {
+     nfstates++;
+ }
+ 
+-/* Starts the code of a statement: level 0 alone, no local names. */
+-static void begin_code(void) {
+-    nfstates = 0;
+-    nbinds = 0;
+-    fstate_push(-1);
+-}
+-
++/* Binds a name, or with sym < 0 reserves a nameless slot (a loop's state). */
+ static void bind_local(int sym) {
+     FState *fs = &fstates[nfstates - 1];
+     GROW(binds, capbinds, nbinds + 1, Bind);
+     Bind *b = &binds[nbinds];
+     b->sym = sym;
+-    b->prev = syms[sym].bind;
++    b->prev = sym >= 0 ? syms[sym].bind : -1;
+     b->level = (int)nfstates - 1;
+     b->slot = fs->nlocals++;
+-    syms[sym].bind = (int)nbinds++;
++    if (sym >= 0) syms[sym].bind = (int)nbinds;
++    nbinds++;
+ }
+ 
+ static void unbind_local(void) {
+     const Bind *b = &binds[--nbinds];
+-    syms[b->sym].bind = b->prev;
++    if (b->sym >= 0) syms[b->sym].bind = b->prev;
+     fstates[b->level].nlocals--;
+ }
+ 
+@@ -1255,10 +1275,67 @@ static void parse_expr(void) {
+     }
+ }
+ 
++/*
++ * Blocks. The whole program is one piece of code: statements follow one
++ * another, and a block turns into jumps. A block-local name is a local slot
++ * of the top level, like a `let ... in` name; the slots a block's lines bound
++ * are dropped where its scope ends (OP_POPL), which makes every round of a
++ * loop start afresh. Scopes are lexical: a block's lines always run from the
++ * first one on, so a `let` further up in the scope has always run.
++ *
++ * A `for` loop keeps the value it walks and a counter in two nameless slots
++ * below the slots of its rounds.
++ */
++typedef struct {
++    int kind;         /* T_IF, T_WHILE or T_FOR */
++    int line, col;    /* of that keyword */
++    int has_else;
++    int jump;         /* the jump to patch: over the part being read, or out of the loop */
++    int head;         /* loops: where a round starts */
++    int loop;         /* index of the innermost loop from here outwards, or -1 */
++    size_t bind_base; /* bindings below this one belong to outer scopes */
++    int nlocals;      /* loops: local slots in use when a round starts */
++    size_t brk_base;  /* loops: the first of its `break` jumps in brks */
++} Block;
++
++static Block *blocks;
++static size_t nblocks, capblocks;
++static int *brks; /* `break` jumps waiting for the end of their loop */
++static size_t nbrks, capbrks;
++
++static Block *open_block(const Tok *t, int jump, int head) {
++    GROW(blocks, capblocks, nblocks + 1, Block);
++    Block *b = &blocks[nblocks];
++    b->kind = t->type;
++    b->line = t->line;
++    b->col = t->col;
++    b->has_else = 0;
++    b->jump = jump;
++    b->head = head;
++    b->loop = t->type == T_IF ? (nblocks ? blocks[nblocks - 1].loop : -1) : (int)nblocks;
++    b->bind_base = nbinds;
++    b->nlocals = fstates[0].nlocals;
++    b->brk_base = nbrks;
++    nblocks++;
++    return b;
++}
++
++/* The lines of the innermost block's current part are complete. */
++static void close_scope(const Block *b, const Tok *t) {
++    if (nbinds > b->bind_base) emit(OP_POPL, (int)(nbinds - b->bind_base), 0, t->line, t->col);
++    while (nbinds > b->bind_base) unbind_local();
++}
++
++/* The statement is complete: the line must end here. */
++static void expect_eol(void) {
++    if (tok.type != T_END) syntax_error(&tok, "expected end of line");
++}
++
+ /* Parses one line; the lexer stands at its first byte. */
+ static void parse_line(void) {
+     advance();
+-    switch (tok.type) {
++    Tok t = tok;
++    switch (t.type) {
+     case T_END:
+         return;
+ 
+@@ -1270,16 +1347,25 @@ static void parse_line(void) {
+         advance();
+         if (tok.type != T_ASSIGN) syntax_error(&tok, "expected '='");
+         advance();
+-        begin_code();
+-        int entry = (int)ncode;
+         parse_expr();
+-        if (tok.type != T_END) syntax_error(&tok, "expected end of line");
+-        emit(OP_HALT, 0, 0, tok.line, tok.col);
+-        add_stmt(S_LET, sym, entry, 0);
++        expect_eol();
++        if (nblocks == 0) {
++            emit(OP_DEFG, sym, 0, t.line, t.col);
++        } else {
++            /* a name the current scope already has is replaced */
++            int bi = syms[sym].bind;
++            if (bi >= 0 && (size_t)bi >= blocks[nblocks - 1].bind_base) {
++                emit(OP_STOREL, binds[bi].slot, 0, t.line, t.col);
++            } else {
++                emit(OP_BIND, 0, 0, t.line, t.col);
++                bind_local(sym);
++            }
++        }
+         return;
+     }
+ 
+     case T_FN: {
++        if (nblocks) syntax_error(&t, "'fn' statement inside a block");
+         advance();
+         if (tok.type != T_NAME) syntax_error(&tok, "expected a name after 'fn'");
+         if (syms[tok.sym].builtin) syntax_error(&tok, "cannot rebind a built-in function");
+@@ -1287,26 +1373,25 @@ static void parse_line(void) {
+         advance();
+         if (tok.type != T_LPAREN) syntax_error(&tok, "expected '('");
+         advance();
+-        begin_code(); /* the parameters are the locals of level 0 */
++        int jmp = emit(OP_JMP, 0, 0, t.line, t.col); /* the program runs past the body */
+         int proto = new_proto(sym);
+-        int nparams = parse_params();
++        int nparams = parse_params(); /* the parameters are the locals of level 0 */
+         if (tok.type != T_ASSIGN) syntax_error(&tok, "expected '='");
+         advance();
+         int entry = (int)ncode;
+         parse_expr();
+-        if (tok.type != T_END) syntax_error(&tok, "expected end of line");
++        expect_eol();
+         emit(OP_RET, 0, 0, tok.line, tok.col);
+         for (int k = nparams; k > 0; k--) unbind_local();
+         protos[proto].nparams = nparams;
+         protos[proto].entry = entry;
+-        add_stmt(S_FN, sym, entry, proto);
++        code[jmp].a = (int32_t)ncode;
++        emit(OP_DEFFN, sym, proto, t.line, t.col);
+         return;
+     }
+ 
+     case T_PRINT: {
+         advance();
+-        begin_code();
+-        int entry = (int)ncode;
+         int n = 0;
+         for (;;) {
+             parse_expr();
+@@ -1318,13 +1403,146 @@ static void parse_line(void) {
+             if (tok.type == T_END) break;
+             syntax_error(&tok, "expected ',' or end of line");
+         }
+-        emit(OP_HALT, 0, 0, tok.line, tok.col);
+-        add_stmt(S_PRINT, -1, entry, n);
++        emit(OP_PRINT, n, 0, t.line, t.col);
++        return;
++    }
++
++    case T_SET: {
++        advance();
++        if (tok.type != T_NAME) syntax_error(&tok, "expected a name after 'set'");
++        if (syms[tok.sym].builtin) syntax_error(&tok, "cannot rebind a built-in function");
++        Tok name = tok;
++        /* the binding is found before anything is evaluated; a local one
++           (always of level 0: statements are not part of functions) exists
++           for sure */
++        int bi = syms[name.sym].bind;
++        if (bi < 0) emit(OP_CHECKG, name.sym, 0, name.line, name.col);
++        advance();
++        if (tok.type == T_LBRACKET) {
++            Tok br = tok;
++            advance();
++            parse_expr();
++            if (tok.type != T_RBRACKET) syntax_error(&tok, "expected ']'");
++            advance();
++            if (tok.type != T_ASSIGN) syntax_error(&tok, "expected '='");
++            advance();
++            parse_expr();
++            expect_eol();
++            if (bi >= 0) emit(OP_SETIDXL, binds[bi].slot, 0, br.line, br.col);
++            else emit(OP_SETIDXG, name.sym, 0, br.line, br.col);
++            return;
++        }
++        if (tok.type != T_ASSIGN) syntax_error(&tok, "expected '=' or '['");
++        advance();
++        parse_expr();
++        expect_eol();
++        if (bi >= 0) emit(OP_STOREL, binds[bi].slot, 0, name.line, name.col);
++        else emit(OP_STOREG, name.sym, 0, name.line, name.col);
++        return;
++    }
++
++    case T_IF: {
++        advance();
++        parse_expr();
++        if (tok.type != T_THEN) syntax_error(&tok, "expected 'then'");
++        advance();
++        expect_eol();
++        int jz = emit(OP_JZ, 0, 0, t.line, t.col); /* errors point at "if" */
++        open_block(&t, jz, 0);
++        return;
++    }
++
++    case T_WHILE: {
++        advance();
++        int head = (int)ncode;
++        parse_expr();
++        if (tok.type != T_DO) syntax_error(&tok, "expected 'do'");
++        advance();
++        expect_eol();
++        int jz = emit(OP_JZ, 0, 0, t.line, t.col); /* errors point at "while" */
++        open_block(&t, jz, head);
++        return;
++    }
++
++    case T_FOR: {
++        advance();
++        if (tok.type != T_NAME) syntax_error(&tok, "expected a name after 'for'");
++        if (syms[tok.sym].builtin) syntax_error(&tok, "cannot rebind a built-in function");
++        int sym = tok.sym;
++        advance();
++        if (tok.type != T_IN) syntax_error(&tok, "expected 'in'");
++        advance();
++        parse_expr();
++        if (tok.type != T_DO) syntax_error(&tok, "expected 'do'");
++        advance();
++        expect_eol();
++        emit(OP_FORPREP, 0, 0, t.line, t.col); /* errors point at "for" */
++        int slot = fstates[0].nlocals;
++        bind_local(-1); /* the value walked */
++        bind_local(-1); /* elements handed out */
++        int head = emit(OP_FORNEXT, 0, slot, t.line, t.col);
++        open_block(&t, head, head);
++        bind_local(sym); /* part of each round's scope */
++        return;
++    }
++
++    case T_ELSE: {
++        if (nblocks == 0 || blocks[nblocks - 1].kind != T_IF || blocks[nblocks - 1].has_else)
++            syntax_error(&t, "'else' without a matching 'if'");
++        advance();
++        expect_eol();
++        Block *b = &blocks[nblocks - 1];
++        close_scope(b, &t);
++        int jmp = emit(OP_JMP, 0, 0, t.line, t.col);
++        code[b->jump].a = (int32_t)ncode;
++        b->jump = jmp;
++        b->has_else = 1;
++        return;
++    }
++
++    case T_KEND: {
++        if (nblocks == 0) syntax_error(&t, "'end' without an open block");
++        advance();
++        expect_eol();
++        Block *b = &blocks[nblocks - 1];
++        close_scope(b, &t);
++        if (b->kind != T_IF) {
++            emit(OP_JMP, b->head, 0, t.line, t.col);
++            for (size_t k = b->brk_base; k < nbrks; k++) code[brks[k]].a = (int32_t)ncode;
++            nbrks = b->brk_base;
++        }
++        code[b->jump].a = (int32_t)ncode;
++        if (b->kind == T_FOR) {
++            emit(OP_POPL, 2, 0, t.line, t.col);
++            unbind_local();
++            unbind_local();
++        }
++        nblocks--;
++        return;
++    }
++
++    case T_BREAK:
++    case T_CONTINUE: {
++        int li = nblocks ? blocks[nblocks - 1].loop : -1;
++        if (li < 0)
++            syntax_error(&t, t.type == T_BREAK ? "'break' outside a loop" : "'continue' outside a loop");
++        advance();
++        expect_eol();
++        const Block *b = &blocks[li];
++        /* everything the round has bound so far goes */
++        int n = fstates[0].nlocals - b->nlocals;
++        if (n > 0) emit(OP_POPL, n, 0, t.line, t.col);
++        if (t.type == T_BREAK) {
++            GROW(brks, capbrks, nbrks + 1, int);
++            brks[nbrks++] = emit(OP_JMP, 0, 0, t.line, t.col);
++        } else {
++            emit(OP_JMP, b->head, 0, t.line, t.col);
++        }
+         return;
+     }
+ 
+     default:
+-        syntax_error(&tok, "expected 'let', 'fn' or 'print'");
++        syntax_error(&tok, "expected a statement");
+     }
+ }
+ 
+@@ -1350,8 +1568,8 @@ typedef struct {
+ } Frame;
+ 
+ static Value *vstack; /* operands */
+-static size_t vsp, capvstack;
+-static Value *lstack; /* locals: parameters and `let ... in` names */
++static size_t capvstack;
++static Value *lstack; /* locals: parameters, `let ... in` names, block-local names */
+ static size_t caplstack;
+ static Frame *frames;
+ static size_t capframes;
+@@ -1420,7 +1638,7 @@ static char *format_int(int64_t v, char *buf) {
+ 
+ /* int(s): [+-] digits, nothing else, value in range. */
+ static int parse_int(const Str *s, int64_t *out) {
+-    const unsigned char *p = s->data, *end = s->data + s->len;
++    const unsigned char *p = STR_DATA(s), *end = p + s->len;
+     int neg = 0;
+     if (p < end && (*p == '+' || *p == '-')) {
+         neg = *p == '-';
+@@ -1444,13 +1662,13 @@ static int parse_int(const Str *s, int64_t *out) {
+ /* <0, 0, >0: code point order, which for UTF-8 is byte order. */
+ static int str_compare(const Str *a, const Str *b) {
+     size_t n = a->len < b->len ? a->len : b->len;
+-    int c = n ? memcmp(a->data, b->data, n) : 0;
++    int c = n ? memcmp(STR_DATA(a), STR_DATA(b), n) : 0;
+     if (c) return c;
+     return a->len < b->len ? -1 : a->len > b->len;
+ }
+ 
+ static int str_equal(const Str *a, const Str *b) {
+-    return a->len == b->len && (a->len == 0 || memcmp(a->data, b->data, a->len) == 0);
++    return a->len == b->len && (a->len == 0 || memcmp(STR_DATA(a), STR_DATA(b), a->len) == 0);
+ }
+ 
+ #define IDX_STEP 64
+@@ -1463,6 +1681,7 @@ static int str_equal(const Str *a, const Str *b) {
+ static size_t str_offset(Str *s, size_t cp) {
+     if (s->len == s->ncp) return cp;
+     if (cp >= s->ncp) return s->len;
++    const unsigned char *d = STR_DATA(s);
+     size_t p = 0, k = 0;
+     if (s->ncp > 4 * IDX_STEP) {
+         if (!s->idx) {
+@@ -1471,7 +1690,7 @@ static size_t str_offset(Str *s, size_t cp) {
+             size_t q = 0, c = 0;
+             for (size_t j = 0; j < n; j++) {
+                 while (c < j * IDX_STEP && q < s->len) {
+-                    q += utf8_unit(s->data + q, s->len - q);
++                    q += utf8_unit(d + q, s->len - q);
+                     c++;
+                 }
+                 s->idx[j] = q;
+@@ -1481,7 +1700,7 @@ static size_t str_offset(Str *s, size_t cp) {
+         k = cp - cp % IDX_STEP;
+     }
+     while (k < cp && p < s->len) {
+-        p += utf8_unit(s->data + p, s->len - p);
++        p += utf8_unit(d + p, s->len - p);
+         k++;
+     }
+     return p;
+@@ -1492,15 +1711,93 @@ static Value str_slice(Str *s, size_t a, size_t b) {
+     if (a == 0 && b == s->ncp) return share(s);
+     size_t pa = str_offset(s, a), pb;
+     if (b - a == 1 && s->len != s->ncp)
+-        pb = pa < s->len ? pa + utf8_unit(s->data + pa, s->len - pa) : pa;
++        pb = pa < s->len ? pa + utf8_unit(STR_DATA(s) + pa, s->len - pa) : pa;
+     else
+         pb = str_offset(s, b);
+     if (pb < pa) pb = pa;
+     Str *r = str_alloc(pb - pa, b - a);
+-    if (pb > pa) memcpy(r->data, s->data + pa, pb - pa);
++    if (pb > pa) memcpy(r->inl, STR_DATA(s) + pa, pb - pa);
+     return obj_value(r);
+ }
+ 
++/* Concatenations shorter than this many bytes are plain copies. */
++#define STR_SHARE_MIN 64
++
++/* A new string (one reference) showing len bytes of b from logical offset off. */
++static Str *str_window(SBuf *b, ptrdiff_t off, size_t len, size_t ncp) {
++    Str *r = (Str *)xrealloc(NULL, sizeof(Str));
++    r->h.ref = 1;
++    r->h.kind = O_STR;
++    r->len = len;
++    r->ncp = ncp;
++    r->idx = NULL;
++    r->buf = b;
++    r->off = off;
++    b->ref++;
++    return r;
++}
++
++/*
++ * a followed by b; both non-empty. Grows a's buffer at the back or b's at
++ * the front when the window touches that end and is not a small remnant of
++ * a large buffer (which growing would keep alive for ever). The source
++ * bytes are located only after room was made: they may lie in the buffer
++ * that has just moved.
++ */
++static Str *str_concat(Str *a, Str *b) {
++    size_t total = a->len + b->len, ncp = a->ncp + b->ncp;
++    if (total < STR_SHARE_MIN) {
++        Str *r = str_alloc(total, ncp);
++        memcpy(r->inl, STR_DATA(a), a->len);
++        memcpy(r->inl + a->len, STR_DATA(b), b->len);
++        return r;
++    }
++    SBuf *ba = a->buf, *bb = b->buf;
++    int can_a = ba && (size_t)(a->off + ba->shift) + a->len == ba->hi &&
++                a->len >= (ba->hi - ba->lo) / 2;
++    int can_b = bb && (size_t)(b->off + bb->shift) == bb->lo && b->len >= (bb->hi - bb->lo) / 2;
++
++    if (can_a && (!can_b || b->len <= a->len)) {
++        if (ba->hi + b->len > ba->cap) {
++            size_t cap = ba->cap * 2;
++            if (cap < ba->hi + b->len) cap = ba->hi + b->len;
++            ba->data = (unsigned char *)xrealloc(ba->data, cap);
++            ba->cap = cap;
++        }
++        memcpy(ba->data + ba->hi, STR_DATA(b), b->len);
++        ba->hi += b->len;
++        return str_window(ba, a->off, total, ncp);
++    }
++    if (can_b) {
++        if (bb->lo < a->len) {
++            size_t used = bb->hi - bb->lo;
++            size_t front = used > a->len ? used : a->len;
++            size_t cap = front + (bb->cap - bb->lo);
++            unsigned char *data = (unsigned char *)xrealloc(NULL, cap);
++            memcpy(data + front, bb->data + bb->lo, used);
++            free(bb->data);
++            bb->data = data;
++            bb->cap = cap;
++            bb->shift += (ptrdiff_t)front - (ptrdiff_t)bb->lo;
++            bb->lo = front;
++            bb->hi = front + used;
++        }
++        memcpy(bb->data + bb->lo - a->len, STR_DATA(a), a->len);
++        bb->lo -= a->len;
++        return str_window(bb, b->off - (ptrdiff_t)a->len, total, ncp);
++    }
++    SBuf *n = (SBuf *)xrealloc(NULL, sizeof(SBuf));
++    n->ref = 0;
++    n->data = (unsigned char *)xrealloc(NULL, total);
++    n->cap = total;
++    n->lo = 0;
++    n->hi = total;
++    n->shift = 0;
++    memcpy(n->data, STR_DATA(a), a->len);
++    memcpy(n->data + a->len, STR_DATA(b), b->len);
++    return str_window(n, 0, total, ncp);
++}
++
+ /* ---------------------------------------------------------------- lists */
+ 
+ static inline Value *list_items(const List *l) {
+@@ -1804,7 +2101,7 @@ static int key_cmp(Value a, Value b) {
+ }
+ 
+ static uint64_t key_prio(Value k) {
+-    uint64_t x = k.o ? hash_bytes(AS_STR(k)->data, AS_STR(k)->len) ^ 0x9E3779B97F4A7C15ULL
++    uint64_t x = k.o ? hash_bytes(STR_DATA(AS_STR(k)), AS_STR(k)->len) ^ 0x9E3779B97F4A7C15ULL
+                      : (uint64_t)k.i;
+     x += 0x9E3779B97F4A7C15ULL;
+     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+@@ -2113,7 +2410,7 @@ static void put_int(Sink *s, int64_t v) {
+ 
+ /* A string as it is written inside a list or a dictionary: quoted, escaped. */
+ static void put_quoted(Sink *s, const Str *str) {
+-    const unsigned char *p = str->data, *end = p + str->len, *run = p;
++    const unsigned char *p = STR_DATA(str), *end = p + str->len, *run = p;
+     size_t escaped = 0;
+     sink_put(s, "\"", 1, 1);
+     for (; p < end; p++) {
+@@ -2155,7 +2452,7 @@ static int render(Value v, Sink *s, size_t limit) {
+         } else if (v.o->kind == O_STR) {
+             const Str *str = AS_STR(v);
+             if (sp) put_quoted(s, str); /* inside a list or a dictionary */
+-            else if (str->len) sink_put(s, str->data, str->len, str->ncp);
++            else if (str->len) sink_put(s, STR_DATA(str), str->len, str->ncp);
+         } else if (v.o->kind == O_DICT) {
+             Dict *d = AS_DICT(v);
+             if (d->len) {
+@@ -2338,7 +2635,7 @@ static Value call_builtin(const Ins *i, int id, const Value *args, int argc) {
+             char *p = format_int(args[0].i, buf);
+             size_t len = (size_t)(buf + INT_BUF - p);
+             Str *r = str_alloc(len, len);
+-            memcpy(r->data, p, len);
++            memcpy(r->inl, p, len);
+             return obj_value(r);
+         }
+         if (args[0].o->kind == O_STR) return share(args[0].o);
+@@ -2347,7 +2644,7 @@ static Value call_builtin(const Ins *i, int id, const Value *args, int argc) {
+         Sink measure = {NULL, NULL, 0, 0};
+         if (!render(args[0], &measure, MAX_STRLEN)) runtime_error(i, E_TOOLONG);
+         Str *r = str_alloc(measure.bytes, measure.ncp);
+-        Sink fill = {NULL, r->data, 0, 0};
++        Sink fill = {NULL, r->inl, 0, 0};
+         render(args[0], &fill, SIZE_MAX);
+         return obj_value(r);
+     }
+@@ -2460,18 +2757,11 @@ static Value binop_obj(const Ins *i, Value a, Value b) {
+             (a.o->kind != O_STR && a.o->kind != O_LIST))
+             runtime_error(i, E_TYPE);
+         if (a.o->kind == O_STR) {
+-            const Str *x = AS_STR(a), *y = AS_STR(b);
++            Str *x = AS_STR(a), *y = AS_STR(b);
+             if (x->ncp + y->ncp > MAX_STRLEN) runtime_error(i, E_TOOLONG);
+-            if (y->len == 0) {
+-                r = share(a.o);
+-            } else if (x->len == 0) {
+-                r = share(b.o);
+-            } else {
+-                Str *s = str_alloc(x->len + y->len, x->ncp + y->ncp);
+-                memcpy(s->data, x->data, x->len);
+-                memcpy(s->data + x->len, y->data, y->len);
+-                r = obj_value(s);
+-            }
++            if (y->len == 0) r = share(a.o);
++            else if (x->len == 0) r = share(b.o);
++            else r = obj_value(str_concat(x, y));
+         } else {
+             const List *x = AS_LIST(a), *y = AS_LIST(b);
+             if (x->len + y->len > MAX_LISTLEN) runtime_error(i, E_LISTLONG);
+@@ -2497,11 +2787,11 @@ static Value binop_obj(const Ins *i, Value a, Value b) {
+             } else {
+                 size_t unit = src_->len, total = unit * (size_t)count;
+                 Str *s = str_alloc(total, src_->ncp * (size_t)count);
+-                memcpy(s->data, src_->data, unit);
++                memcpy(s->inl, STR_DATA(src_), unit);
+                 size_t done = unit;
+                 while (done < total) {
+                     size_t chunk = done < total - done ? done : total - done;
+-                    memcpy(s->data + done, s->data, chunk);
++                    memcpy(s->inl + done, s->inl, chunk);
+                     done += chunk;
+                 }
+                 r = obj_value(s);
+@@ -2543,7 +2833,49 @@ static Value binop_obj(const Ins *i, Value a, Value b) {
+ }
+ 
+ /*
+- * Runs a statement's code from pc until its OP_HALT; results stay on vstack.
++ * `set NAME[ix] = val` for the binding in *slot: binds the name to its list
++ * or dictionary with one element replaced. Takes over the references to ix
++ * and val. Every other holder of the old value keeps it; a list that nothing
++ * else refers to (neither the list nor its storage) is changed where it is,
++ * which is not observable. Such a list cannot be reached from val either, so
++ * the invariant of the list buffers holds.
++ */
++static void set_index(const Ins *i, Value *slot, Value ix, Value val) {
++    Value x = *slot;
++    if (IS_LIST(x)) {
++        if (ix.o) runtime_error(i, E_TYPE);
++        List *l = AS_LIST(x);
++        int64_t k = ix.i;
++        if (k < 0) k += (int64_t)l->len;
++        if (k < 0 || (uint64_t)k >= l->len) runtime_error(i, E_INDEX);
++        if (l->h.ref == 1 && l->buf->ref == 1) {
++            Value *p = list_items(l) + k;
++            Value old = *p;
++            *p = val;
++            if (val.o) lbuf_note(l->buf, val);
++            release(old);
++            return;
++        }
++        LBuf *n = lbuf_new(l->len);
++        const Value *from = list_items(l);
++        lbuf_store(n, n->items, from, (size_t)k);
++        n->items[k] = val;
++        if (val.o) lbuf_note(n, val);
++        lbuf_store(n, n->items + k + 1, from + k + 1, l->len - (size_t)k - 1);
++        n->hi = l->len;
++        *slot = obj_value(list_window(n, 0, l->len));
++        release(x);
++        return;
++    }
++    if (!IS_DICT(x) || !IS_KEY(ix)) runtime_error(i, E_TYPE);
++    *slot = dict_put(AS_DICT(x), ix, val);
++    release(x);
++    release(ix);
++    release(val);
++}
++
++/*
++ * Runs the program from pc until its OP_HALT.
+  *
+  * Every call, whether written in the program or made by a built-in on behalf
+  * of the program, goes through `do_call`: the callee and its arguments are
+@@ -2563,6 +2895,7 @@ static void run(int pc) {
+     int rpc = 0;
+     size_t nfr = 0; /* frames in use */
+     int dep = 0;    /* user function calls in progress */
++    Sink out = {stdout, NULL, 0, 0};
+ 
+ #define ROOMN(n)                                           \
+     do {                                                   \
+@@ -2879,8 +3212,98 @@ static void run(int pc) {
+         case OP_JMP:
+             pc = i->a;
+             break;
++        case OP_DEFG:
++        case OP_DEFFN: {
++            /* `let` and `fn` replace whatever the name was bound to */
++            Sym *sy = &syms[i->a];
++            Value v = i->op == OP_DEFG ? st[--sp] : share(protos[i->b].fn);
++            Value old = sy->val;
++            int was = sy->bound;
++            sy->val = v;
++            sy->bound = 1;
++            if (was) release(old);
++            break;
++        }
++        case OP_PRINT: {
++            size_t n = (size_t)i->a;
++            for (size_t k = sp - n; k < sp; k++) {
++                if (k > sp - n) putc(' ', stdout);
++                render(st[k], &out, SIZE_MAX);
++                release(st[k]);
++            }
++            putc('\n', stdout);
++            sp -= n;
++            break;
++        }
++        case OP_CHECKG:
++            if (!syms[i->a].bound) runtime_error(i, E_UNDEF);
++            break;
++        case OP_STOREG: {
++            Sym *sy = &syms[i->a];
++            Value old = sy->val;
++            sy->val = st[--sp];
++            release(old);
++            break;
++        }
++        case OP_STOREL: {
++            Value *slot = &lst[lbase + (size_t)i->a];
++            Value old = *slot;
++            *slot = st[--sp];
++            release(old);
++            break;
++        }
++        case OP_SETIDXG:
++            sp -= 2;
++            set_index(i, &syms[i->a].val, st[sp], st[sp + 1]);
++            break;
++        case OP_SETIDXL:
++            sp -= 2;
++            set_index(i, &lst[lbase + (size_t)i->a], st[sp], st[sp + 1]);
++            break;
++        case OP_POPL:
++            for (int32_t n = i->a; n > 0; n--) release(lst[--lsp]);
++            break;
++        case OP_FORPREP: {
++            Value v = st[sp - 1];
++            if (!v.o || v.o->kind == O_FN) runtime_error(i, E_TYPE);
++            LROOM(2);
++            lst[lsp++] = st[--sp];
++            lst[lsp++] = int_value(0);
++            break;
++        }
++        case OP_FORNEXT: {
++            LROOM(1);
++            Value c = lst[lbase + (size_t)i->b], x;
++            size_t k = (size_t)lst[lbase + (size_t)i->b + 1].i;
++            if (c.o->kind == O_LIST) {
++                const List *l = AS_LIST(c);
++                if (k >= l->len) {
++                    pc = i->a;
++                    break;
++                }
++                x = list_items(l)[k];
++                retain(x);
++            } else if (c.o->kind == O_STR) {
++                Str *s = AS_STR(c);
++                if (k >= s->ncp) {
++                    pc = i->a;
++                    break;
++                }
++                x = str_slice(s, k, k + 1);
++            } else {
++                Dict *d = AS_DICT(c);
++                if (k >= d->len) {
++                    pc = i->a;
++                    break;
++                }
++                x = dict_order(d)[k]->key;
++                retain(x);
++            }
++            lst[lbase + (size_t)i->b + 1].i = (int64_t)k + 1;
++            lst[lsp++] = x;
++            break;
++        }
+         default: /* OP_HALT */
+-            vsp = sp;
+             return;
+         }
+         continue;
+@@ -3021,38 +3444,6 @@ static void run(int pc) {
+ #undef CONDITION
+ }
+ 
+-/* --------------------------------------------------------------- output */
+-
+-static void execute(void) {
+-    Sink out = {stdout, NULL, 0, 0};
+-    for (size_t k = 0; k < nstmts; k++) {
+-        const Stmt *s = &stmts[k];
+-        Sym *sy = s->sym >= 0 ? &syms[s->sym] : NULL;
+-        Value v;
+-        if (s->type == S_FN) {
+-            v = share(protos[s->n].fn);
+-        } else {
+-            run(s->entry);
+-            if (s->type == S_PRINT) {
+-                for (int j = 0; j < s->n; j++) {
+-                    if (j) putc(' ', stdout);
+-                    render(vstack[j], &out, SIZE_MAX);
+-                    release(vstack[j]);
+-                }
+-                putc('\n', stdout);
+-                continue;
+-            }
+-            v = vstack[0];
+-        }
+-        /* `let` and `fn` replace whatever the name was bound to */
+-        Value old = sy->val;
+-        int was = sy->bound;
+-        sy->val = v;
+-        sy->bound = 1;
+-        if (was) release(old);
+-    }
+-}
+-
+ /* ----------------------------------------------------------------- main */
+ 
+ static unsigned char *read_file(const char *path, size_t *len) {
+@@ -3100,7 +3491,17 @@ int main(int argc, char **argv) {
+     empty_list->len = 0;
+     empty_dict = dict_new(NULL, 0, 0);
+ 
++    fstate_push(-1); /* level 0: the top level */
+     while (lpos < srclen) parse_line();
++    if (nblocks) {
++        /* found only now, so only when no line has an error of its own */
++        Tok open;
++        open.type = T_END;
++        open.line = blocks[nblocks - 1].line;
++        open.col = blocks[nblocks - 1].col;
++        syntax_error(&open, "block is never closed with 'end'");
++    }
++    emit(OP_HALT, 0, 0, 0, 0);
+ 
+     /* a function that captures nothing has a single value */
+     for (size_t k = 0; k < nprotos; k++) {
+@@ -3115,7 +3516,7 @@ int main(int argc, char **argv) {
+ 
+     GROW(vstack, capvstack, 1024, Value);
+     GROW(lstack, caplstack, 1024, Value);
+-    execute();
++    run(0);
+ 
+     if (fflush(stdout) != 0) return 1;
+     return 0;
+diff --git a/tests/edge_blocks.py b/tests/edge_blocks.py
+new file mode 100644
+index 0000000..c6c9103
+--- /dev/null
++++ b/tests/edge_blocks.py
+@@ -0,0 +1,348 @@
++#!/usr/bin/env python3
++"""Hand-written cases for blocks, loops and `set`.
++Each case: program text, expected stdout, expected exit code, expected stderr
++prefix (None = stderr empty). Expectations come from the README, not from
++running the program."""
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++EXE = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "build", "ember")
++
++
++def at(src, needle, nth=1, line=1):
++    """'error: LINE:COL:' for the nth occurrence of needle on the given line."""
++    text = src.split("\n")[line - 1]
++    i = -1
++    for _ in range(nth):
++        i = text.index(needle, i + 1)
++    return "error: %d:%d:" % (line, i + 1)
++
++
++def bad(src, needle, nth=1, line=1, out=""):
++    return (src + "\n", out, 1, at(src, needle, nth, line))
++
++
++def end(src, line=1, out=""):
++    """A line that ends too early."""
++    return (src + "\n", out, 1, "error: %d:%d:" % (line, len(src.split("\n")[line - 1]) + 1))
++
++
++def pos(src, line, col, out=""):
++    return (src + "\n", out, 1, "error: %d:%d:" % (line, col))
++
++
++def ok(src, out):
++    return (src + "\n", out + "\n" if out else "", 0, None)
++
++
++CASES = [
++    # ---- syntax: the block statements themselves
++    bad("if 1 then print 2", "print"),
++    bad("if 1 then 2 else 3", "2"),
++    bad("if 1 then else", "else"),
++    end("if 1"),
++    end("if"),
++    bad("if then", "then"),
++    bad("if 1 do", "do"),
++    end("while 1"),
++    end("while"),
++    bad("while do", "do"),
++    bad("while 1 then", "then"),
++    bad("while 1 do print 1", "print"),
++    bad("while 1 do end", "end"),
++    end("for"),
++    end("for x"),
++    end("for x in"),
++    end("for x in [1]"),
++    bad("for x [1] do", "["),
++    bad("for in [1] do", "in"),
++    bad("for len in [1] do", "len"),
++    bad("for 1 in [1] do", "1"),
++    bad("for x in [1] do 1", "1", 2),
++    bad("for x, y in [1] do", ","),
++    bad("for x in do", "do"),
++    bad("for (x) in [1] do", "("),
++    bad("for if in [1] do", "if"),
++    pos("if 1 then", 1, 1),
++    pos("  while 1 do", 1, 3),
++    pos("\tfor x in [1] do # c", 1, 2),
++    pos("if 1 then\nelse", 1, 1),
++    pos("print 1\nwhile 1 do\n  if 1 then\n  print 2", 3, 3),
++    pos("print 1\nwhile 1 do\n  if 1 then\n  print 2\n  end", 2, 1),
++    pos("if 1 then\nwhile 1 do\nfor x in [] do\nend\nend\n", 1, 1),
++    # found only when no line has another error
++    pos("while 1 do\nprint (", 2, 8),
++    pos("while 1 do\nend\nif 1 then\nprint )", 4, 7),
++    # ---- syntax: else / end / break / continue
++    pos("else", 1, 1),
++    pos("end", 1, 1),
++    pos("break", 1, 1),
++    pos("continue", 1, 1),
++    pos("  end", 1, 3),
++    pos("print 1\n else", 2, 2),
++    pos("else 1", 1, 1),
++    pos("break 1", 1, 1),
++    pos("if 1 then\nelse\nelse\nend", 3, 1),
++    pos("if 1 then\nelse\nend\nelse", 4, 1),
++    pos("if 1 then\nend\nend", 3, 1),
++    pos("while 1 do\nelse\nend", 2, 1),
++    pos("for x in [] do\n  else\nend", 2, 3),
++    pos("if 1 then\nwhile 0 do\nelse\nend\nend", 3, 1),
++    pos("if 1 then\n  break\nend", 2, 3),
++    pos("if 1 then\nelse\n  continue\nend", 3, 3),
++    pos("while 0 do\nend\nbreak", 3, 1),
++    pos("for x in [1] do\nend\ncontinue", 3, 1),
++    pos("if 1 then\nend end", 2, 5),
++    pos("if 1 then\nelse 1\nend", 2, 6),
++    pos("if 1 then\nelse print 1\nend", 2, 6),
++    pos("while 0 do\nbreak 1\nend", 2, 7),
++    pos("while 0 do\ncontinue x\nend", 2, 10),
++    pos("while 0 do\nbreak break\nend", 2, 7),
++    pos("while 0 do\nend 1", 2, 5),
++    pos("while 0 do\nend $", 2, 5),
++    pos("if 1 then\nfn f(x) = x\nend", 2, 1),
++    pos("while 0 do\n  if 1 then\n    fn f(x) = x\n  end\nend", 3, 5),
++    pos("for x in [] do\n fn", 2, 2),
++    pos("if 1 then\nfn (\nend", 2, 1),
++    ok("if 1 then # a\nelse # b\nend # c\nwhile 0 do # d\nbreak # e\ncontinue # f\nend#g\nprint 1", "1"),
++    ok("if 1 then\r\nprint 1\r\nelse\r\nprint 2\r\nend\r\n", "1"),
++    ok("fn f(x) = x\nif 1 then\nend\nfn g(x) = f(x)\nprint g(4)", "4"),
++    # ---- syntax: set
++    end("set"),
++    end("set a"),
++    end("set a ="),
++    end("set a["),
++    end("set a[0"),
++    end("set a[0]"),
++    end("set a[0] ="),
++    bad("set 1 = 2", "1"),
++    bad("set a 1", "1"),
++    bad("set a == 1", "=="),
++    bad("set a = 1 2", "2"),
++    bad("set a = 1 = 2", "=", 2),
++    bad("set len = 1", "len"),
++    bad("set put[0] = 1", "put"),
++    bad("set a[0] 1", "1"),
++    bad("set a[0][1] = 2", "[", 2),
++    bad("set a[] = 1", "]"),
++    bad("set a[0, 1] = 1", ","),
++    bad("set a(0) = 1", "("),
++    bad("set (a) = 1", "("),
++    bad("set a.b = 1", "."),
++    bad("set if = 1", "if"),
++    bad("set set = 1", "set", 2),
++    bad("set a = set", "set", 2),
++    # ---- syntax: the new keywords are not names
++    bad("let end = 1", "end"),
++    bad("let do = 1", "do"),
++    bad("let x = set", "set"),
++    bad("print while", "while"),
++    bad("print break", "break"),
++    bad("print 1 + continue", "continue"),
++    bad("fn for(x) = x", "for"),
++    bad("fn f(end) = 1", "end"),
++    bad("print fn(do) => 1", "do"),
++    bad("print let for = 1 in 2", "for"),
++    bad("print [1, end]", "end"),
++    ok("let ending = 1\nlet dot = 2\nlet sets = 3\nlet _for = 4\nlet End = 5\nprint ending, dot, sets, _for, End",
++       "1 2 3 4 5"),
++    # ---- syntax: statements are still statements inside blocks
++    pos("if 1 then\n  let y = 1 in y\nend", 2, 13),
++    pos("if 1 then\n  1 + 2\nend", 2, 3),
++    pos("if 1 then\n  print\nend", 2, 8),
++    pos("print 1\nif 1 then\nprint 2\n", 2, 1),
++    pos("print 1\nif 1 then\nprint 2\nend\nend", 5, 1),
++    # ---- if
++    ok("if 1 then\nprint 1\nend", "1"),
++    ok("if 0 then\nprint 1\nend", ""),
++    ok("if 0 then\nprint 1\nelse\nprint 2\nend", "2"),
++    ok("if -3 then\nprint 1\nelse\nprint 2\nend", "1"),
++    ok("if 1 then\nelse\nend\nif 0 then\nelse\nend\nprint 3", "3"),
++    ok("if if 1 then 0 else 1 then\nprint 1\nelse\nprint 2\nend", "2"),
++    ok("let n = 3\nif n > 2 then\n  if n > 5 then\n    print \"big\"\n  else\n    print \"mid\"\n  end\nelse\n  print \"small\"\nend",
++       "mid"),
++    pos('if "x" then\nend', 1, 1),
++    pos('print 1\n  if [] then\n  end', 2, 3, "1\n"),
++    pos("if {} then\nend", 1, 1),
++    pos("if abs then\nelse\nend", 1, 1),
++    pos("if 1 / 0 then\nend", 1, 6),
++    pos("if nope then\nend", 1, 4),
++    pos("if 0 then\nprint 1 / 0\nelse\nprint 2\nprint 1 / 0\nend", 5, 9, "2\n"),
++    # ---- while
++    ok("let i = 0\nlet total = 0\nwhile i < 5 do\n  set total = total + i\n  set i = i + 1\nend\nprint total, i", "10 5"),
++    ok("while 0 do\nprint 1\nend\nprint 2", "2"),
++    ok("let i = 0\nwhile 1 do\n  set i = i + 1\n  if i == 3 then\n    break\n  end\nend\nprint i", "3"),
++    ok("let i = 0\nlet s = \"\"\nwhile i < 6 do\n  set i = i + 1\n  if i % 2 then\n    continue\n  end\n  set s = s + str(i)\nend\nprint s",
++       "246"),
++    ok("let i = 0\nwhile i < 3 do\n  set i = i + 1\n  let j = 0\n  while 1 do\n    set j = j + 1\n    if j > i then\n      break\n    end\n    print i, j\n  end\nend",
++       "1 1\n2 1\n2 2\n3 1\n3 2\n3 3"),
++    pos('while "x" do\nend', 1, 1),
++    pos("let i = 0\n while i do\n end\n while [i] do\n end", 4, 2),
++    pos('let c = 1\nwhile c do\n  print c\n  set c = "s"\nend', 2, 1, "1\n"),
++    pos("let i = 3\nwhile 10 / i do\n  set i = i - 1\nend", 2, 10),
++    ok("let i = 0\nwhile i < 200000 do\n  set i = i + 1\nend\nprint i", "200000"),
++    # ---- for
++    ok("for x in [1, \"b\", [2]] do\n  print x\nend", "1\nb\n[2]"),
++    ok("for c in \"h\u00e9\U0001f600\" do\n  print c, len(c)\nend", "h 1\n\u00e9 1\n\U0001f600 1"),
++    ok("for k in {\"x\": 1, 2: 0, \"x\": 5} do\n  print k\nend", "x\n2"),
++    ok("for x in [] do\nprint 1\nend\nfor x in \"\" do\nprint 2\nend\nfor x in {} do\nprint 3\nend\nprint 4", "4"),
++    ok("for x in range(0, 3) do\n  for y in \"ab\" do\n    print x, y\n  end\nend", "0 a\n0 b\n1 a\n1 b\n2 a\n2 b"),
++    ok("let t = 0\nfor x in range(0, 10) do\n  if x == 7 then\n    break\n  end\n  if x % 2 == 0 then\n    continue\n  end\n  set t = t + x\nend\nprint t",
++       "9"),
++    ok("for x in [1, 2] do\n  for y in [10, 20] do\n    if y == 20 then\n      break\n    end\n    print x, y\n  end\nend",
++       "1 10\n2 10"),
++    ok("for x in [1, 2, 3] do\n  let i = 0\n  while 1 do\n    set i = i + 1\n    if i == x then\n      break\n    end\n    continue\n  end\n  if x == 2 then\n    continue\n  end\n  print x, i\nend",
++       "1 1\n3 3"),
++    pos("for x in 5 do\nend", 1, 1),
++    pos("print 0\n  for x in abs do\n  end", 2, 3, "0\n"),
++    pos("for x in fn() => 1 do\nend", 1, 1),
++    pos("for x in [1][1] do\nend", 1, 13),
++    pos("for x in nope do\nend", 1, 10),
++    pos("for x in x do\nend", 1, 10),
++    ok("let x = [1, 2]\nfor x in x do\n  print x\nend\nprint x", "1\n2\n[1, 2]"),
++    # the loop goes through what the value was when it started
++    ok("let xs = [1, 2, 3]\nfor x in xs do\n  set xs = push(xs, x)\n  set xs[0] = 9\nend\nprint xs", "[9, 2, 3, 1, 2, 3]"),
++    ok("let d = {\"a\": 1}\nfor k in d do\n  set d[\"b\"] = 2\n  set d[k] = 5\nend\nprint d", '{"a": 5, "b": 2}'),
++    ok("let s = \"ab\"\nfor c in s do\n  set s = s + c\nend\nprint s", "abab"),
++    ok("let xs = [1, 2, 3]\nfor x in xs do\n  set xs = []\n  print x\nend\nprint xs", "1\n2\n3\n[]"),
++    ok("let d = {1: \"a\", 2: \"b\"}\nfor k in d do\n  set d = remove(d, 2)\n  print k\nend\nprint d", '1\n2\n{1: "a"}'),
++    # ---- scopes
++    ok("let a = 1\nif 1 then\n  let a = 2\n  print a\n  if 1 then\n    set a = 3\n    let a = 4\n    set a = 5\n    print a\n  end\n  print a\nend\nprint a",
++       "2\n5\n3\n1"),
++    pos("if 1 then\n  let q = 1\nend\nprint q", 4, 7),
++    pos("if 0 then\nelse\n  let q = 1\n  print q\nend\nprint q", 6, 7, "1\n"),
++    pos("if 1 then\n  let q = 1\nelse\n  print 0\nend\nset q = 2", 6, 5),
++    pos("let i = 0\nwhile i < 2 do\n  set i = i + 1\n  if i == 2 then\n    print q\n  end\n  let q = i\nend", 5, 11),
++    pos("for x in [1] do\nend\nprint x", 3, 7),
++    pos("for x in [1, 2] do\n  if x == 2 then\n    print y\n  end\n  let y = x\nend", 3, 11),
++    ok("let x = 10\nfor x in [1, 2] do\n  set x = x * 5\n  print x\nend\nprint x", "5\n10\n10"),
++    ok("let x = 10\nfor x in [1, 2] do\n  let x = x + 100\n  print x\nend\nprint x", "101\n102\n10"),
++    ok("if 1 then\n  let a = 1\n  let a = a + 1\n  print a\nend", "2"),
++    ok("let a = 1\nif 1 then\n  set a = 2\n  let a = 5\n  set a = 6\n  print a\nend\nprint a", "6\n2"),
++    ok("let a = 1\nif 1 then\n  let a = a + 10\n  print a\nend\nprint a", "11\n1"),
++    ok("let n = 0\nfor x in [1, 2, 3] do\n  let n = n + x\n  print n\nend\nprint n", "1\n2\n3\n0"),
++    ok("let n = 0\nfor x in [1, 2, 3] do\n  set n = n + x\nend\nprint n", "6"),
++    # a block `let` never makes a global
++    pos("fn g() = q\nif 1 then\n  let q = 5\n  print g()\nend", 1, 10),
++    ok("fn g() = q\nlet q = 1\nif 1 then\n  let q = 5\n  print g(), q\nend", "1 5"),
++    ok("fn g() = q\nlet q = 1\nif 1 then\n  set q = 5\n  print g(), q\nend\nprint q", "5 5\n5"),
++    ok("fn g(x) = x + n\nlet n = 1\nfor n in [10, 20] do\n  print g(n)\nend", "11\n21"),
++    # expression scopes still nest inside block scopes
++    ok("if 1 then\n  let a = 1\n  print (let a = a + 1 in a * 10), a\n  print (fn(a) => a + 1)(5), a\nend", "20 1\n6 1"),
++    # ---- closures in blocks
++    ok("let fs = []\nfor i in [1, 2, 3] do\n  set fs = push(fs, fn() => i)\nend\nprint map(fn(f) => f(), fs)", "[1, 2, 3]"),
++    ok("if 1 then\n  let a = 1\n  let f = fn() => a\n  set a = 2\n  print f(), a\nend", "1 2"),
++    ok("let a = 1\nlet f = fn() => a\nset a = 2\nprint f()", "2"),
++    ok("let a = 1\nif 1 then\n  let f = fn() => a\n  let a = 5\n  print f()\n  set a = 7\n  print f(), a\nend", "1\n1 7"),
++    ok("let a = 1\nif 1 then\n  let f = fn() => a\n  set a = 7\n  print f(), a\nend", "7 7"),
++    ok("let fs = []\nlet i = 0\nwhile i < 3 do\n  let j = i * i\n  set fs = push(fs, fn(x) => fn() => x + j)\n  set i = i + 1\nend\nprint map(fn(f) => f(100)(), fs)",
++       "[100, 101, 104]"),
++    ok("let f = 0\nfor x in [5] do\n  let y = x + 1\n  set f = fn() => [x, y]\nend\nprint f()", "[5, 6]"),
++    ok("let f = 0\nfor x in [5, 6] do\n  if x == 5 then\n    let y = x + 1\n    set f = fn(q) => let z = q in fn() => [x, y, z]\n  end\nend\nprint f(7)()",
++       "[5, 6, 7]"),
++    # ---- set NAME = e
++    pos("set total = 1", 1, 5),
++    pos("print 1\n  set q = 1 / 0", 2, 7, "1\n"),
++    pos("let a = 1\nset a = nope", 2, 9),
++    pos("let a = 1\nset a = 1 / 0", 2, 11),
++    ok("let a = 1\nset a = \"s\"\nprint a\nset a = [a]\nprint a\nset a = abs\nprint a", 's\n["s"]\n<fn abs>'),
++    ok("fn f(x) = x\nset f = 5\nprint f", "5"),
++    ok("let a = 1\nset a = a + 1\nset a = a * 10\nprint a", "20"),
++    pos("fn f() = 1\nset f = f() + 1\nprint f\nprint f()", 4, 7, "2\n"),
++    # ---- set NAME[i] = e
++    ok("let a = [1, 2]\nset a[-1] = 5\nlet d = {\"k\": 1}\nset d[\"j\"] = 2\nprint a, d", '[1, 5] {"k": 1, "j": 2}'),
++    ok("let a = [1, 2, 3]\nlet b = a\nset a[0] = 9\nprint a, b", "[9, 2, 3] [1, 2, 3]"),
++    ok("let a = {\"x\": 1}\nlet b = a\nset a[\"x\"] = 9\nset a[\"y\"] = 8\nprint a, b", '{"x": 9, "y": 8} {"x": 1}'),
++    ok("let a = [[1, 2], [3]]\nlet b = a[0]\nset a[0] = \"z\"\nprint a, b", '["z", [3]] [1, 2]'),
++    ok("let a = [1, 2, 3]\nlet b = [a, a]\nset a[1] = 0\nprint a, b", "[1, 0, 3] [[1, 2, 3], [1, 2, 3]]"),
++    ok("let a = [1, 2, 3]\nlet f = fn() => a\nif 1 then\n  let g = fn() => a\n  let a = a\n  let h = fn() => a\n  set a[0] = 7\n  print a, f(), g(), h()\nend\nprint a",
++       "[7, 2, 3] [1, 2, 3] [1, 2, 3] [1, 2, 3]\n[1, 2, 3]"),
++    pos("let a = [1, 2, 3]\nset a[0] = a\nprint a\nset a[0][0] = 5", 4, 9),
++    ok("let a = [1, 2, 3]\nset a[0] = a\nset a[1] = a\nprint a", "[[1, 2, 3], [[1, 2, 3], 2, 3], 3]"),
++    ok("let a = [1, 2, 3]\nset a[-3] = \"x\"\nset a[2] = [a[0]]\nset a[1] = abs\nprint a", '["x", <fn abs>, ["x"]]'),
++    ok("let a = [0] * 3\nlet b = slice(a, 1, 3)\nset b[0] = 7\nset a[2] = 9\nprint a, b", "[0, 0, 9] [7, 0]"),
++    ok("let a = [1]\nlet b = push(a, 2)\nset a[0] = 5\nset b[1] = 6\nlet c = push(a, 3)\nprint a, b, c", "[5] [1, 6] [5, 3]"),
++    ok("let d = {}\nset d[1] = \"a\"\nset d[\"1\"] = \"b\"\nset d[-1] = \"c\"\nset d[1] = \"z\"\nprint d, len(d)",
++       '{1: "z", "1": "b", -1: "c"} 3'),
++    ok("let d = {\"a\": [1]}\nlet e = d\nset d[\"a\"] = push(d[\"a\"], 2)\nprint d, e", '{"a": [1, 2]} {"a": [1]}'),
++    pos("let a = [1, 2]\nset a[2] = 0", 2, 6),
++    pos("let a = [1, 2]\nset a[-3] = 0", 2, 6),
++    pos("let a = []\nset a[0] = 0", 2, 6),
++    pos("let a = [1, 2]\nset a[\"0\"] = 0", 2, 6),
++    pos("let a = [1, 2]\nset a[[0]] = 0", 2, 6),
++    pos("let d = {}\nset d[[0]] = 0", 2, 6),
++    pos("let d = {}\nset d[abs] = 0", 2, 6),
++    pos("let d = {}\nset d  [{}] = 0", 2, 8),
++    pos("let s = \"abc\"\nset s[0] = \"x\"", 2, 6),
++    pos("let n = 5\nset n[0] = 1", 2, 6),
++    pos("let f = abs\nset f[0] = 1", 2, 6),
++    pos("set q[1 / 0] = 2", 1, 5),
++    pos("set q[0] = 2", 1, 5),
++    pos("let a = [1]\nset a[nope] = 1 / 0", 2, 7),
++    pos("let a = [1]\nset a[1 / 0] = nope", 2, 9),
++    # the index and the value are evaluated before the element is looked at
++    pos("let a = [1]\nset a[5] = 1 / 0", 2, 14),
++    pos("let a = 5\nset a[0] = 1 / 0", 2, 14),
++    pos("let a = [1]\nset a[\"x\"] = nope", 2, 14),
++    pos("let a = [1, 2]\nfor x in a do\n  set a[x] = 0\nend", 3, 8),
++    ok("if 1 then\n  let a = [1, 2]\n  let d = {}\n  set a[0] = 5\n  set d[a[0]] = a\n  print a, d\nend", "[5, 2] {5: [5, 2]}"),
++    ok("let a = [1, 2]\nif 1 then\n  let a = [3, 4]\n  set a[0] = 0\n  print a\nend\nprint a", "[0, 4]\n[1, 2]"),
++    ok("let a = [1, 2]\nif 1 then\n  set a[0] = 0\n  let a = [3, 4]\n  print a\nend\nprint a", "[3, 4]\n[0, 2]"),
++    ok("let xs = range(0, 5)\nlet i = 0\nwhile i < len(xs) do\n  set xs[i] = xs[i] * xs[i]\n  set i = i + 1\nend\nprint xs", "[0, 1, 4, 9, 16]"),
++    ok("let m = [[0, 0], [0, 0]]\nlet row = m[1]\nset row[0] = 7\nset m[1] = row\nprint m", "[[0, 0], [7, 0]]"),
++    ok("let a = [1, 2]\nlet b = [a]\nset a[0] = b\nset b[0] = a\nprint a, b, a == b[0]", "[[[1, 2]], 2] [[[[1, 2]], 2]] 1"),
++    ok("let a = [abs]\nlet b = [0]\nset b[0] = a\nlet c = [b]\nset a[0] = 1\nprint a, b, c, a == [1]", "[1] [[<fn abs>]] [[[<fn abs>]]] 1"),
++    # ---- errors keep earlier output; a failing print writes nothing
++    pos("for x in [1, 2, 0] do\n  print 10 / x, \"ok\"\nend", 2, 12, "10 ok\n5 ok\n"),
++    pos("let i = 0\nwhile 1 do\n  set i = i + 9223372036854775807\nend", 3, 13),
++    # ---- call depth: loops add none
++    ok("fn r(n) = if n == 0 then 0 else 1 + r(n - 1)\nfor i in [1] do\n  while 1 do\n    if 1 then\n      print r(9999)\n    end\n    break\n  end\nend",
++       "9999"),
++    pos("fn r(n) = if n == 0 then 0 else 1 + r(n - 1)\nfor i in [1] do\n  while 1 do\n    print r(10000)\n  end\nend", 1, 37),
++    ok("let f = fn(x) => x + 1\nlet n = 0\nfor i in range(0, 30000) do\n  set n = f(n)\nend\nprint n", "30000"),
++    # ---- the README example
++    pos("let seen = {}\nfor w in [\"fig\", \"apple\", \"fig\"] do\n  if has(seen, w) then\n    set seen[w] = seen[w] + 1\n  else\n    set seen[w] = 1\n  end\nend\nlet n = 0\nwhile 1 do\n  set n = n + 1\n  if n == 3 then\n    break\n  end\nend\nprint seen, n\nset total = n",
++        17, 5, '{"fig": 2, "apple": 1} 3\n'),
++]
++
++# deep nesting and long programs must not hurt
++DEEP = 3000
++CASES.append(ok("\n".join(["if 1 then"] * DEEP + ["print 7"] + ["end"] * DEEP), "7"))
++CASES.append(ok("let n = 0\n" + "\n".join(["while 1 do"] * 500 + ["set n = n + 1"] + ["break\nend"] * 500) + "\nprint n", "1"))
++CASES.append(pos("\n".join(["for x in [1] do"] * 800 + ["end"] * 799), 1, 1))
++CASES.append(ok("let n = 0\n" + "if 1 then\n  set n = n + 1\nelse\n  set n = n - 1\nend\n" * 20000 + "print n", "20000"))
++
++
++def main():
++    fails = 0
++    with tempfile.TemporaryDirectory() as d:
++        path = os.path.join(d, "p.em")
++        for src, out, code, err in CASES:
++            with open(path, "wb") as f:
++                f.write(src.encode("utf-8"))
++            try:
++                p = subprocess.run([EXE, path], capture_output=True, timeout=30)
++            except subprocess.TimeoutExpired:
++                fails += 1
++                print("TIMEOUT", repr(src[:120]))
++                continue
++            gout, gerr = p.stdout.decode(), p.stderr.decode()
++            good = gout == out and p.returncode == code
++            if err is None:
++                good = good and gerr == ""
++            else:
++                good = good and gerr.startswith(err) and gerr.endswith("\n") and gerr.count("\n") == 1
++            if not good:
++                fails += 1
++                print("FAIL", repr(src[:200]))
++                print("   want", repr(out[:100]), code, err)
++                print("   got ", repr(gout[:100]), p.returncode, repr(gerr[:80]))
++    print("%d cases, %d failed" % (len(CASES), fails))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/fuzz_blocks.py b/tests/fuzz_blocks.py
+new file mode 100644
+index 0000000..54a737f
+--- /dev/null
++++ b/tests/fuzz_blocks.py
+@@ -0,0 +1,379 @@
++#!/usr/bin/env python3
++"""Differential fuzzer for blocks, loops and `set`: random block-structured
++Ember programs (mostly well-typed, some with token or line mutations) are run
++through build/ember and the reference model in ref.py; any difference in
++stdout, exit code or error position/message is reported.
++
++usage: fuzz_blocks.py [COUNT] [SEED] [MUTATE] [EXE]
++  MUTATE  share of programs that get token/line mutations (default 0.3)
++  EXE     binary to test (default build/ember)
++"""
++import os
++import random
++import re
++import subprocess
++import sys
++import tempfile
++import threading
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import ref  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++EXE = os.path.abspath(sys.argv[4]) if len(sys.argv) > 4 else os.path.join(ROOT, "build", "ember")
++
++INTS = ["a", "b", "n", "i"] * 5 + ["z"]      # z is never a global unless a `let` makes it one
++LISTS = ["xs", "ys"] * 6 + ["ws"]            # ws likewise
++DICTS = ["d", "e"]
++STRS = ["s", "t"]
++FNS = ["f", "g"]
++KEYS = ['"a"', "1"] * 8 + ['"b"', "2", '"zz"', "-1", "a", "s"]
++PRELUDE = [
++    "let a = 3", "let b = -2", "let n = 5", "let i = 0",
++    "let xs = [1, 2, 3, 4]", "let ys = [7, 8, 9]",
++    'let d = {"a": 1, "b": 2, 1: 3, 2: 4}', 'let e = {1: 10, "a": 20}',
++    'let s = "h\u00e9y"', 'let t = "ab"',
++    "fn inc(q) = q + 1", "fn ga() = a", "fn gxs() = xs", "fn gd(k) = d[k]",
++    "let f = fn(q) => q * 2", "let g = inc",
++]
++TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[A-Za-z_]\w*|\d+|=>|\*\*|==|!=|<=|>=|\S')
++ALLTOK = ["if", "then", "else", "end", "while", "do", "for", "in", "break", "continue", "set", "let",
++          "fn", "print", "=", "[", "]", "(", ")", ",", "+", "-", "*", "==", "<", "and", "not", "{", "}",
++          ":", "=>", "a", "xs", "d", "s", "f", "1", "0", '"a"', "len", "push", "9223372036854775808",
++          '"abc', "$", "\u00e9", "end", "end", "else", "do", "then"]
++
++
++class G:
++    def __init__(self, r):
++        self.r = r
++        self.slip = r.choice([0, 0, 0, 0.02, 0.06])
++        self.nwhile = 0
++
++    # ------------------------------------------------------------ expressions
++    def any(self, d):
++        return self.r.choice([self.int, self.int, self.list, self.dict, self.str, self.fn])(d)
++
++    def pick(self, gen, d):
++        if self.r.random() < self.slip:
++            return self.any(d)
++        return gen(d)
++
++    def idx(self):
++        return self.r.choice(["0", "1", "-1", "2", "0"] * 4 + ["i", "-2", "7", "n - 5", "-9"])
++
++    def key(self):
++        return self.r.choice(KEYS)
++
++    def int(self, d):
++        r = self.r
++        if d <= 0 or r.random() < 0.3:
++            return r.choice(INTS + ["0", "1", "2", "3", "10", "-1"])
++        d -= 1
++        k = r.randrange(16)
++        A, B = lambda: self.pick(self.int, d), lambda: self.pick(self.int, d)
++        if k < 4:
++            return "(%s %s %s)" % (A(), r.choice(["+", "-", "*", "+", "-", "+", "-", "+", "%", "/"]), B())
++        if k < 6:
++            return "(%s %s %s)" % (A(), r.choice(["==", "!=", "<", "<=", ">", ">=", "and", "or"]), B())
++        if k == 6:
++            return "len(%s)" % self.pick(r.choice([self.list, self.dict, self.str]), d)
++        if k == 7:
++            return "%s[%s]" % (self.pick(self.list, d), self.idx())
++        if k == 8:
++            return "%s[%s]" % (self.pick(self.dict, d), self.key())
++        if k == 9:
++            return "%s(%s)" % (r.choice(FNS + ["inc", "f", "abs"]), A())
++        if k == 10:
++            return "(if %s then %s else %s)" % (A(), A(), B())
++        if k == 11:
++            return "(let %s = %s in %s)" % (r.choice(INTS + ["q"]), A(), B())
++        if k == 12:
++            return "has(%s, %s)" % (self.pick(self.dict, d), self.key())
++        if k == 13:
++            return r.choice(["ga()", "gd(%s)" % self.key(), "len(gxs())", "(not %s)" % A(), "-%s" % A()])
++        if k == 14:
++            return "fold(fn(p, q) => p + q, %s, %s)" % (A(), self.pick(self.list, d))
++        return "(%s == %s)" % (self.pick(self.list, d), self.pick(self.list, d))
++
++    def list(self, d):
++        r = self.r
++        if d <= 0 or r.random() < 0.35:
++            return r.choice(LISTS + ["xs", "ys", "[]", "[1, 2]"])
++        d -= 1
++        k = r.randrange(11)
++        if k < 2:
++            return "[%s]" % ", ".join(self.pick(self.int, d) for _ in range(r.randint(0, 3)))
++        if k == 2:
++            return "push(%s, %s)" % (self.pick(self.list, d), self.pick(self.int, d))
++        if k == 3:
++            return "(%s + %s)" % (self.pick(self.list, d), self.pick(self.list, d))
++        if k == 4:
++            return "slice(%s, %s, %s)" % (self.pick(self.list, d), self.idx(), self.idx())
++        if k == 5:
++            return "range(%s, %s)" % (r.choice(["0", "1", "a", "-2"]), r.choice(["3", "n", "0", "a + 2"]))
++        if k == 6:
++            return "map(fn(q) => q + %s, %s)" % (self.pick(self.int, d), self.pick(self.list, d))
++        if k == 7:
++            return "filter(fn(q) => q > %s, %s)" % (self.pick(self.int, d), self.pick(self.list, d))
++        if k == 8:
++            return r.choice(["keys(%s)", "values(%s)", "items(%s)"]) % self.pick(self.dict, d)
++        if k == 9:
++            return "(%s * %s)" % (self.pick(self.list, d), r.choice(["2", "0", "1", "a"]))
++        return "[%s]" % ", ".join(self.any(d) for _ in range(r.randint(1, 3)))
++
++    def dict(self, d):
++        r = self.r
++        if d <= 0 or r.random() < 0.4:
++            return r.choice(DICTS + ["{}"])
++        d -= 1
++        k = r.randrange(4)
++        if k == 0:
++            return "{%s}" % ", ".join("%s: %s" % (self.key(), self.pick(self.int, d)) for _ in range(r.randint(1, 3)))
++        if k == 1:
++            return "put(%s, %s, %s)" % (self.pick(self.dict, d), self.key(), self.pick(self.int, d))
++        if k == 2:
++            return "remove(%s, %s)" % (self.pick(self.dict, d), self.key())
++        return "{%s: %s}" % (self.key(), self.any(d))
++
++    def str(self, d):
++        r = self.r
++        if d <= 0 or r.random() < 0.4:
++            return r.choice(STRS + ['"x"', '""', '"q\\"\\n"'])
++        d -= 1
++        k = r.randrange(5)
++        if k == 0:
++            return "(%s + %s)" % (self.pick(self.str, d), self.pick(self.str, d))
++        if k == 1:
++            return "str(%s)" % self.any(d)
++        if k == 2:
++            return "%s[%s]" % (self.pick(self.str, d), self.idx())
++        if k == 3:
++            return "(%s * %s)" % (self.pick(self.str, d), r.choice(["2", "0", "a"]))
++        return "slice(%s, %s, %s)" % (self.pick(self.str, d), self.idx(), self.idx())
++
++    def fn(self, d):
++        r = self.r
++        if d <= 0 or r.random() < 0.3:
++            return r.choice(FNS + ["inc", "abs"])
++        d -= 1
++        if r.random() < 0.2:
++            return "fn(q) => fn(p) => p + q + %s" % self.pick(self.int, d)
++        return "fn(q) => %s" % r.choice(["q + %s", "%s * q", "[q, %s]", "%s"]) % self.pick(self.int, d)
++
++    # ------------------------------------------------------------- statements
++    def typed(self):
++        """A (name pool, generator) pair."""
++        return self.r.choice([(INTS, self.int)] * 4 + [(LISTS, self.list)] * 2 +
++                             [(DICTS, self.dict), (STRS, self.str), (FNS, self.fn)])
++
++    def stmt(self, out, depth, loops, ind):
++        r = self.r
++        k = r.random()
++        pad = "  " * ind
++        ed = r.choice([1, 2, 2, 3])
++        if k < 0.17:
++            names, gen = self.typed()
++            out.append("%slet %s = %s" % (pad, r.choice(names), self.pick(gen, ed)))
++        elif k < 0.34:
++            names, gen = self.typed()
++            out.append("%sset %s = %s" % (pad, r.choice(names), self.pick(gen, ed)))
++        elif k < 0.44:
++            out.append("%sset %s[%s] = %s" % (pad, r.choice(LISTS + ["xs", "ys"] if r.random() > self.slip else STRS + INTS),
++                                               self.idx() if r.random() > self.slip else self.any(1),
++                                               self.pick(self.int, ed) if r.random() < 0.8 else self.any(ed)))
++        elif k < 0.52:
++            out.append("%sset %s[%s] = %s" % (pad, r.choice(DICTS), self.key() if r.random() > self.slip else self.any(1),
++                                               self.pick(self.int, ed) if r.random() < 0.8 else self.any(ed)))
++        elif k < 0.70 or depth <= 0:
++            out.append("%sprint %s" % (pad, ", ".join(self.any(ed) for _ in range(r.randint(1, 3)))))
++        elif k < 0.80:
++            out.append("%sif %s then" % (pad, self.pick(self.int, ed)))
++            self.block(out, depth - 1, loops, ind + 1)
++            if r.random() < 0.6:
++                out.append(pad + "else")
++                self.block(out, depth - 1, loops, ind + 1)
++            out.append(pad + "end")
++        elif k < 0.88:
++            self.nwhile += 1
++            c = "c%d" % self.nwhile
++            if r.random() < 0.8:
++                out.append("%slet %s = 0" % (pad, c))
++                out.append("%swhile %s < %d do" % (pad, c, r.randint(0, 4)))
++                out.append("%s  set %s = %s + 1" % (pad, c, c))
++                self.block(out, depth - 1, loops + 1, ind + 1)
++            else:
++                out.append("%swhile %s do" % (pad, self.pick(self.int, ed)))
++                self.block(out, depth - 1, loops + 1, ind + 1)
++                if r.random() < 0.9:
++                    out.append(pad + "  break")
++            out.append(pad + "end")
++        elif k < 0.997:
++            kind = r.random()
++            if kind < 0.6:
++                var, val = r.choice(INTS + ["x"]), self.pick(self.list, ed)
++            elif kind < 0.8:
++                var, val = r.choice(STRS + ["ch"]), self.pick(self.str, ed)
++            elif kind < 0.95:
++                var, val = r.choice(["k", "a", "s"]), self.pick(self.dict, ed)
++            else:
++                var, val = r.choice(INTS + ["len", "x"]), self.any(ed)
++            out.append("%sfor %s in %s do" % (pad, var, val))
++            self.block(out, depth - 1, loops + 1, ind + 1)
++            out.append(pad + "end")
++        else:
++            out.append("%sfn h%d(q) = q + a" % (pad, r.randint(1, 3)))
++        if (loops and r.random() < 0.08) or r.random() < 0.002:
++            w = r.choice(["break", "continue"])
++            if r.random() < 0.7:
++                out.append("%sif %s then" % (pad, self.pick(self.int, 1)))
++                out.append("%s  %s" % (pad, w))
++                out.append(pad + "end")
++            else:
++                out.append(pad + w)
++
++    def block(self, out, depth, loops, ind):
++        for _ in range(self.r.randint(1, 4)):
++            self.stmt(out, depth, loops, ind)
++
++
++def mutate(r, lines):
++    lines = list(lines)
++    for _ in range(r.randint(1, 2)):
++        k = r.random()
++        j = r.randrange(len(lines))
++        if k < 0.15:
++            del lines[j]
++        elif k < 0.3:
++            lines.insert(j, r.choice(["end", "else", "break", "continue", "if 1 then", "while 0 do",
++                                      "for q in [1] do", "  end # x", "else 1", "end end", "break 1",
++                                      "if 1 then print 2", "if 1 then 2 else 3", "set", "set a", "set a[0]",
++                                      "set len = 1", "for len in xs do", "for q in xs", "while 1",
++                                      "fn k(q) = q", "let end = 1", "print do", "set a[0][1] = 2",
++                                      "set a = 1 = 2", "continue # c", "else # c", "end\t", "for q xs do",
++                                      "set xs[0 = 1", "if then", "while do", "for in xs do", "for 1 in xs do"]))
++        else:
++            toks = TOKEN_RE.findall(lines[j])
++            lead = lines[j][:len(lines[j]) - len(lines[j].lstrip())]
++            if not toks:
++                continue
++            m = r.random()
++            p = r.randrange(len(toks))
++            if m < 0.35:
++                del toks[p]
++            elif m < 0.7:
++                toks.insert(p, r.choice(ALLTOK))
++            elif m < 0.9:
++                toks[p] = r.choice(ALLTOK)
++            else:
++                toks = toks[:p]
++            lines[j] = lead + (" ".join(toks) if r.random() < 0.7 else
++                               "".join(t + r.choice(["", " ", "  ", "\t"]) if not (t[0].isalnum() or t[0] in '_"')
++                                       else t + r.choice([" ", "  ", "\t"]) for t in toks))
++        if not lines:
++            lines = ["print 1"]
++    return lines
++
++
++def gen_program(r, mut_rate):
++    g = G(r)
++    lines = list(PRELUDE) if r.random() < 0.9 else PRELUDE[:r.randint(0, len(PRELUDE))]
++    if r.random() < 0.8:
++        lines += ["let z = 1", "let ws = [5, 6]"]
++    g.block(lines, r.choice([1, 2, 2, 3, 3, 4]), 0, 0)
++    for _ in range(r.randint(0, 3)):
++        g.block(lines, r.choice([0, 1, 2, 3]), 0, 0)
++    if r.random() < 0.5:
++        lines.append("print a, b, n, i, xs, ys, d, e, s, t")
++    if r.random() < mut_rate:
++        lines = mutate(r, lines)
++    if r.random() < 0.15:
++        lines = [l + r.choice(["", " ", "  # note", "\t", " # end"]) for l in lines]
++    nl = "\r\n" if r.random() < 0.08 else "\n"
++    text = nl.join(lines)
++    if r.random() < 0.9:
++        text += nl
++    return text.encode("utf-8")
++
++
++class Budget(Exception):
++    pass
++
++
++def ref_run(data, limit=200000):
++    """Runs the reference with an evaluation budget; returns None when exceeded."""
++    count = [0]
++    orig = ref.Interp.ev
++
++    def ev(self, n, env):
++        count[0] += 1
++        if count[0] > limit:
++            raise Budget()
++        return orig(self, n, env)
++
++    ref.Interp.ev = ev
++    try:
++        return ref.run(data)
++    except Budget:
++        return None
++    finally:
++        ref.Interp.ev = orig
++
++
++RUNTIME = ("integer overflow", "division by zero", "negative exponent", "undefined name",
++           "not a function", "wrong number of arguments", "recursion limit", "type error",
++           "negative repeat count", "string too long", "invalid integer", "list too long",
++           "index out of range", "key not found")
++
++
++def main():
++    count = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    mut = float(sys.argv[3]) if len(sys.argv) > 3 else 0.3
++    r = random.Random(seed)
++    bad = skipped = 0
++    stats = {"ok": 0, "syntax": 0, "runtime": 0}
++    kinds = {}
++    with tempfile.TemporaryDirectory() as d:
++        path = os.path.join(d, "p.em")
++        for _ in range(count):
++            data = gen_program(r, mut)
++            want = ref_run(data)
++            if want is None:
++                skipped += 1
++                continue
++            wout, wcode, werr = want
++            is_syntax = werr is not None and not any(m in werr for m in RUNTIME)
++            stats["ok" if werr is None else "syntax" if is_syntax else "runtime"] += 1
++            if werr:
++                msg = werr.split(": ", 2)[2]
++                kinds[msg] = kinds.get(msg, 0) + 1
++            with open(path, "wb") as f:
++                f.write(data)
++            try:
++                p = subprocess.run([EXE, path], capture_output=True, timeout=20)
++            except subprocess.TimeoutExpired:
++                print("TIMEOUT", repr(data))
++                bad += 1
++                continue
++            gout = p.stdout.decode("utf-8", errors="surrogateescape")
++            gerr = p.stderr.decode().rstrip("\n") or None
++            norm = (lambda e: e and ":".join(e.split(":")[:3])) if is_syntax else (lambda e: e)
++            if gout != wout or p.returncode != wcode or norm(gerr) != norm(werr):
++                bad += 1
++                print("MISMATCH")
++                print(data.decode("utf-8", errors="replace"))
++                print("  want", repr(wout[-200:]), wcode, werr)
++                print("  got ", repr(gout[-200:]), p.returncode, gerr)
++                if bad > 5:
++                    break
++    print("cases=%d mismatches=%d skipped=%d %s" % (count, bad, skipped, stats))
++    print(sorted(kinds.items(), key=lambda kv: -kv[1]))
++    sys.exit(1 if bad else 0)
++
++
++if __name__ == "__main__":
++    sys.setrecursionlimit(10 ** 6)
++    threading.stack_size(1 << 28)
++    t = threading.Thread(target=main)
++    t.start()
++    t.join()
+diff --git a/tests/fuzz_strbuf.py b/tests/fuzz_strbuf.py
+new file mode 100644
+index 0000000..d020868
+--- /dev/null
++++ b/tests/fuzz_strbuf.py
+@@ -0,0 +1,163 @@
++#!/usr/bin/env python3
++"""Differential stress test for long strings built by concatenation (the
++shared string buffers): random straight-line and looping programs over a few
++string variables are run through build/ember and the reference model.
++
++usage: fuzz_strbuf.py [COUNT] [SEED] [EXE]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++import threading
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import ref  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++EXE = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else os.path.join(ROOT, "build", "ember")
++V = ["s0", "s1", "s2", "s3", "s4"]
++LITS = ['"x"', '"ab"', '"\u00e9"', '"\U0001f600z"', '"0123456789"', '"-"', '"q\\"\\n\\t\\\\"',
++        '"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"', '"\u4e2d\u6587\u5b57"', '""']
++INITS = ['""', '"a"', '"abc" * 30', '"\u00e9" * 40', '"xy\u4e2d" * 25', '"0123456789" * 7', '"k" * 63', '"k" * 64',
++         '"z" * 300', 'str(range(0, 40))', '"\U0001f600" * 16', '"ab" * 31 + "c"']
++
++
++def val(r):
++    return r.choice(V + V + LITS)
++
++
++def idx(r, v):
++    return r.choice(["0", "-1", "1", "63", "64", "65", "-64", "len(%s) / 2" % v, "len(%s) - 2" % v, "7", "-70", "300"])
++
++
++def stmt(r, out, pad, depth):
++    k = r.random()
++    a, b, c = r.choice(V), r.choice(V), r.choice(V)
++    if k < 0.30:
++        out.append("%sset %s = %s + %s" % (pad, a, val(r), val(r)))
++    elif k < 0.38:
++        out.append("%sset %s = %s + %s + %s" % (pad, a, val(r), val(r), val(r)))
++    elif k < 0.44:
++        out.append("%sset %s = slice(%s, %s, %s)" % (pad, a, b, idx(r, b), idx(r, b)))
++    elif k < 0.48:
++        out.append("%sset %s = %s * %s" % (pad, a, b, r.choice(["0", "1", "2", "3"])))
++    elif k < 0.58:
++        out.append("%sprint len(%s), %s == %s, %s < %s, %s >= %s + \"\"" % (pad, a, a, b, b, c, c, a))
++    elif k < 0.66:
++        out.append("%sif len(%s) > 0 then\n%s  print %s[%s %% len(%s)], slice(%s, %s, %s)\n%send"
++                   % (pad, a, pad, a, r.choice(["0", "63", "64", "len(%s) / 2" % a, "999"]), a, a, idx(r, a),
++                      idx(r, a), pad))
++    elif k < 0.72:
++        out.append("%sset d[%s] = len(d)\n%sprint has(d, %s), has(d, %s + \"\"), len(d)" % (pad, a, pad, b, c))
++    elif k < 0.76:
++        out.append("%sset xs = push(xs, %s)\n%sprint len(sort(xs)[0]), xs[0] == xs[-1]" % (pad, a, pad))
++    elif k < 0.80:
++        out.append("%sprint %s" % (pad, a))
++    elif k < 0.84:
++        out.append("%slet n = 0\n%sfor ch in %s do\n%s  set n = n + len(ch) + (ch == \"\u00e9\")\n%send\n%sprint n"
++                   % (pad, pad, a, pad, pad, pad) if pad else
++                   "set n = 0\nfor ch in %s do\n  set n = n + len(ch) + (ch == \"\u00e9\")\nend\nprint n" % a)
++    elif k < 0.88:
++        mid = val(r)
++        out.append("%sprint fold(fn(p, q) => p + q, %s, [%s, %s, %s]) == %s + %s + %s + %s"
++                   % (pad, a, mid, b, c, a, mid, b, c))
++    elif depth > 0:
++        kind = r.random()
++        if kind < 0.6:
++            out.append("%sfor i in range(0, %d) do" % (pad, r.choice([2, 3, 5, 20, 70, 200])))
++        elif kind < 0.8:
++            out.append("%sif %s < %s then" % (pad, a, b))
++        else:
++            out.append("%sfor piece in [%s, %s, %s] do\n%s  set %s = %s + piece" % (pad, val(r), val(r), val(r), pad, a, a))
++        for _ in range(r.randint(1, 3)):
++            stmt(r, out, pad + "  ", depth - 1)
++        out.append(pad + "end")
++    else:
++        out.append("%sset %s = %s + %s" % (pad, a, a, val(r)))
++    # keep the sizes in check
++    if r.random() < 0.5:
++        v = r.choice(V)
++        out.append("%sif len(%s) > %d then\n%s  set %s = slice(%s, %s, %s)\n%send"
++                   % (pad, v, r.choice([500, 2000, 6000]), pad, v, v, r.choice(["0", "3", "-200"]),
++                      r.choice(["90", "-1", "200", "64"]), pad))
++
++
++def gen(r):
++    out = ["let %s = %s" % (v, r.choice(INITS)) for v in V]
++    out += ["let d = {}", "let xs = []", "let n = 0"]
++    for _ in range(r.randint(3, 14)):
++        stmt(r, out, "", r.choice([0, 1, 1, 2]))
++    out.append("print " + ", ".join("len(%s)" % v for v in V))
++    out.append("print " + ", ".join(V))
++    out.append("print len(d), len(xs), [s0 + s1 == s0 + s1, s2 + s3 < s3 + s2]")
++    return ("\n".join(out) + "\n").encode("utf-8")
++
++
++class Budget(Exception):
++    pass
++
++
++def ref_run(data, limit=400000):
++    count = [0]
++    orig = ref.Interp.ev
++
++    def ev(self, n, env):
++        count[0] += 1
++        if count[0] > limit:
++            raise Budget()
++        return orig(self, n, env)
++
++    ref.Interp.ev = ev
++    try:
++        return ref.run(data)
++    except Budget:
++        return None
++    finally:
++        ref.Interp.ev = orig
++
++
++def main():
++    count = int(sys.argv[1]) if len(sys.argv) > 1 else 500
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    r = random.Random(seed)
++    bad = skipped = errs = 0
++    with tempfile.TemporaryDirectory() as d:
++        path = os.path.join(d, "p.em")
++        for _ in range(count):
++            data = gen(r)
++            want = ref_run(data)
++            if want is None:
++                skipped += 1
++                continue
++            wout, wcode, werr = want
++            errs += werr is not None
++            with open(path, "wb") as f:
++                f.write(data)
++            try:
++                p = subprocess.run([EXE, path], capture_output=True, timeout=60)
++            except subprocess.TimeoutExpired:
++                print("TIMEOUT", repr(data))
++                bad += 1
++                continue
++            gout = p.stdout.decode("utf-8", errors="surrogateescape")
++            gerr = p.stderr.decode().rstrip("\n") or None
++            if gout != wout or p.returncode != wcode or gerr != werr:
++                bad += 1
++                print("MISMATCH")
++                print(data.decode("utf-8"))
++                print("  want", repr(wout[-300:]), wcode, werr)
++                print("  got ", repr(gout[-300:]), p.returncode, gerr)
++                if bad > 3:
++                    break
++    print("cases=%d mismatches=%d skipped=%d errors=%d" % (count, bad, skipped, errs))
++    sys.exit(1 if bad else 0)
++
++
++if __name__ == "__main__":
++    sys.setrecursionlimit(10 ** 6)
++    threading.stack_size(1 << 28)
++    t = threading.Thread(target=main)
++    t.start()
++    t.join()
+diff --git a/tests/ref.py b/tests/ref.py
+index a3d1f17..edf8063 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -15,7 +15,8 @@ import sys
+ MAXV = 9223372036854775807
+ MINV = -9223372036854775808
+ MAXLEN = 1000000
+-KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not", "in"}
++KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not", "in",
++            "set", "while", "do", "for", "end", "break", "continue"}
+ BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int", "push", "slice", "range",
+             "map", "filter", "fold", "sort", "keys", "values", "items", "has", "put", "remove"}
+ SYMBOLS = ["**", "==", "!=", "<=", ">=", "=>", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ",",
+@@ -102,7 +103,7 @@ def tokenize(line, lineno):
+             while j < n and line[j].isascii() and (line[j].isalnum() or line[j] == "_"):
+                 j += 1
+             w = line[i:j]
+-            toks.append((w if w in KEYWORDS else "name", w, i + 1))
++            toks.append(("kw_end" if w == "end" else w if w in KEYWORDS else "name", w, i + 1))
+             i = j
+         else:
+             for s in SYMBOLS:
+@@ -137,9 +138,79 @@ class Parser:
+         self.i += 1
+         return t
+ 
+-    def line(self):
++    def line(self, blocks):
++        """Parses one line. `blocks` is the list of blocks open so far, each
++        [kind, has_else, pos]; the block keywords are checked against it and
++        update it."""
+         if self.kind == "end":
+             return None
++        if self.kind == "if":
++            pos = self.pos()
++            self.i += 1
++            c = self.expr()
++            self.take("then")
++            self.take("end")
++            blocks.append(["if", False, pos])
++            return ("if_", c, pos)
++        if self.kind == "while":
++            pos = self.pos()
++            self.i += 1
++            c = self.expr()
++            self.take("do")
++            self.take("end")
++            blocks.append(["while", False, pos])
++            return ("while_", c, pos)
++        if self.kind == "for":
++            pos = self.pos()
++            self.i += 1
++            if self.kind == "name" and self.toks[self.i][1] in BUILTINS:
++                self.fail("builtin")
++            name = self.take("name")[1]
++            self.take("in")
++            v = self.expr()
++            self.take("do")
++            self.take("end")
++            blocks.append(["for", False, pos])
++            return ("for_", name, v, pos)
++        if self.kind == "else":
++            if not blocks or blocks[-1][0] != "if" or blocks[-1][1]:
++                self.fail("else without if")
++            self.i += 1
++            self.take("end")
++            blocks[-1][1] = True
++            return ("else_",)
++        if self.kind == "kw_end":
++            if not blocks:
++                self.fail("end without block")
++            self.i += 1
++            self.take("end")
++            blocks.pop()
++            return ("end_",)
++        if self.kind in ("break", "continue"):
++            if not any(b[0] != "if" for b in blocks):
++                self.fail("outside loop")
++            k = self.kind
++            self.i += 1
++            self.take("end")
++            return (k + "_",)
++        if self.kind == "set":
++            self.i += 1
++            if self.kind == "name" and self.toks[self.i][1] in BUILTINS:
++                self.fail("builtin")
++            npos = self.pos()
++            name = self.take("name")[1]
++            idx = bpos = None
++            if self.kind == "[":
++                bpos = self.pos()
++                self.i += 1
++                idx = self.expr()
++                self.take("]")
++            self.take("=")
++            e = self.expr()
++            self.take("end")
++            return ("set", name, npos, idx, bpos, e)
++        if self.kind == "fn" and blocks:
++            self.fail("fn inside a block")
+         if self.kind == "let":
+             self.i += 1
+             if self.kind == "name" and self.toks[self.i][1] in BUILTINS:
+@@ -735,31 +806,162 @@ class Interp:
+         return r
+ 
+ 
++class Break(Exception):
++    pass
++
++
++class Continue(Exception):
++    pass
++
++
++def nest(stmts):
++    """Turns the flat statement list into a tree: ("if", cond, pos, then, else),
++    ("while", cond, pos, body), ("for", name, value, pos, body)."""
++    it = iter(stmts)
++
++    def body():
++        """Statements up to the matching else/end; returns (list, terminator)."""
++        out = []
++        for s in it:
++            if s[0] in ("else_", "end_"):
++                return out, s[0]
++            if s[0] == "if_":
++                a, term = body()
++                b = []
++                if term == "else_":
++                    b, term = body()
++                out.append(("if", s[1], s[2], a, b))
++            elif s[0] == "while_":
++                out.append(("while", s[1], s[2], body()[0]))
++            elif s[0] == "for_":
++                out.append(("for", s[1], s[2], s[3], body()[0]))
++            else:
++                out.append(s)
++        return out, None
++
++    return body()[0]
++
++
++class Runner:
++    """Runs statements. `scopes` is the stack of block scopes, innermost last;
++    it is empty outside every block."""
++
++    def __init__(self):
++        self.it = Interp()
++        self.out = []
++
++    def env(self, scopes):
++        env = {}
++        for sc in scopes:
++            env.update(sc)
++        return env
++
++    def block(self, stmts, scopes, first=None):
++        """Runs the lines of a block in a fresh block scope."""
++        self.stmts(stmts, scopes + [dict(first or {})])
++
++    def stmts(self, stmts, scopes):
++        it = self.it
++        for s in stmts:
++            k = s[0]
++            if k == "let":
++                v = it.ev(s[2], self.env(scopes))
++                if scopes:
++                    scopes[-1][s[1]] = v
++                else:
++                    it.globals[s[1]] = v
++            elif k == "fn":
++                it.globals[s[1]] = Fn(s[1], s[2], s[3], {})
++            elif k == "print":
++                env = self.env(scopes)
++                vals = [it.ev(e, env) for e in s[1]]
++                self.out.append(" ".join(fmt(v) for v in vals) + "\n")
++            elif k == "set":
++                name, npos, idx, bpos, e = s[1:]
++                for sc in reversed(scopes):
++                    if name in sc:
++                        home = sc
++                        break
++                else:
++                    home = it.globals
++                    if name not in home:
++                        raise RuntimeErr(npos, "undefined name")
++                env = self.env(scopes)
++                if idx is None:
++                    home[name] = it.ev(e, env)
++                    continue
++                i = it.ev(idx, env)
++                v = it.ev(e, env)
++                x = home[name]
++                if is_list(x):
++                    if not is_int(i):
++                        raise RuntimeErr(bpos, "type error")
++                    if i < 0:
++                        i += len(x)
++                    if not 0 <= i <= len(x) - 1:
++                        raise RuntimeErr(bpos, "index out of range")
++                    x = list(x)
++                    x[i] = v
++                elif is_dict(x):
++                    if not is_key(i):
++                        raise RuntimeErr(bpos, "type error")
++                    x = dict(x)
++                    x[i] = v
++                else:
++                    raise RuntimeErr(bpos, "type error")
++                home[name] = x
++            elif k == "if":
++                if cond(it.ev(s[1], self.env(scopes)), s[2]):
++                    self.block(s[3], scopes)
++                else:
++                    self.block(s[4], scopes)
++            elif k == "while":
++                while cond(it.ev(s[1], self.env(scopes)), s[2]):
++                    try:
++                        self.block(s[3], scopes)
++                    except Break:
++                        break
++                    except Continue:
++                        pass
++            elif k == "for":
++                v = it.ev(s[2], self.env(scopes))
++                if not (is_list(v) or is_str(v) or is_dict(v)):
++                    raise RuntimeErr(s[3], "type error")
++                for x in list(v):
++                    try:
++                        self.block(s[4], scopes, {s[1]: x})
++                    except Break:
++                        break
++                    except Continue:
++                        pass
++            elif k == "break_":
++                raise Break()
++            elif k == "continue_":
++                raise Continue()
++            else:
++                raise AssertionError(k)
++
++
+ def run(data):
+     text = data.decode("utf-8", errors="surrogateescape")
+     stmts = []
++    blocks = []
+     try:
+         for ln, line in enumerate(split_lines(text), 1):
+             p = Parser(tokenize(line, ln), ln)
+-            s = p.line()
++            s = p.line(blocks)
+             if s:
+                 stmts.append(s)
++        if blocks:
++            raise SyntaxErr(blocks[-1][2][0], blocks[-1][2][1], "block not closed")
+     except SyntaxErr as e:
+         return "", 1, "error: %d:%d: %s" % (e.line, e.col, e.msg)
+-    out = []
+-    it = Interp()
++    r = Runner()
+     try:
+-        for s in stmts:
+-            if s[0] == "let":
+-                it.globals[s[1]] = it.ev(s[2], {})
+-            elif s[0] == "fn":
+-                it.globals[s[1]] = Fn(s[1], s[2], s[3], {})
+-            else:
+-                vals = [it.ev(e, {}) for e in s[1]]
+-                out.append(" ".join(fmt(v) for v in vals) + "\n")
++        r.stmts(nest(stmts), [])
+     except RuntimeErr as e:
+-        return "".join(out), 1, "error: %d:%d: %s" % (e.line, e.col, e.msg)
+-    return "".join(out), 0, None
++        return "".join(r.out), 1, "error: %d:%d: %s" % (e.line, e.col, e.msg)
++    return "".join(r.out), 0, None
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/ref_examples.py b/tests/ref_examples.py
+new file mode 100644
+index 0000000..01503c6
+--- /dev/null
++++ b/tests/ref_examples.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++"""Checks the reference model (ref.py) itself against every examples/*.json case."""
++import glob
++import json
++import os
++import sys
++import threading
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import ref  # noqa: E402
++
++root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++
++
++def main():
++    fails = 0
++    cases = sorted(glob.glob(os.path.join(root, "examples", "*.json")))
++    for path in cases:
++        with open(path, encoding="utf-8") as fh:
++            c = json.load(fh)
++        if len(c["args"]) != 1 or c["args"][0] not in c["files"]:
++            continue
++        out, code, err = ref.run(c["files"][c["args"][0]].encode("utf-8"))
++        ok = out == c["stdout"] and code == c["exit"]
++        if c.get("stderr_prefix"):
++            ok = ok and (err or "").startswith(c["stderr_prefix"])
++        if not ok:
++            fails += 1
++            print("FAIL", c["name"], repr(out), code, repr(err))
++    print("%d/%d passed" % (len(cases) - fails, len(cases)))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == "__main__":
++    sys.setrecursionlimit(10 ** 6)
++    threading.stack_size(1 << 28)
++    t = threading.Thread(target=main)
++    t.start()
++    t.join()

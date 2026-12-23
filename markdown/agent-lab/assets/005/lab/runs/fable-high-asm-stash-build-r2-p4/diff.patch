@@ -1,0 +1,1298 @@
+ src/main.s       | 575 +++++++++++++++++++++++++++++++++++++++++++++++--------
+ tests/dbfuzz.py  | 122 ++++++++++++
+ tests/fuzz.py    |  29 ++-
+ tests/leak.py    |  11 ++
+ tests/ref.py     |  82 +++++++-
+ tests/run_all.sh |   1 +
+ tests/stress.py  | 110 +++++++++++
+ 7 files changed, 843 insertions(+), 87 deletions(-)
+
+diff --git a/src/main.s b/src/main.s
+index 5b926ea..ed909d5 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -6,7 +6,7 @@
+ #   2. entry point and input loop
+ #   3. tokenizer and command dispatch
+ #   4. command handlers (strings, transactions, hashes, lists, snapshots)
+-#   5. store (entries, hash tables, list buffers, undo log)
++#   5. store (databases, entries, hash tables, list buffers, undo log)
+ #   6. glob matching and sorting
+ #   7. integers and output
+ #   8. memory (allocator, growable vectors)
+@@ -91,6 +91,23 @@
+     .set V_LEN, 8
+     .set V_CAP, 16
+ 
++    # The store is NDB databases, each a table (T_*) of entries. The store
++    # functions (store_find and friends) act on the database chosen by db_use;
++    # process_line points them at the selected database before every command.
++    .set NDB, 16
++    .set DB_BUCKETS, 256        # buckets of a new database
++
++    # The undo log is a vector of records, 16 bytes each: a tag and a pointer.
++    #   pointer != 0: the tag is a database number and the pointer the saved
++    #                 state of one key of that database: the entry as it was,
++    #                 or a marker (E_VLEN = -1) saying the key was absent;
++    #   pointer == 0: SWAPDB happened; the tag is index1 << 8 | index2.
++    # ROLLBACK undoes the records strictly last to first, so a database number
++    # in a record always means what it meant when the record was written.
++    .set U_TAG, 0
++    .set U_PTR, 8
++    .set U_SIZE, 16
++
+     .set OUTCAP, 65536
+     .set ARENA_CHUNK, 0x100000
+     .set BIG_CLASS, 20          # blocks of 2^20 bytes and more are mmapped directly
+@@ -141,8 +158,19 @@ e_nokey:    .ascii "ERR no such key\n"
+     .set e_nokey_len, . - e_nokey
+ e_range:    .ascii "ERR index out of range\n"
+     .set e_range_len, . - e_range
+-
+-snap_magic: .byte 0x89, 'S', 'T', 'A', 'S', 'H', 0x02, 0x0a
++e_baddb:    .ascii "ERR invalid database\n"
++    .set e_baddb_len, . - e_baddb
++e_samedb:   .ascii "ERR same database\n"
++    .set e_samedb_len, . - e_samedb
++s_db:       .ascii "db"
++    .set s_db_len, . - s_db
++s_keys:     .ascii " keys="
++    .set s_keys_len, . - s_keys
++s_expires:  .ascii " expires="
++    .set s_expires_len, . - s_expires
++
++snap_magic: .byte 0x89, 'S', 'T', 'A', 'S', 'H', 0x03, 0x0a
++snap_magic1: .byte 0x89, 'S', 'T', 'A', 'S', 'H', 0x02, 0x0a    # one database only
+ 
+ n_set:      .ascii "SET"
+ n_get:      .ascii "GET"
+@@ -172,6 +200,13 @@ n_llen:     .ascii "LLEN"
+ n_lindex:   .ascii "LINDEX"
+ n_lrange:   .ascii "LRANGE"
+ n_lset:     .ascii "LSET"
++n_select:   .ascii "SELECT"
++n_move:     .ascii "MOVE"
++n_swapdb:   .ascii "SWAPDB"
++n_dbsize:   .ascii "DBSIZE"
++n_flushdb:  .ascii "FLUSHDB"
++n_flushall: .ascii "FLUSHALL"
++n_keyspace: .ascii "KEYSPACE"
+ n_ex:       .ascii "EX"
+ 
+     .balign 8
+@@ -204,6 +239,13 @@ cmdtab:                         # name, name length, handler
+     .quad n_lindex, 6, cmd_lindex
+     .quad n_lrange, 6, cmd_lrange
+     .quad n_lset, 4, cmd_lset
++    .quad n_select, 6, cmd_select
++    .quad n_move, 4, cmd_move
++    .quad n_swapdb, 6, cmd_swapdb
++    .quad n_dbsize, 6, cmd_dbsize
++    .quad n_flushdb, 7, cmd_flushdb
++    .quad n_flushall, 8, cmd_flushall
++    .quad n_keyspace, 8, cmd_keyspace
+     .quad 0
+ 
+ # ---------------------------------------------------------------------------
+@@ -215,11 +257,16 @@ freelists:  .skip 64*8          # one free list per power-of-two size class
+ arena_ptr:  .skip 8
+ arena_end:  .skip 8
+ clock:      .skip 8             # the logical clock
+-htab:       .skip T_SIZE        # the store: a table of string, hash and list entries
++dbs:        .skip NDB*T_SIZE    # the databases: tables of string, hash and list entries
++dbs_end:
++seldb:      .skip 8             # the database chosen by SELECT
++curdb:      .skip 8             # the database the store functions act on (db_use)
++curtab:     .skip 8             # its table
++snap_ndb:   .skip 8             # databases in the snapshot being read
+ epoch:      .skip 8             # bumped by every BEGIN, COMMIT and ROLLBACK
+ inv:        .skip 24            # input buffer
+ tokv:       .skip 24            # tokens of the current line: (ptr, len) pairs
+-ulog:       .skip 24            # undo log: entry pointers
++ulog:       .skip 24            # undo log: (tag, pointer) records
+ marks:      .skip 24            # one undo-log length per open transaction
+ klist:      .skip 24            # KEYS or HGETALL result: entry pointers
+ snap:       .skip 24            # snapshot being written or read
+@@ -450,6 +497,8 @@ process_line:
+     add $24, %r13
+     jmp .Lt_cmd
+ .Lt_run:
++    mov seldb(%rip), %rdi
++    call db_use
+     call *16(%r13)
+     jmp .Lt_ret
+ .Lt_unknown:
+@@ -465,26 +514,10 @@ process_line:
+ 
+ # tok_push(rdi = ptr, rsi = len): append a token to tokv.
+ tok_push:
+-    push %rbx
+-    push %r12
+-    push %r13
+-    mov %rdi, %r12
+-    mov %rsi, %r13
+-    lea tokv(%rip), %rbx
+-    mov %rbx, %rdi
+-    mov V_LEN(%rbx), %rsi
+-    add $16, %rsi
+-    call vec_reserve
+-    mov V_PTR(%rbx), %rax
+-    mov V_LEN(%rbx), %rcx
+-    mov %r12, (%rax,%rcx)
+-    mov %r13, 8(%rax,%rcx)
+-    add $16, %rcx
+-    mov %rcx, V_LEN(%rbx)
+-    pop %r13
+-    pop %r12
+-    pop %rbx
+-    ret
++    mov %rsi, %rdx
++    mov %rdi, %rsi
++    lea tokv(%rip), %rdi
++    jmp vec_push2
+ 
+ # ieq(rdi = text, rsi = length, rdx = upper-case name, rcx = name length)
+ # eax = 1 if text equals name ignoring the case of ASCII letters, else 0.
+@@ -540,6 +573,8 @@ ieq:
+     REPLYFN err_count, e_count
+     REPLYFN err_nokey, e_nokey
+     REPLYFN err_range, e_range
++    REPLYFN err_baddb, e_baddb
++    REPLYFN err_samedb, e_samedb
+ 
+ # ---------------------------------------------------------------------------
+ # Command handlers: rbp = tokens (16 bytes each: ptr, len), r12 = token count.
+@@ -788,9 +823,10 @@ cmd_keys:
+     movq $0, V_LEN(%rbx)
+     xor %r13d, %r13d            # bucket
+ 1:
+-    cmp htab+T_CAP(%rip), %r13
++    mov curtab(%rip), %rax
++    cmp T_CAP(%rax), %r13
+     jae 5f
+-    mov htab+T_PTR(%rip), %rax
++    mov T_PTR(%rax), %rax
+     mov (%rax,%r13,8), %r14
+ 2:
+     test %r14, %r14
+@@ -866,10 +902,10 @@ cmd_commit:
+     mov V_LEN(%rbx), %rax
+     test %rax, %rax
+     jz reply_ok
+-    sub $8, %rax
++    sub $U_SIZE, %rax
+     mov %rax, V_LEN(%rbx)
+     mov V_PTR(%rbx), %rcx
+-    mov (%rcx,%rax), %rdi
++    mov U_PTR(%rcx,%rax), %rdi  # 0 in a SWAPDB record
+     call entry_free
+     jmp 1b
+ 
+@@ -889,10 +925,19 @@ cmd_rollback:
+     mov V_LEN(%rbx), %rax
+     cmp %r13, %rax
+     jbe reply_ok
+-    sub $8, %rax
++    sub $U_SIZE, %rax
+     mov %rax, V_LEN(%rbx)
+     mov V_PTR(%rbx), %rcx
+-    mov (%rcx,%rax), %r14       # saved state of one key
++    mov U_TAG(%rcx,%rax), %rdi
++    mov U_PTR(%rcx,%rax), %r14  # saved state of one key
++    test %r14, %r14
++    jnz 4f
++    movzbl %dil, %esi           # a SWAPDB: swap the two back
++    shr $8, %rdi
++    call db_swap
++    jmp 1b
++4:
++    call db_use                 # the database the key belongs to
+     lea E_DATA(%r14), %rdi
+     mov E_KLEN(%r14), %rsi
+     call store_find
+@@ -1553,6 +1598,202 @@ cmd_lset:
+     call elem_release
+     jmp reply_ok
+ 
++# ---------------------------------------------------------------------------
++# Database commands
++
++# parse_db(rdi = text, rsi = length)
++# CF clear and rax = the database number; or the error line is written and CF
++# set.
++parse_db:
++    call parse_int
++    test %eax, %eax
++    jz 1f
++    cmp $NDB, %rdx
++    jae 2f                      # negative numbers too
++    mov %rdx, %rax
++    clc
++    ret
++1:
++    call err_notint
++    stc
++    ret
++2:
++    call err_baddb
++    stc
++    ret
++
++cmd_select:
++    cmp $2, %r12
++    jne err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call parse_db
++    jc 9f
++    mov %rax, seldb(%rip)
++    jmp reply_ok
++9:
++    ret
++
++cmd_dbsize:
++    cmp $1, %r12
++    jne err_args
++    mov curtab(%rip), %rdi
++    call db_count
++    mov %rax, %rdi
++    jmp out_int_line
++
++cmd_flushdb:
++    cmp $1, %r12
++    jne err_args
++    mov curdb(%rip), %rdi
++    call db_flush
++    jmp reply_ok
++
++cmd_flushall:
++    cmp $1, %r12
++    jne err_args
++    xor %ebx, %ebx
++1:
++    mov %rbx, %rdi
++    call db_flush
++    inc %rbx
++    cmp $NDB, %rbx
++    jb 1b
++    jmp reply_ok
++
++cmd_keyspace:
++    cmp $1, %r12
++    jne err_args
++    xor %r13d, %r13d            # databases with keys
++    lea dbs(%rip), %rbx
++    mov $NDB, %r14d
++1:
++    mov %rbx, %rdi
++    call db_count
++    cmp $1, %rax
++    sbb $-1, %r13               # one more unless it has no keys
++    add $T_SIZE, %rbx
++    dec %r14
++    jnz 1b
++    lea s_list(%rip), %rsi
++    mov $s_list_len, %edx
++    call out_bytes
++    mov %r13, %rdi
++    call out_num_line
++    lea dbs(%rip), %rbx
++    xor %r14d, %r14d            # database number
++2:
++    mov %rbx, %rdi
++    call db_count
++    test %rax, %rax
++    jz 3f
++    mov %rax, %r13              # keys
++    mov %rdx, %r15              # keys with an expiry
++    lea s_db(%rip), %rsi
++    mov $s_db_len, %edx
++    call out_bytes
++    mov %r14, %rdi
++    call out_num
++    lea s_keys(%rip), %rsi
++    mov $s_keys_len, %edx
++    call out_bytes
++    mov %r13, %rdi
++    call out_num
++    lea s_expires(%rip), %rsi
++    mov $s_expires_len, %edx
++    call out_bytes
++    mov %r15, %rdi
++    call out_num_line
++3:
++    add $T_SIZE, %rbx
++    inc %r14
++    cmp $NDB, %r14
++    jb 2b
++    ret
++
++cmd_swapdb:
++    cmp $3, %r12
++    jne err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call parse_db
++    jc 9f
++    mov %rax, %r13
++    mov 32(%rbp), %rdi
++    mov 40(%rbp), %rsi
++    call parse_db
++    jc 9f
++    mov %rax, %r14
++    cmp %r13, %r14
++    je reply_ok                 # with itself: nothing to do
++    mov %r13, %rdi
++    mov %r14, %rsi
++    call db_swap
++    cmpq $0, marks+V_LEN(%rip)
++    je reply_ok
++    mov %r13, %rdi              # inside a transaction: note it in the undo log
++    shl $8, %rdi
++    or %r14, %rdi
++    xor %esi, %esi
++    call ulog_push
++    jmp reply_ok
++9:
++    ret
++
++cmd_move:
++    cmp $3, %r12
++    jne err_args
++    mov 32(%rbp), %rdi
++    mov 40(%rbp), %rsi
++    call parse_db
++    jc 9f
++    mov %rax, %r13              # the target database
++    cmp seldb(%rip), %rax
++    je err_samedb
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    test %rax, %rax
++    jz .Lmove_no
++    mov %rax, %rbx              # the entry to move
++    mov %r13, %rdi
++    call db_use
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    test %rax, %rax
++    jnz .Lmove_no               # the name is taken there
++    cmpq $0, marks+V_LEN(%rip)
++    jne 1f
++    mov seldb(%rip), %rdi       # no transaction: the entry itself changes tables
++    call db_use
++    mov %rbx, %rdi
++    call store_unlink
++    mov %r13, %rdi
++    call db_use
++    mov %rbx, %rdi
++    call store_link
++    jmp 2f
++1:
++    mov %rbx, %rdi              # inside a transaction: a copy appears in the
++    call entry_clone            # target and the entry is removed from the
++    xor %edi, %edi              # source, each noted in the undo log
++    mov %rax, %rsi
++    call store_replace
++    mov seldb(%rip), %rdi
++    call db_use
++    mov %rbx, %rdi
++    xor %esi, %esi
++    call store_replace
++2:
++    mov $1, %edi
++    jmp out_int_line
++.Lmove_no:
++    xor %edi, %edi
++    jmp out_int_line
++9:
++    ret
++
+ # cstr_path(rdi = text, rsi = length): NUL-terminate the token in place.
+ # rax = the path, or 0 if the text itself contains a NUL byte.
+ cstr_path:
+@@ -1569,7 +1810,9 @@ cstr_path:
+     xor %eax, %eax
+     ret
+ 
+-# Snapshot file: 8 bytes magic, clock, record count, then per key a record:
++# Snapshot file: 8 bytes magic, clock, then for each of the NDB databases in
++# order its record count and its records. A file with the older magic
++# (snap_magic1) has one database only, number 0. A record, per key:
+ #   type, expiry, key length, N (8 bytes each), key bytes, then
+ #   for a string: N value bytes;
+ #   for a hash: N fields, each field length, value length (8 bytes each),
+@@ -1590,6 +1833,9 @@ cmd_save:
+     lea clock(%rip), %rsi
+     mov $8, %edx
+     call vec_append
++    lea dbs(%rip), %r12         # the database being written
++.Lsave_db:
++    push V_LEN(%rbx)            # where its record count goes
+     mov %rbx, %rdi
+     lea clock(%rip), %rsi       # room for the count, filled in below
+     mov $8, %edx
+@@ -1597,9 +1843,9 @@ cmd_save:
+     xor %r15d, %r15d            # entries written
+     xor %r13d, %r13d            # bucket
+ 1:
+-    cmp htab+T_CAP(%rip), %r13
++    cmp T_CAP(%r12), %r13
+     jae 5f
+-    mov htab+T_PTR(%rip), %rax
++    mov T_PTR(%r12), %rax
+     mov (%rax,%r13,8), %r14
+ 2:
+     test %r14, %r14
+@@ -1644,8 +1890,13 @@ cmd_save:
+     inc %r13
+     jmp 1b
+ 5:
++    pop %rcx
+     mov V_PTR(%rbx), %rax
+-    mov %r15, 16(%rax)
++    mov %r15, (%rax,%rcx)
++    add $T_SIZE, %r12
++    lea dbs_end(%rip), %rax
++    cmp %rax, %r12
++    jb .Lsave_db
+     mov 16(%rbp), %rdi
+     mov 24(%rbp), %rsi
+     call cstr_path
+@@ -1752,19 +2003,30 @@ save_elems:
+     pop %rbx
+     ret
+ 
+-# snap_check(rdi = data, rsi = length) -> eax = 1 if it is a whole, well-formed
+-# snapshot, else 0.
++# snap_check(rdi = data, rsi = length) -> rax = the number of databases in
++# it if it is a whole, well-formed snapshot, else 0.
+ snap_check:
+-    cmp $24, %rsi
++    cmp $16, %rsi
+     jb .Lsc_bad
+-    mov snap_magic(%rip), %rax
+-    cmp %rax, (%rdi)
++    mov (%rdi), %rax
++    mov $NDB, %r10d             # databases left
++    cmp snap_magic(%rip), %rax
++    je 1f
++    mov $1, %r10d
++    cmp snap_magic1(%rip), %rax
+     jne .Lsc_bad
++1:
++    mov %r10, %r11              # the answer
+     cmpq $0, 8(%rdi)            # clock
+     jl .Lsc_bad
+-    mov 16(%rdi), %rdx          # records left
+-    add $24, %rdi
+-    sub $24, %rsi               # bytes left
++    add $16, %rdi
++    sub $16, %rsi               # bytes left
++.Lsc_db:
++    cmp $8, %rsi
++    jb .Lsc_bad
++    mov (%rdi), %rdx            # records left
++    add $8, %rdi
++    sub $8, %rsi
+ .Lsc_rec:
+     test %rdx, %rdx
+     jz .Lsc_end
+@@ -1829,9 +2091,11 @@ snap_check:
+     dec %rdx
+     jmp .Lsc_rec
+ .Lsc_end:
++    dec %r10
++    jnz .Lsc_db
+     test %rsi, %rsi
+     jnz .Lsc_bad
+-    mov $1, %eax
++    mov %r11, %rax
+     ret
+ .Lsc_bad:
+     xor %eax, %eax
+@@ -1891,41 +2155,39 @@ cmd_load:
+     mov V_PTR(%rbx), %rdi
+     mov V_LEN(%rbx), %rsi
+     call snap_check
+-    test %eax, %eax
++    test %rax, %rax
+     jz err_badsnap
++    mov %rax, snap_ndb(%rip)
+ 
+-    # Drop the current store.
++    # Drop the current store (no transaction is open, so nothing is logged).
+     xor %r13d, %r13d
+ 7:
+-    cmp htab+T_CAP(%rip), %r13
+-    jae 10f
+-    mov htab+T_PTR(%rip), %rax
+-    lea (%rax,%r13,8), %rax
+-    mov (%rax), %rdi
+-    movq $0, (%rax)
+-8:
+-    test %rdi, %rdi
+-    jz 9f
+-    mov E_NEXT(%rdi), %r14
+-    call entry_free
+-    mov %r14, %rdi
+-    jmp 8b
+-9:
++    mov %r13, %rdi
++    call db_flush
+     inc %r13
+-    jmp 7b
+-10:
+-    movq $0, htab+T_CNT(%rip)
++    cmp $NDB, %r13
++    jb 7b
+ 
+-    # Build the new one. The tokens are not needed any more, so rbp and r12
+-    # are free (process_line restores them).
++    # Build the new one, a database at a time. The tokens are not needed any
++    # more, so rbp and r12 are free (process_line restores them).
+     mov V_PTR(%rbx), %r13       # read position
+     mov 8(%r13), %rax
+     mov %rax, clock(%rip)
+-    mov 16(%r13), %r14          # records left
+-    add $24, %r13
++    add $16, %r13
++    xor %edi, %edi
++.Lload_db:
++    call db_use
++    mov (%r13), %r14            # records left
++    add $8, %r13
+ 11:
+     test %r14, %r14
+-    jz reply_ok
++    jnz 10f
++    mov curdb(%rip), %rdi       # on to the next database
++    inc %rdi
++    cmp snap_ndb(%rip), %rdi
++    jb .Lload_db
++    jmp reply_ok
++10:
+     lea 32(%r13), %rdi
+     mov 16(%r13), %rsi
+     call store_find
+@@ -2024,9 +2286,136 @@ cmd_load:
+ # Store
+ 
+ store_init:
+-    lea htab(%rip), %rdi
+-    mov $1024, %esi
+-    jmp tab_init
++    push %rbx
++    lea dbs(%rip), %rbx
++1:
++    mov %rbx, %rdi
++    mov $DB_BUCKETS, %esi
++    call tab_init
++    add $T_SIZE, %rbx
++    lea dbs_end(%rip), %rax
++    cmp %rax, %rbx
++    jb 1b
++    pop %rbx
++    xor %edi, %edi              # database 0 is selected
++# db_use(rdi = database number): the store functions act on it from now on.
++db_use:
++    mov %rdi, curdb(%rip)
++    lea (%rdi,%rdi,2), %rax
++    lea dbs(%rip), %rdi
++    lea (%rdi,%rax,8), %rax
++    mov %rax, curtab(%rip)
++    ret
++
++# db_swap(rdi, rsi = database numbers): swap the contents of the two.
++db_swap:
++    lea dbs(%rip), %rax
++    lea (%rdi,%rdi,2), %rdi
++    lea (%rax,%rdi,8), %rdi
++    lea (%rsi,%rsi,2), %rsi
++    lea (%rax,%rsi,8), %rsi
++    mov $T_SIZE/8, %ecx
++1:
++    mov (%rdi), %rax
++    mov (%rsi), %rdx
++    mov %rdx, (%rdi)
++    mov %rax, (%rsi)
++    add $8, %rdi
++    add $8, %rsi
++    dec %ecx
++    jnz 1b
++    ret
++
++# db_count(rdi = table) -> rax = keys that exist, rdx = how many of those
++# have an expiry.
++db_count:
++    xor %eax, %eax
++    xor %edx, %edx
++    mov clock(%rip), %r8
++    mov T_PTR(%rdi), %r9
++    mov T_CAP(%rdi), %rcx       # buckets left
++1:
++    test %rcx, %rcx
++    jz 9f
++    dec %rcx
++    mov (%r9,%rcx,8), %rsi
++2:
++    test %rsi, %rsi
++    jz 1b
++    mov E_EXP(%rsi), %r10
++    test %r10, %r10
++    jz 3f
++    cmp %r8, %r10
++    jle 4f                      # expired
++    inc %rdx
++3:
++    inc %rax
++4:
++    mov E_NEXT(%rsi), %rsi
++    jmp 2b
++9:
++    ret
++
++# db_flush(rdi = database number): remove every key. Inside a transaction
++# the keys that exist go to the undo log.
++db_flush:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov %rdi, %r15
++    lea (%rdi,%rdi,2), %rax
++    lea dbs(%rip), %rbx
++    lea (%rbx,%rax,8), %rbx     # the table
++    xor %r12d, %r12d            # bucket
++1:
++    cmp T_CAP(%rbx), %r12
++    jae 7f
++    mov T_PTR(%rbx), %rax
++    lea (%rax,%r12,8), %rax
++    mov (%rax), %r13
++    movq $0, (%rax)
++2:
++    test %r13, %r13
++    jz 6f
++    mov E_NEXT(%r13), %r14
++    cmpq $0, marks+V_LEN(%rip)
++    je 4f
++    mov E_EXP(%r13), %rax
++    test %rax, %rax
++    jz 3f
++    cmp clock(%rip), %rax
++    jle 4f                      # expired: it was gone already
++3:
++    mov %r15, %rdi
++    mov %r13, %rsi
++    call ulog_push
++    jmp 5f
++4:
++    mov %r13, %rdi
++    call entry_free
++5:
++    mov %r14, %r13
++    jmp 2b
++6:
++    inc %r12
++    jmp 1b
++7:
++    movq $0, T_CNT(%rbx)
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# ulog_push(rdi = tag, rsi = pointer): append a record to the undo log.
++ulog_push:
++    mov %rsi, %rdx
++    mov %rdi, %rsi
++    lea ulog(%rip), %rdi
++    jmp vec_push2
+ 
+ # hash(rdi = ptr, rsi = len) -> rax (FNV-1a, folded)
+ hash:
+@@ -2566,13 +2955,16 @@ tab_grow:
+     pop %rbx
+     ret
+ 
++# store_find, store_unlink, store_link, store_touch and store_replace act on
++# the database chosen by db_use.
++
+ # store_find(rdi = key, rsi = key length) -> rax = the key's entry, or 0.
+ # An entry whose expiry has passed is removed here and reported as missing.
+ store_find:
+     push %rbx
+     mov %rsi, %rdx
+     mov %rdi, %rsi
+-    lea htab(%rip), %rdi
++    mov curtab(%rip), %rdi
+     call tab_find
+     mov %rax, %rbx
+     test %rax, %rax
+@@ -2595,13 +2987,13 @@ store_find:
+ # store_unlink(rdi = linked entry): take it out of the store (not freed).
+ store_unlink:
+     mov %rdi, %rsi
+-    lea htab(%rip), %rdi
++    mov curtab(%rip), %rdi
+     jmp tab_unlink
+ 
+ # store_link(rdi = entry): put it in the store.
+ store_link:
+     mov %rdi, %rsi
+-    lea htab(%rip), %rdi
++    mov curtab(%rip), %rdi
+     jmp tab_link
+ 
+ # store_touch(rdi = linked entry): call before changing an entry in place.
+@@ -2617,9 +3009,9 @@ store_touch:
+     push %rbx
+     mov %rdi, %rbx
+     call entry_clone
+-    lea ulog(%rip), %rdi
++    mov curdb(%rip), %rdi
+     mov %rax, %rsi
+-    call vec_push
++    call ulog_push
+     mov epoch(%rip), %rax
+     mov %rax, E_EPOCH(%rbx)
+     pop %rbx
+@@ -2656,9 +3048,9 @@ store_replace:
+     call entry_new
+     mov %rax, %rbx
+ 3:
+-    lea ulog(%rip), %rdi
++    mov curdb(%rip), %rdi
+     mov %rbx, %rsi
+-    call vec_push
++    call ulog_push
+ 4:
+     test %r12, %r12
+     jz 5f
+@@ -3056,6 +3448,11 @@ out_quoted:
+     pop %rbx
+     ret
+ 
++# out_num(rdi = value): "N"
++out_num:
++    call fmt_int
++    jmp out_bytes
++
+ # out_int_line(rdi = value): "(integer) N\n"
+ out_int_line:
+     push %rdi
+@@ -3214,6 +3611,28 @@ vec_push:
+     pop %rbx
+     ret
+ 
++# vec_push2(rdi = vector, rsi, rdx = two 8-byte values)
++vec_push2:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rdi, %rbx
++    mov %rsi, %r12
++    mov %rdx, %r13
++    mov V_LEN(%rbx), %rsi
++    add $16, %rsi
++    call vec_reserve
++    mov V_PTR(%rbx), %rax
++    mov V_LEN(%rbx), %rcx
++    mov %r12, (%rax,%rcx)
++    mov %r13, 8(%rax,%rcx)
++    add $16, %rcx
++    mov %rcx, V_LEN(%rbx)
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
+ # vec_append(rdi = vector, rsi = ptr, rdx = len)
+ vec_append:
+     push %rbx
+diff --git a/tests/dbfuzz.py b/tests/dbfuzz.py
+new file mode 100644
+index 0000000..6d79f35
+--- /dev/null
++++ b/tests/dbfuzz.py
+@@ -0,0 +1,122 @@
++#!/usr/bin/env python3
++"""Differential fuzz aimed at databases: few keys, few databases, mostly valid
++commands, so that MOVE, SWAPDB, FLUSHDB and FLUSHALL meet transactions, expiry
++and snapshots all the time. Every session ends with a dump of every database.
++
++usage: dbfuzz.py [rounds] [seed]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import ref  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++STASH = os.environ.get("STASH", os.path.join(ROOT, "build", "stash"))
++
++
++def dump(keys, dbs):
++    out = ["KEYSPACE", "TICK 0"]
++    for d in dbs:
++        out += ["SELECT %s" % d, "DBSIZE", "KEYS *"]
++        for k in keys:
++            out += ["TTL %s" % k, "GET %s" % k, "HGETALL %s" % k, "LRANGE %s 0 -1" % k]
++    return out
++
++
++def session(rnd, keys, dbs, files):
++    k = lambda: rnd.choice(keys)
++    d = lambda: rnd.choice(dbs)
++    tx = rnd.choice([0.0, 0.1, 0.25])
++    lines = []
++    for _ in range(rnd.randint(1, 150)):
++        r = rnd.random()
++        if r < tx:
++            lines.append(rnd.choice(["BEGIN", "BEGIN", "BEGIN", "COMMIT", "ROLLBACK", "ROLLBACK"]))
++            continue
++        r = rnd.random()
++        if r < 0.14:
++            lines.append("SELECT %s" % d())
++        elif r < 0.28:
++            lines.append("MOVE %s %s" % (k(), d()))
++        elif r < 0.36:
++            lines.append("SWAPDB %s %s" % (d(), d()))
++        elif r < 0.39:
++            lines.append("FLUSHDB")
++        elif r < 0.41:
++            lines.append("FLUSHALL")
++        elif r < 0.45:
++            lines.append(rnd.choice(["KEYSPACE", "DBSIZE", "KEYS *"]))
++        elif r < 0.53:
++            lines.append("SET %s v%d%s" % (k(), rnd.randint(0, 99),
++                                          " EX %d" % rnd.randint(1, 6) if rnd.random() < 0.4 else ""))
++        elif r < 0.58:
++            lines.append("INCR %s %d" % (k(), rnd.randint(-3, 3)))
++        elif r < 0.66:
++            lines.append("HSET %s f%d v%d" % (k(), rnd.randint(0, 3), rnd.randint(0, 99)))
++        elif r < 0.70:
++            lines.append("HDEL %s f%d f%d" % (k(), rnd.randint(0, 3), rnd.randint(0, 3)))
++        elif r < 0.78:
++            lines.append("%s %s e%d" % (rnd.choice(["LPUSH", "RPUSH"]), k(), rnd.randint(0, 99)))
++        elif r < 0.82:
++            lines.append("%s %s" % (rnd.choice(["LPOP", "RPOP"]), k()))
++        elif r < 0.84:
++            lines.append("LSET %s 0 s%d" % (k(), rnd.randint(0, 99)))
++        elif r < 0.88:
++            lines.append("DEL %s" % k())
++        elif r < 0.93:
++            lines.append("EXPIRE %s %d" % (k(), rnd.randint(1, 6)))
++        elif r < 0.96:
++            lines.append("TICK %d" % rnd.randint(0, 3))
++        elif r < 0.98:
++            lines.append("SAVE %s" % rnd.choice(files))
++        else:
++            lines.append("LOAD %s" % rnd.choice(files))
++        if rnd.random() < 0.05:
++            lines += dump(keys, dbs)
++    return lines + dump(keys, dbs)
++
++
++def one_round(rnd, tmp):
++    keys = ["a", "b", "c", "d", "e", "f"][:rnd.randint(1, 6)]
++    dbs = rnd.choice([["0", "1"], ["0", "1", "2"], ["0", "1", "2", "15"], ["3", "7", "0", "9", "15"]])
++    names = ["s1", "s2"]
++    files = {}
++    for _ in range(rnd.randint(1, 3)):
++        text = "\n".join(session(rnd, keys, dbs, names)) + "\n"
++        want = ref.run(text, files)
++        p = subprocess.run([STASH], input=text.encode(), capture_output=True, cwd=tmp)
++        got = p.stdout.decode(errors="replace")
++        if got != want or p.returncode != 0 or p.stderr:
++            return text, want, got, p.returncode, p.stderr
++    return None
++
++
++def main():
++    rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 500
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    for r in range(rounds):
++        rnd = random.Random(seed * 1000003 + r)
++        with tempfile.TemporaryDirectory() as tmp:
++            bad = one_round(rnd, tmp)
++        if bad:
++            text, want, got, rc, err = bad
++            print("MISMATCH in round", r, "seed", seed, "exit", rc, "stderr", err)
++            wl, gl = want.split("\n"), got.split("\n")
++            for n, (a, b) in enumerate(zip(wl + [None] * len(gl), gl + [None] * len(wl))):
++                if a != b:
++                    print("first differing output line %d:\n  want %r\n  got  %r" % (n, a, b))
++                    break
++            with open(os.path.join(ROOT, "build", "dbfuzz-fail.txt"), "w") as f:
++                f.write(text)
++            print("input saved to build/dbfuzz-fail.txt")
++            return 1
++    print("%d rounds ok (seed %d)" % (rounds, seed))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index e98bb1a..01ec639 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -51,6 +51,9 @@ def case(rnd, name):
+ 
+ IDX = ["0", "1", "2", "3", "4", "7", "-1", "-2", "-3", "-4", "-7", "100", "-100", "0", "-1",
+        "9223372036854775807", "-9223372036854775808"]
++DBS = ["0", "1", "2", "0", "1", "2", "0", "1", "3", "15", "16", "-1", "abc", "", "007", "-0", "1 ",
++       "9223372036854775808", "99"]
++DB_SHARE = 0.15             # share of lines that are database commands
+ HASH_SHARE = 0.35           # share of lines that are hash commands
+ LIST_SHARE = 0.25           # share of lines that are list commands
+ KEYPOOL = KEYS              # narrowed in some rounds so that hashes live longer
+@@ -60,7 +63,8 @@ NARROW = ["h", "g", "a b", "", "é"]
+ def profile(rnd):
+     """Pick the mix for one round: wide (every key, mostly strings) or narrow
+     (few keys, mostly hash commands, so hashes grow and meet transactions)."""
+-    global HASH_SHARE, LIST_SHARE, KEYPOOL
++    global HASH_SHARE, LIST_SHARE, KEYPOOL, DB_SHARE
++    DB_SHARE = rnd.choice([0.0, 0.1, 0.15, 0.3, 0.5])
+     r = rnd.random()
+     if r < 0.4:
+         HASH_SHARE, LIST_SHARE, KEYPOOL = 0.25, 0.25, KEYS
+@@ -83,8 +87,29 @@ def gen_line(rnd):
+     sp = lambda: " " * rnd.choice([1, 1, 1, 2, 3])
+     f = lambda: enc(rnd, rnd.choice(FIELDS))
+     x = lambda: enc(rnd, rnd.choice(IDX) if rnd.random() < 0.85 else rnd.choice(INTS))
++    d = lambda: enc(rnd, rnd.choice(DBS))
+     which = rnd.random()
+-    if which < LIST_SHARE:
++    if rnd.random() < DB_SHARE:
++        r = rnd.random()
++        if r < 0.30:
++            t = [case(rnd, "SELECT"), d()]
++        elif r < 0.50:
++            t = [case(rnd, "MOVE"), k(), d()]
++        elif r < 0.62:
++            t = [case(rnd, "SWAPDB"), d(), d()]
++        elif r < 0.72:
++            t = [case(rnd, "DBSIZE")]
++        elif r < 0.78:
++            t = [case(rnd, "FLUSHDB")]
++        elif r < 0.81:
++            t = [case(rnd, "FLUSHALL")]
++        elif r < 0.95:
++            t = [case(rnd, "KEYSPACE")]
++        else:
++            name = rnd.choice(["SELECT", "MOVE", "SWAPDB", "DBSIZE", "FLUSHDB", "FLUSHALL", "KEYSPACE",
++                               "FLUSH", "SWAP", "DB"])
++            t = [case(rnd, name)] + [rnd.choice([k, d, v, i])() for _ in range(rnd.randint(0, 4))]
++    elif which < LIST_SHARE:
+         r = rnd.random()
+         if r < 0.30:
+             t = [case(rnd, rnd.choice(["LPUSH", "RPUSH"])), k()]
+diff --git a/tests/leak.py b/tests/leak.py
+index fcf8460..3f43094 100644
+--- a/tests/leak.py
++++ b/tests/leak.py
+@@ -27,6 +27,17 @@ CASES = [
+                      "HSET hbig q q\nROLLBACK\n"),
+     ("save and load", "SAVE f.snap\nLOAD f.snap\n"),
+     ("list expiry", "RPUSH t a b c\nEXPIRE t 1\nTICK 1\nRPUSH t d\nEXPIRE t 1\nTICK 1\n"),
++    ("move there and back", "MOVE big 3\nSELECT 3\nMOVE big 0\nSELECT 0\n"),
++    ("move, rollback", "BEGIN\nMOVE big 3\nMOVE hbig 4\nSELECT 3\nRPUSH big x\nSELECT 0\nROLLBACK\n"),
++    ("move, commit", "BEGIN\nMOVE big 3\nSELECT 3\nLPOP big\nRPUSH big x\nMOVE big 0\nSELECT 0\nCOMMIT\n"),
++    ("flush, rollback", "BEGIN\nFLUSHDB\nSET a 1\nSELECT 2\nSET b 1\nFLUSHALL\nSELECT 0\nROLLBACK\n"),
++    ("flush, commit", "SELECT 5\nBEGIN\nRPUSH l a b\nHSET h f v\nSET s 1\nBEGIN\nFLUSHDB\nCOMMIT\nCOMMIT\nSELECT 0\n"),
++    ("flush outside", "SELECT 5\nRPUSH l a b\nHSET h f v\nSET s 1\nFLUSHDB\nSET s 1\nSELECT 0\nSELECT 6\nFLUSHALL\n"
++                      "SELECT 0\nRPUSH big x\nHSET hbig f v\n"),
++    ("swap in transactions", "BEGIN\nSWAPDB 0 1\nBEGIN\nSWAPDB 1 2\nSELECT 2\nLSET big 0 y\nROLLBACK\nSELECT 0\n"
++                             "SWAPDB 0 1\nCOMMIT\n"),
++    ("expired keys flushed", "SELECT 9\nSET t 1 EX 1\nRPUSH u a\nEXPIRE u 1\nTICK 1\nBEGIN\nFLUSHDB\nCOMMIT\n"
++                             "SELECT 0\n"),
+ ]
+ 
+ 
+diff --git a/tests/ref.py b/tests/ref.py
+index af18176..8b93e71 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -125,15 +125,29 @@ class Stash:
+         # key -> (value, expiry or None); the value is a str, or for a hash a
+         # dict that is never changed once stored (a change stores a new dict),
+         # or for a list a tuple
+-        self.store = {}
++        # There are 16 such dicts, one per database; self.store is the selected one.
++        self.dbs = [{} for _ in range(16)]
++        self.sel = 0
+         self.txs = []
+ 
+-    def live(self, k):
+-        e = self.store.get(k)
++    @property
++    def store(self):
++        return self.dbs[self.sel]
++
++    def live(self, k, db=None):
++        e = (self.store if db is None else self.dbs[db]).get(k)
+         if e is None or (e[1] is not None and e[1] <= self.clock):
+             return None
+         return e
+ 
++    def dbnum(self, s):
++        v = parse_int(s)
++        if v is None:
++            return "ERR not an integer"
++        if v < 0 or v > 15:
++            return "ERR invalid database"
++        return v
++
+     def expiry(self, s):
+         v = parse_int(s)
+         if v is None:
+@@ -166,6 +180,9 @@ class Stash:
+             "LPOP": lambda n: n in (2, 3), "RPOP": lambda n: n in (2, 3),
+             "LLEN": lambda n: n == 2, "LINDEX": lambda n: n == 3,
+             "LRANGE": lambda n: n == 4, "LSET": lambda n: n == 4,
++            "SELECT": lambda n: n == 2, "MOVE": lambda n: n == 3, "SWAPDB": lambda n: n == 3,
++            "DBSIZE": lambda n: n == 1, "FLUSHDB": lambda n: n == 1, "FLUSHALL": lambda n: n == 1,
++            "KEYSPACE": lambda n: n == 1,
+         }
+         if cmd not in counts:
+             return ["ERR unknown command"]
+@@ -438,8 +455,58 @@ class Stash:
+         ks = sorted(k for k in self.store if self.live(k) is not None and glob(t[1], k))
+         return ["(list) %d" % len(ks)] + [quote(k) for k in ks]
+ 
++    def c_SELECT(self, t):
++        d = self.dbnum(t[1])
++        if isinstance(d, str):
++            return [d]
++        self.sel = d
++        return ["OK"]
++
++    def c_DBSIZE(self, t):
++        return ["(integer) %d" % sum(1 for k in self.store if self.live(k) is not None)]
++
++    def c_FLUSHDB(self, t):
++        self.dbs[self.sel] = {}
++        return ["OK"]
++
++    def c_FLUSHALL(self, t):
++        self.dbs = [{} for _ in range(16)]
++        return ["OK"]
++
++    def c_MOVE(self, t):
++        d = self.dbnum(t[2])
++        if isinstance(d, str):
++            return [d]
++        if d == self.sel:
++            return ["ERR same database"]
++        e = self.live(t[1])
++        if e is None or self.live(t[1], d) is not None:
++            return ["(integer) 0"]
++        del self.store[t[1]]
++        self.dbs[d][t[1]] = e
++        return ["(integer) 1"]
++
++    def c_SWAPDB(self, t):
++        a = self.dbnum(t[1])
++        if isinstance(a, str):
++            return [a]
++        b = self.dbnum(t[2])
++        if isinstance(b, str):
++            return [b]
++        self.dbs[a], self.dbs[b] = self.dbs[b], self.dbs[a]
++        return ["OK"]
++
++    def c_KEYSPACE(self, t):
++        out = []
++        for d in range(16):
++            ks = [k for k in self.dbs[d] if self.live(k, d) is not None]
++            if ks:
++                out.append("db%d keys=%d expires=%d"
++                           % (d, len(ks), sum(1 for k in ks if self.dbs[d][k][1] is not None)))
++        return ["(list) %d" % len(out)] + out
++
+     def c_BEGIN(self, t):
+-        self.txs.append(dict(self.store))
++        self.txs.append([dict(d) for d in self.dbs])
+         return ["OK"]
+ 
+     def c_COMMIT(self, t):
+@@ -451,7 +518,7 @@ class Stash:
+     def c_ROLLBACK(self, t):
+         if not self.txs:
+             return ["ERR no transaction"]
+-        self.store = self.txs.pop()
++        self.dbs = self.txs.pop()
+         return ["OK"]
+ 
+     def c_SAVE(self, t):
+@@ -460,7 +527,8 @@ class Stash:
+         if "/" in t[1] or t[1] == "" or "\0" in t[1]:
+             return ["ERR cannot write file"]
+         self.files[t[1]] = ("snap", self.clock,
+-                            {k: v for k, v in self.store.items() if self.live(k) is not None})
++                            [{k: v for k, v in self.dbs[d].items() if self.live(k, d) is not None}
++                             for d in range(16)])
+         return ["OK"]
+ 
+     def c_LOAD(self, t):
+@@ -472,7 +540,7 @@ class Stash:
+         if f[0] != "snap":
+             return ["ERR bad snapshot"]
+         self.clock = f[1]
+-        self.store = dict(f[2])
++        self.dbs = [dict(d) for d in f[2]]
+         return ["OK"]
+ 
+ 
+diff --git a/tests/run_all.sh b/tests/run_all.sh
+index 6466015..78969db 100755
+--- a/tests/run_all.sh
++++ b/tests/run_all.sh
+@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
+ ./build.sh
+ python3 tests/run_examples.py
+ python3 tests/fuzz.py 500 1
++python3 tests/dbfuzz.py 500 1
+ python3 tests/junk.py 200 1
+ python3 tests/stress.py
+ python3 tests/leak.py
+diff --git a/tests/stress.py b/tests/stress.py
+index 732d6af..8f7bf2f 100644
+--- a/tests/stress.py
++++ b/tests/stress.py
+@@ -325,6 +325,77 @@ lines.append("LPOP l 150000")
+ lines.append("LLEN l")
+ check("long elements", "\n".join(lines))
+ 
++# many keys in many databases: counting, swapping, flushing, snapshots
++lines = []
++for i in range(60000):
++    if i % 50 == 0:
++        lines.append("SELECT %d" % rnd.randint(0, 15))
++    r = i % 4
++    if r == 0:
++        lines.append("SET k%d %d EX %d" % (i, i, rnd.randint(1, 50)))
++    elif r == 1:
++        lines.append("HSET k%d f %d" % (i % 3000, i))
++    elif r == 2:
++        lines.append("RPUSH k%d %d" % (i % 2000, i))
++    else:
++        lines.append("SET k%d %d" % (i, i))
++lines += ["KEYSPACE", "TICK 20", "KEYSPACE", "SAVE dbs.snap"]
++for d in range(16):
++    lines += ["SELECT %d" % d, "DBSIZE", "KEYS k*7", "SWAPDB %d %d" % (d, (d * 7 + 3) % 16), "DBSIZE"]
++lines += ["KEYSPACE", "BEGIN", "FLUSHDB", "KEYSPACE", "BEGIN", "FLUSHALL", "KEYSPACE", "SET a 1", "SWAPDB 15 3",
++          "COMMIT", "KEYSPACE", "ROLLBACK", "KEYSPACE", "FLUSHALL", "KEYSPACE", "LOAD dbs.snap", "KEYSPACE"]
++for d in range(16):
++    lines += ["SELECT %d" % d, "DBSIZE", "KEYS k*77"]
++check("many keys in many databases", "\n".join(lines) + "\n")
++
++# keys moved round and round, inside transactions and outside
++lines = []
++for i in range(3000):
++    lines.append("SELECT %d" % (i % 16))
++    lines.append("RPUSH big%d %s" % (i % 5, " ".join("e%d" % j for j in range(i % 40 + 1))))
++    lines.append("HSET h%d f%d %d" % (i % 7, i % 11, i))
++    lines.append("SET s%d %d" % (i % 9, i))
++for i in range(60000):
++    r = rnd.random()
++    k = rnd.choice(["big", "h", "s"]) + str(rnd.randint(0, 9))
++    if r < 0.05:
++        lines.append("BEGIN")
++    elif r < 0.07:
++        lines.append("COMMIT")
++    elif r < 0.10:
++        lines.append("ROLLBACK")
++    elif r < 0.25:
++        lines.append("SELECT %d" % rnd.randint(0, 15))
++    elif r < 0.60:
++        lines.append("MOVE %s %d" % (k, rnd.randint(0, 15)))
++    elif r < 0.70:
++        lines.append("SWAPDB %d %d" % (rnd.randint(0, 15), rnd.randint(0, 15)))
++    elif r < 0.72:
++        lines.append("FLUSHDB")
++    elif r < 0.80:
++        lines.append("RPUSH %s x%d" % (k, i))
++    elif r < 0.85:
++        lines.append("EXPIRE %s %d" % (k, rnd.randint(1, 30)))
++    elif r < 0.88:
++        lines.append("TICK %d" % rnd.randint(0, 3))
++    elif r < 0.94:
++        lines.append("KEYSPACE")
++    else:
++        lines.append("KEYS *")
++for d in range(16):
++    lines += ["SELECT %d" % d, "DBSIZE", "KEYS *"]
++check("keys moved round and round", "\n".join(lines) + "\n")
++
++# a big database flushed and swapped inside transactions (each key logged once)
++lines = ["SET k%d %d" % (i, i) for i in range(20000)]
++for i in range(60):
++    lines += ["BEGIN", "SWAPDB 0 %d" % (i % 15 + 1), "SELECT %d" % (i % 15 + 1), "FLUSHDB", "DBSIZE",
++              "SET n %d" % i, "MOVE n 0", "ROLLBACK" if i % 3 else "BEGIN", "DBSIZE", "SELECT 0", "DBSIZE"]
++    if i % 3 == 0:
++        lines += ["ROLLBACK", "ROLLBACK", "DBSIZE"]
++lines += ["KEYSPACE", "GET k777", "GET n"]
++check("big database in transactions", "\n".join(lines) + "\n")
++
+ # NUL and other control bytes are ordinary characters
+ check("control bytes", "SET a\0b \0\nGET a\0b\nSET \x01 \x7f\nKEYS *\nKEYS a?b\nGET a\nSET \0 x\nGET \0\nKEYS ?\n")
+ check("no final newline", "SET a 1\nGET a")
+@@ -460,6 +531,45 @@ with tempfile.TemporaryDirectory() as tmp:
+             if p.returncode != 0 or p.stderr or not p.stdout.endswith(b"OK\n"):
+                 bad += 1
+     expect("corrupted list snapshot bytes survive", bad == 0)
++    # snapshots keep every database; LOAD keeps the selection
++    expect("snapshot keeps databases",
++           run("SET a 0\nSELECT 3\nSET a 3 EX 9\nHSET h f v\nSELECT 15\nRPUSH a x y\nSET gone 1 EX 2\nTICK 4\n"
++               "SELECT 7\nSAVE dbs\nKEYSPACE\n")
++           == "OK\nOK\nOK\n(integer) 1\nOK\n(integer) 2\nOK\n(integer) 4\nOK\nOK\n(list) 3\n"
++              "db0 keys=1 expires=0\ndb3 keys=2 expires=1\ndb15 keys=1 expires=0\n"
++           and run("SELECT 3\nSET junk 1\nSELECT 9\nSET junk 2\nLOAD dbs\nDBSIZE\nKEYSPACE\nTICK 0\nSELECT 3\n"
++                   "TTL a\nGET a\nSELECT 15\nLRANGE a 0 -1\nSELECT 0\nGET a\n")
++           == 'OK\nOK\nOK\nOK\nOK\n(integer) 0\n(list) 3\ndb0 keys=1 expires=0\ndb3 keys=2 expires=1\n'
++              'db15 keys=1 expires=0\n(integer) 4\nOK\n(integer) 5\n"3"\nOK\n(list) 2\n"x"\n"y"\nOK\n"0"\n')
++    good = open(os.path.join(tmp, "dbs"), "rb").read()
++    bad = 0
++    for cut in list(range(len(good))) + [len(good) + 1]:
++        with open(os.path.join(tmp, "cut"), "wb") as f:
++            f.write(good[:cut] if cut <= len(good) else good + b"x")
++        if run("SELECT 5\nSET keep 1\nLOAD cut\nGET keep\nDBSIZE\n") != 'OK\nOK\nERR bad snapshot\n"1"\n(integer) 1\n':
++            bad += 1
++    expect("damaged database snapshots rejected", bad == 0)
++    bad = 0
++    for pos in range(len(good)):
++        for val in (0x00, 0x01, 0x02, 0x03, 0x7f, 0xff):
++            with open(os.path.join(tmp, "cut"), "wb") as f:
++                f.write(good[:pos] + bytes([val]) + good[pos + 1:])
++            p = subprocess.run([STASH], input=b"SELECT 3\nLOAD cut\nKEYSPACE\nKEYS *\nHGETALL h\nMOVE a 15\nSELECT 15\n"
++                                              b"LRANGE a 0 -1\nSWAPDB 0 15\nFLUSHDB\nSAVE again\n",
++                               capture_output=True, cwd=tmp)
++            if p.returncode != 0 or p.stderr or not p.stdout.endswith(b"OK\n"):
++                bad += 1
++    expect("corrupted database snapshot bytes survive", bad == 0)
++    # a snapshot in the previous format (one database) still loads, as database 0
++    import struct
++    old = (b"\x89STASH\x02\n" + struct.pack("<qq", 3, 2)
++           + struct.pack("<qqqq", 0, 9, 1, 2) + b"a" + b"v1"
++           + struct.pack("<qqqq", 2, 0, 1, 2) + b"l" + struct.pack("<q", 1) + b"x" + struct.pack("<q", 0))
++    with open(os.path.join(tmp, "old"), "wb") as f:
++        f.write(old)
++    expect("one-database snapshot loads",
++           run("SELECT 2\nSET q 1\nLOAD old\nKEYSPACE\nSELECT 0\nTTL a\nGET a\nLRANGE l 0 -1\nTICK 0\n")
++           == 'OK\nOK\nOK\n(list) 1\ndb0 keys=2 expires=1\nOK\n(integer) 6\n"v1"\n(list) 2\n"x"\n""\n(integer) 3\n')
+     os.chmod(os.path.join(tmp, "good"), 0o444)
+     expect("read-only target", run("SAVE good\n") == "ERR cannot write file\n" or os.getuid() == 0)
+ 

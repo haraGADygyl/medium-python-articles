@@ -1,0 +1,1816 @@
+ build/tally                            | Bin 0 -> 36288 bytes
+ src/main.c                             | 260 +++++++++++--
+ tests/__pycache__/fuzz.cpython-312.pyc | Bin 0 -> 28387 bytes
+ tests/__pycache__/ref.cpython-312.pyc  | Bin 0 -> 23574 bytes
+ tests/cases/extra.json                 | 682 +++++++++++++++++++++++++++++++++
+ tests/fuzz_include.py                  | 214 +++++++++++
+ tests/mkcases.py                       | 151 ++++++++
+ tests/ref.py                           | 276 ++++++++-----
+ tests/run_cases.py                     |   1 +
+ 9 files changed, 1442 insertions(+), 142 deletions(-)
+
+diff --git a/build/tally b/build/tally
+new file mode 100755
+index 0000000..2262881
+Binary files /dev/null and b/build/tally differ
+diff --git a/src/main.c b/src/main.c
+index abeac10..cc133bc 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,9 +1,12 @@
+ /* tally: validates a plain-text double-entry journal and reports balances. */
++#define _POSIX_C_SOURCE 200809L /* fileno, fstat: file identity for `include` */
+ #include <stdarg.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
+ 
+ typedef __int128 i128;
+ typedef unsigned __int128 u128;
+@@ -18,14 +21,38 @@ static void usage(void) {
+     fputs("usage: tally check FILE\n"
+           "       tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT]\n"
+           "       tally register FILE ACCOUNT [--where FILTER]...\n"
+-          "       tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n",
++          "       tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n"
++          "       tally files FILE\n",
+           stderr);
+     exit(2);
+ }
+ 
++/* One journal file: FILE itself (index 0) or an included file. A file is
++   identified by its device and inode, so every path that leads to it finds
++   the same entry. */
++typedef struct {
++    dev_t dev;
++    ino_t ino;
++    char *display; /* the path errors and `files` show: the one it was first read under */
++    char *buf;     /* contents; postings and accounts point into it until exit */
++    size_t len;
++    size_t ntxns;  /* transactions read from it, over all the times it was read */
++    int active;    /* being read: including it again would be a cycle */
++} Source;
++
++static Source *sources;
++static size_t nsources, cap_sources;
++static size_t cur_source;    /* the file being read */
++static const char *cur_rel;  /* its path as reached, relative to FILE's directory (or absolute) */
++static const char *base_dir; /* FILE's directory with its trailing `/`; base_len bytes */
++static size_t base_len;
++
+ static void fail(size_t line, const char *fmt, ...) {
+     va_list ap;
+-    fprintf(stderr, "error: line %zu: ", line);
++    if (cur_source > 0)
++        fprintf(stderr, "error: %s: line %zu: ", sources[cur_source].display, line);
++    else
++        fprintf(stderr, "error: line %zu: ", line);
+     va_start(ap, fmt);
+     vfprintf(stderr, fmt, ap);
+     va_end(ap);
+@@ -750,6 +777,160 @@ static void parse_header(const char *s, size_t n, size_t lineno) {
+     t->mcount = 0;
+     in_txn = 1;
+     owner_gen++;
++    sources[cur_source].ntxns++;
++}
++
++/* ------------------------------------------------------------------ */
++/* files                                                               */
++
++/* Reads an open file to its end; returns NULL if that fails. */
++static char *slurp(FILE *f, size_t *len_out) {
++    size_t cap = 1 << 16, len = 0;
++    char *buf = xrealloc(NULL, cap);
++    for (;;) {
++        size_t got = fread(buf + len, 1, cap - len, f);
++        len += got;
++        if (got == 0) break;
++        if (len == cap) {
++            cap *= 2;
++            buf = xrealloc(buf, cap);
++        }
++    }
++    if (ferror(f)) {
++        free(buf);
++        return NULL;
++    }
++    *len_out = len;
++    return buf;
++}
++
++/* Finds the entry of the file at `path`, reading the file if it has none yet.
++   Returns its index, or -1 if the file cannot be read. */
++static long source_open(const char *path) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return -1;
++    struct stat st;
++    if (fstat(fileno(f), &st) != 0) {
++        fclose(f);
++        return -1;
++    }
++    for (size_t i = 0; i < nsources; i++) {
++        if (sources[i].dev == st.st_dev && sources[i].ino == st.st_ino) {
++            fclose(f);
++            return (long)i;
++        }
++    }
++    size_t len = 0;
++    char *buf = slurp(f, &len);
++    fclose(f);
++    if (!buf) return -1;
++    if (nsources == cap_sources) {
++        cap_sources = cap_sources ? cap_sources * 2 : 8;
++        sources = xrealloc(sources, cap_sources * sizeof *sources);
++    }
++    Source *src = &sources[nsources];
++    src->dev = st.st_dev;
++    src->ino = st.st_ino;
++    src->display = NULL;
++    src->buf = buf;
++    src->len = len;
++    src->ntxns = 0;
++    src->active = 0;
++    return (long)nsources++;
++}
++
++/* Lexically normalizes a path: drops empty and `.` segments and every
++   NAME/.. pair; a leading `..` of a relative path stays. Returns a new string. */
++static char *path_normalize(const char *p) {
++    size_t n = strlen(p), o = 0, i = 0;
++    char *out = xrealloc(NULL, n + 2);
++    int absolute = n > 0 && p[0] == '/';
++    if (absolute) out[o++] = '/';
++    size_t root = o; /* where the first segment starts */
++    while (i < n) {
++        while (i < n && p[i] == '/') i++;
++        size_t st = i;
++        while (i < n && p[i] != '/') i++;
++        size_t sl = i - st;
++        if (sl == 0 || (sl == 1 && p[st] == '.')) continue;
++        if (sl == 2 && p[st] == '.' && p[st + 1] == '.') {
++            if (o > root) {
++                size_t ls = o; /* start of the last segment written */
++                while (ls > root && out[ls - 1] != '/') ls--;
++                if (!(o - ls == 2 && out[ls] == '.' && out[ls + 1] == '.')) {
++                    o = ls > root ? ls - 1 : root;
++                    continue;
++                }
++            } else if (absolute) {
++                continue; /* `/..` is `/` */
++            }
++        }
++        if (o > root) out[o++] = '/';
++        memcpy(out + o, p + st, sl);
++        o += sl;
++    }
++    out[o] = 0;
++    return out;
++}
++
++/* The path to open for a path relative to FILE's directory (or absolute). */
++static char *path_full(const char *rel) {
++    size_t n = strlen(rel);
++    size_t pre = rel[0] == '/' ? 0 : base_len;
++    char *out = xrealloc(NULL, pre + n + 1);
++    memcpy(out, base_dir, pre);
++    memcpy(out + pre, rel, n + 1);
++    return out;
++}
++
++static void read_source(size_t idx, const char *rel);
++
++/* `include PATH`; s[0 .. 7) is `include`. */
++static void parse_include(const char *s, size_t n, size_t lineno) {
++    while (n > 7 && s[n - 1] == ' ') n--;
++    size_t i = 7;
++    while (i < n && s[i] == ' ') i++;
++    if (i >= n) fail(lineno, "missing include path");
++    const char *path = s + i;
++    size_t plen = n - i;
++    if (memchr(path, 0, plen)) fail(lineno, "cannot read the included file");
++
++    /* a relative PATH is relative to the directory of the file being read */
++    size_t dlen = 0;
++    if (path[0] != '/') {
++        const char *slash = strrchr(cur_rel, '/');
++        if (slash) dlen = (size_t)(slash - cur_rel) + 1;
++    }
++    char *rel = xrealloc(NULL, dlen + plen + 1);
++    memcpy(rel, cur_rel, dlen);
++    memcpy(rel + dlen, path, plen);
++    rel[dlen + plen] = 0;
++    char *norm = path_normalize(rel);
++
++    /* The path is opened as written and, if that fails, in its normalized
++       form, so that `sub/../a.journal` names `a.journal` even without a `sub`. */
++    char *full = path_full(rel);
++    long idx = source_open(full);
++    if (idx < 0 && strcmp(norm, rel) != 0) {
++        free(full);
++        full = path_full(norm);
++        idx = source_open(full);
++        if (idx >= 0) {
++            free(rel);
++            rel = xrealloc(NULL, strlen(norm) + 1);
++            strcpy(rel, norm);
++        }
++    }
++    free(full);
++    if (idx < 0) fail(lineno, "cannot read the included file %s", norm);
++    Source *src = &sources[idx];
++    if (src->active) fail(lineno, "include cycle: %s is being read", norm);
++    if (!src->display)
++        src->display = norm;
++    else
++        free(norm);
++    read_source((size_t)idx, rel);
++    free(rel);
+ }
+ 
+ static void process_line(const char *s, size_t n, size_t lineno) {
+@@ -769,13 +950,24 @@ static void process_line(const char *s, size_t n, size_t lineno) {
+     finish_txn();
+     if (n >= 8 && memcmp(s, "currency", 8) == 0 && (n == 8 || s[8] == ' '))
+         parse_directive(s, n, lineno);
++    else if (n >= 7 && memcmp(s, "include", 7) == 0 && (n == 7 || s[7] == ' '))
++        parse_include(s, n, lineno);
+     else
+         parse_header(s, n, lineno);
+ }
+ 
+-static void validate(const char *buf, size_t len) {
++/* Reads one file from its first line to its last; `rel` is the path it was
++   reached under. A transaction never spans two files. */
++static void read_source(size_t idx, const char *rel) {
++    size_t saved_source = cur_source;
++    const char *saved_rel = cur_rel;
++    cur_source = idx;
++    cur_rel = rel;
++    sources[idx].active = 1;
++
++    const char *buf = sources[idx].buf; /* `sources` may move while this file is read */
++    size_t len = sources[idx].len;
+     size_t pos = 0, lineno = 0;
+-    memset(cur_dec, -1, sizeof cur_dec);
+     while (pos < len) {
+         const char *nl = memchr(buf + pos, '\n', len - pos);
+         size_t end = nl ? (size_t)(nl - buf) : len;
+@@ -786,6 +978,10 @@ static void validate(const char *buf, size_t len) {
+         pos = nl ? end + 1 : len;
+     }
+     finish_txn();
++
++    sources[idx].active = 0;
++    cur_source = saved_source;
++    cur_rel = saved_rel;
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -1091,30 +1287,6 @@ static void report_meta(const char *key) {
+ /* ------------------------------------------------------------------ */
+ /* main                                                                */
+ 
+-static char *read_file(const char *path, size_t *len_out) {
+-    FILE *f = fopen(path, "rb");
+-    if (!f) return NULL;
+-    size_t cap = 1 << 16, len = 0;
+-    char *buf = xrealloc(NULL, cap);
+-    for (;;) {
+-        size_t got = fread(buf + len, 1, cap - len, f);
+-        len += got;
+-        if (got == 0) break;
+-        if (len == cap) {
+-            cap *= 2;
+-            buf = xrealloc(buf, cap);
+-        }
+-    }
+-    if (ferror(f)) {
+-        fclose(f);
+-        free(buf);
+-        return NULL;
+-    }
+-    fclose(f);
+-    *len_out = len;
+-    return buf;
+-}
+-
+ /* Parses --depth's N: digits only, at least 1. Very large values saturate. */
+ static int parse_depth(const char *s, unsigned long *out) {
+     if (!*s) return 0;
+@@ -1129,7 +1301,7 @@ static int parse_depth(const char *s, unsigned long *out) {
+ }
+ 
+ int main(int argc, char **argv) {
+-    enum { CHECK, BALANCE, REGISTER, META } cmd;
++    enum { CHECK, BALANCE, REGISTER, META, FILES } cmd;
+     const char *file = NULL, *key = NULL;
+     int has_depth = 0;
+     unsigned long depth = 0;
+@@ -1144,13 +1316,16 @@ int main(int argc, char **argv) {
+         cmd = REGISTER;
+     } else if (strcmp(argv[1], "meta") == 0) {
+         cmd = META;
++    } else if (strcmp(argv[1], "files") == 0) {
++        cmd = FILES;
++        if (argc != 3) usage();
+     } else {
+         usage();
+         return 2;
+     }
+     if (argc < 3) usage();
+     file = argv[2];
+-    if (cmd != CHECK) {
++    if (cmd != CHECK && cmd != FILES) {
+         /* after FILE: options and positional arguments in any order */
+         filters = xrealloc(NULL, (size_t)argc * sizeof *filters);
+         for (int i = 3; i < argc; i++) {
+@@ -1177,15 +1352,20 @@ int main(int argc, char **argv) {
+         if (want_acct) want_len = strlen(want_acct);
+     }
+ 
+-    size_t len = 0;
+-    static char *buf; /* static: postings and accounts point into it until exit */
+-    buf = read_file(file, &len);
+-    if (!buf) {
++    if (source_open(file) != 0) {
+         fprintf(stderr, "error: cannot read %s\n", file);
+         return 2;
+     }
++    /* included paths are shown relative to FILE's directory, FILE as its bare name */
++    const char *slash = strrchr(file, '/');
++    const char *bare = slash ? slash + 1 : file;
++    base_dir = file;
++    base_len = (size_t)(bare - file);
++    sources[0].display = xrealloc(NULL, strlen(bare) + 1);
++    strcpy(sources[0].display, bare);
+ 
+-    validate(buf, len);
++    memset(cur_dec, -1, sizeof cur_dec);
++    read_source(0, bare);
+ 
+     select_init();
+     switch (cmd) {
+@@ -1201,6 +1381,10 @@ int main(int argc, char **argv) {
+     case META:
+         report_meta(key);
+         break;
++    case FILES:
++        for (size_t i = 0; i < nsources; i++)
++            printf("%s  %zu\n", sources[i].display, sources[i].ntxns);
++        break;
+     }
+     int rc = fflush(stdout) != 0 ? 2 : 0;
+     free(accts);
+@@ -1219,6 +1403,10 @@ int main(int argc, char **argv) {
+     free(post_meta);
+     free(txn_stamp);
+     free(post_stamp);
+-    free(buf);
++    for (size_t i = 0; i < nsources; i++) {
++        free(sources[i].display);
++        free(sources[i].buf);
++    }
++    free(sources);
+     return rc;
+ }
+diff --git a/tests/__pycache__/fuzz.cpython-312.pyc b/tests/__pycache__/fuzz.cpython-312.pyc
+new file mode 100644
+index 0000000..ee8afc3
+Binary files /dev/null and b/tests/__pycache__/fuzz.cpython-312.pyc differ
+diff --git a/tests/__pycache__/ref.cpython-312.pyc b/tests/__pycache__/ref.cpython-312.pyc
+new file mode 100644
+index 0000000..1219432
+Binary files /dev/null and b/tests/__pycache__/ref.cpython-312.pyc differ
+diff --git a/tests/cases/extra.json b/tests/cases/extra.json
+index cfdc68d..a1af169 100644
+--- a/tests/cases/extra.json
++++ b/tests/cases/extra.json
+@@ -5398,5 +5398,687 @@
+   "stdout": "japan  2\n",
+   "exit": 0,
+   "stderr_prefix": null
++ },
++ {
++  "name": "files-single",
++  "args": [
++   "files",
++   "j.txt"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": "2026-01-01 T\n  a  1.00 EUR\n  b\n2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "j.txt  2\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "files-empty",
++  "args": [
++   "files",
++   "j.txt"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": ""
++  },
++  "stdout": "j.txt  0\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "files-no-file",
++  "args": [
++   "files"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": ""
++  },
++  "stdout": "",
++  "exit": 2,
++  "stderr_prefix": "usage:"
++ },
++ {
++  "name": "files-extra-argument",
++  "args": [
++   "files",
++   "j.txt",
++   "x"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": ""
++  },
++  "stdout": "",
++  "exit": 2,
++  "stderr_prefix": "usage:"
++ },
++ {
++  "name": "files-option",
++  "args": [
++   "files",
++   "j.txt",
++   "--where",
++   "k"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": ""
++  },
++  "stdout": "",
++  "exit": 2,
++  "stderr_prefix": "usage:"
++ },
++ {
++  "name": "files-unreadable",
++  "args": [
++   "files",
++   "nope.txt"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": ""
++  },
++  "stdout": "",
++  "exit": 2,
++  "stderr_prefix": "error: cannot read "
++ },
++ {
++  "name": "files-needs-valid-file",
++  "args": [
++   "files",
++   "j.txt"
++  ],
++  "stdin": null,
++  "files": {
++   "j.txt": "garbage\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "files-file-in-subdir",
++  "args": [
++   "files",
++   "proj/main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "proj/main.journal": "include ../shared/rates.journal\ninclude ../proj/more.journal\ninclude more.journal\n2026-01-01 T\n  a  1 JPY\n  b\n",
++   "shared/rates.journal": "currency JPY 0\n",
++   "proj/more.journal": "2026-01-02 M\n  a  5 JPY\n  b\n"
++  },
++  "stdout": "main.journal  1\n../shared/rates.journal  0\n../proj/more.journal  2\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-balance-file-in-subdir",
++  "args": [
++   "balance",
++   "./proj/main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "proj/main.journal": "include ../shared/rates.journal\ninclude ../proj/more.journal\ninclude more.journal\n2026-01-01 T\n  a  1 JPY\n  b\n",
++   "shared/rates.journal": "currency JPY 0\n",
++   "proj/more.journal": "2026-01-02 M\n  a  5 JPY\n  b\n"
++  },
++  "stdout": "a  11 JPY\nb  -11 JPY\nTOTAL  0 JPY\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "files-nested-relative",
++  "args": [
++   "files",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include books/a.journal\n2026-01-01 T\n  a  1.00 EUR\n  b\n",
++   "books/a.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude sub/b.journal\n2026-01-01 T\n  a  1.00 EUR\n  b\ninclude ../c.journal\n",
++   "books/sub/b.journal": "include ../../c.journal\n",
++   "c.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "main.journal  1\nbooks/a.journal  2\nbooks/sub/b.journal  0\nc.journal  2\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "files-path-spellings",
++  "args": [
++   "files",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include   ./a.journal  \ninclude .//books///./b.journal\ninclude books/../books/x/../c d.journal\r\n",
++   "a.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n",
++   "books/b.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n",
++   "books/c d.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n",
++   "books/x/keep.journal": ""
++  },
++  "stdout": "main.journal  0\na.journal  1\nbooks/b.journal  1\nbooks/c d.journal  1\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-diamond-is-not-a-cycle",
++  "args": [
++   "files",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include a.journal\ninclude b.journal\n",
++   "a.journal": "include c.journal\n",
++   "b.journal": "include ./c.journal\n",
++   "c.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "main.journal  0\na.journal  0\nc.journal  2\nb.journal  0\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-twice-counts-twice",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include c.journal\ninclude c.journal\n2026-01-01 T\n  a  1.00 EUR\n  b\n",
++   "c.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "ok: 3 transactions\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-register-reading-order",
++  "args": [
++   "register",
++   "main.journal",
++   "a"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-03 First\n  a  1.00 EUR\n  b\ninclude in.journal\n2026-01-01 Last\n  a  3.00 EUR\n  b\n",
++   "in.journal": "2026-01-02 Middle\n  a  2.00 EUR\n  b\n"
++  },
++  "stdout": "2026-01-03 First | a | 1.00 EUR | 1.00 EUR\n2026-01-02 Middle | a | 2.00 EUR | 3.00 EUR\n2026-01-01 Last | a | 3.00 EUR | 6.00 EUR\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-currency-declared-in-included",
++  "args": [
++   "register",
++   "main.journal",
++   "a"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include r.journal\n2026-01-01 T\n  a  5 JPY\n  b\n",
++   "r.journal": "currency JPY 0\n"
++  },
++  "stdout": "2026-01-01 T | a | 5 JPY | 5 JPY\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-assertion-across-files",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude in.journal\n",
++   "in.journal": "2026-01-02 T\n  a  1.00 EUR = 2.00 EUR\n  b\n"
++  },
++  "stdout": "ok: 2 transactions\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-meta-across-files",
++  "args": [
++   "meta",
++   "main.journal",
++   "k"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  k: v\n  a  1.00 EUR\n  b\ninclude in.journal\n",
++   "in.journal": "2026-01-02 T\n  a  1.00 EUR\n    k: w\n  b\n"
++  },
++  "stdout": "v  2\nw  1\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "include-assertion-fails-in-included",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude in.journal\n",
++   "in.journal": "2026-01-02 T\n  a  1.00 EUR = 1.00 EUR\n  b\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: in.journal: line 2: "
++ },
++ {
++  "name": "include-currency-after-use-across-files",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 JPY\n  b\ninclude r.journal\n",
++   "r.journal": "currency JPY 0\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: r.journal: line 1: "
++ },
++ {
++  "name": "include-currency-declared-twice-by-reread",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include r.journal\n2026-01-01 T\n  a  1.00 EUR\n  b\ninclude r.journal\n",
++   "r.journal": "\ncurrency JPY 0\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: r.journal: line 2: "
++ },
++ {
++  "name": "include-shown-by-first-path",
++  "args": [
++   "check",
++   "proj/main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "proj/main.journal": "include ../proj/r.journal\ninclude r.journal\n",
++   "proj/r.journal": "currency XAU 3\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: ../proj/r.journal: line 1: "
++ },
++ {
++  "name": "include-shown-by-first-path-reversed",
++  "args": [
++   "check",
++   "proj/main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "proj/main.journal": "include r.journal\ninclude ../proj/r.journal\n",
++   "proj/r.journal": "currency XAU 3\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: r.journal: line 1: "
++ },
++ {
++  "name": "include-self",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude main.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 4: "
++ },
++ {
++  "name": "include-self-dot-slash",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include ./main.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "include-self-through-subdir",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include sub/../main.journal\n",
++   "sub/x": ""
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "include-self-in-included",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include a.journal\n",
++   "a.journal": "\ninclude a.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: a.journal: line 2: "
++ },
++ {
++  "name": "include-cycle-of-two",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include a.journal\n",
++   "a.journal": "include b.journal\n",
++   "b.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude ./a.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: b.journal: line 4: "
++ },
++ {
++  "name": "include-cycle-normalized-name",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include books/a.journal\n",
++   "books/a.journal": "include ../books/b.journal\n",
++   "books/b.journal": "include ../main.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: books/b.journal: line 1: "
++ },
++ {
++  "name": "include-missing",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude nope.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 4: "
++ },
++ {
++  "name": "include-missing-in-included",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include books/a.journal\n",
++   "books/a.journal": "include b.journal\n",
++   "b.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: books/a.journal: line 1: "
++ },
++ {
++  "name": "include-directory",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include books\n",
++   "books/a.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "include-no-path",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 4: "
++ },
++ {
++  "name": "include-only-spaces",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude    \n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 4: "
++ },
++ {
++  "name": "include-tab-is-a-header",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include\ta.journal\n",
++   "a.journal": ""
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "include-indented-is-a-posting",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n  include a.journal\n",
++   "a.journal": ""
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 4: "
++ },
++ {
++  "name": "include-ends-transaction",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\ninclude in.journal\n  b  -1.00 EUR\n",
++   "in.journal": ""
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "include-transaction-checked-before-include",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\ninclude nope.journal\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 1: "
++ },
++ {
++  "name": "include-posting-in-included-has-no-transaction",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude in.journal\n",
++   "in.journal": "\n  c  0.00 EUR\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: in.journal: line 2: "
++ },
++ {
++  "name": "include-posting-after-include-has-no-transaction",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\ninclude in.journal\n  c  0.00 EUR\n",
++   "in.journal": "2026-01-01 T\n  a  1.00 EUR\n  b"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 5: "
++ },
++ {
++  "name": "include-end-of-file-ends-transaction",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include in.journal\n  b  -1.00 EUR\n",
++   "in.journal": "# c\n2026-01-01 T\n  a  1.00 EUR\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: in.journal: line 2: "
++ },
++ {
++  "name": "include-lines-numbered-per-file",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "# 1\n# 2\ninclude in.journal\n# 4\nbogus\n",
++   "in.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: line 5: "
++ },
++ {
++  "name": "include-error-in-nested",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include books/a.journal\n",
++   "books/a.journal": "include x/../sub/b.journal\n",
++   "books/sub/b.journal": "\n\n\nbogus\n",
++   "books/x/keep": ""
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: books/sub/b.journal: line 4: "
++ },
++ {
++  "name": "include-pair-through-missing-directory",
++  "args": [
++   "check",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include sub/../x.journal\n",
++   "x.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\nbogus\n"
++  },
++  "stdout": "",
++  "exit": 1,
++  "stderr_prefix": "error: x.journal: line 4: "
++ },
++ {
++  "name": "include-crlf",
++  "args": [
++   "files",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include a.journal\r\n2026-01-01 T\r\n  a  1.00 EUR\r\n  b\r\n",
++   "a.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "main.journal  1\na.journal  1\n",
++  "exit": 0,
++  "stderr_prefix": null
++ },
++ {
++  "name": "readme-files-example",
++  "args": [
++   "files",
++   "main.journal"
++  ],
++  "stdin": null,
++  "files": {
++   "main.journal": "include rates.journal\n2026-06-01 Rent\n  expenses:rent  700.00 EUR\n  assets:bank\ninclude books/june.journal\n",
++   "rates.journal": "currency JPY 0",
++   "books/june.journal": "2026-01-01 T\n  a  1.00 EUR\n  b\n2026-01-01 T\n  a  1.00 EUR\n  b\n"
++  },
++  "stdout": "main.journal  1\nrates.journal  0\nbooks/june.journal  2\n",
++  "exit": 0,
++  "stderr_prefix": null
+  }
+ ]
+\ No newline at end of file
+diff --git a/tests/fuzz_include.py b/tests/fuzz_include.py
+new file mode 100644
+index 0000000..615a59f
+--- /dev/null
++++ b/tests/fuzz_include.py
+@@ -0,0 +1,214 @@
++#!/usr/bin/env python3
++"""Differential fuzz of `include` and `files`: build/tally vs tests/ref.py.
++
++usage: fuzz_include.py [N] [SEED] [BINARY]
++
++A generated journal is cut into pieces that are spread over several files and
++tied together with include directives, spelled in assorted ways.
++"""
++import os
++import posixpath
++import random
++import shutil
++import subprocess
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz  # noqa: E402
++import ref  # noqa: E402
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.abspath(os.environ.get("TALLY_BIN") or os.path.join(ROOT, "build", "tally"))
++
++DIRS = ["", "", "books", "books/2026", "shared", "a b", "x-y/z"]
++NAMES = ["a.journal", "b.journal", "rates.journal", "june.journal", "x", "inc luded.txt",
++         "é.journal", "main.journal", "c.j"]
++
++
++def spell(rng, target, holder_dir, extra_dirs):
++    """A random spelling of the path from holder_dir to target."""
++    rel = posixpath.relpath(target, holder_dir or ".")
++    r = rng.random()
++    if r < 0.6:
++        return rel
++    if r < 0.7:
++        return "./" + rel
++    if r < 0.8:
++        extra_dirs.add(posixpath.join(holder_dir, "zz"))
++        return "zz/../" + rel
++    if r < 0.85:
++        return rel.replace("/", "//") if "/" in rel else "././" + rel
++    if r < 0.9:
++        extra_dirs.add(posixpath.join(holder_dir, "zz/yy"))
++        return "zz/./yy/../../" + rel
++    if r < 0.95 and holder_dir:
++        # down and back up through the holder's own directory
++        return "../" + posixpath.basename(holder_dir) + "/" + rel
++    return rel
++
++
++def gen_case(rng):
++    text = fuzz.gen_meta(rng) if rng.random() < 0.5 else fuzz.gen(rng)
++    lines = text.split("\n")
++    trailing = lines and lines[-1] == ""
++    if trailing:
++        lines.pop()
++
++    nfiles = rng.randint(1, 5)
++    paths = []
++    while len(paths) < nfiles:
++        p = posixpath.join(rng.choice(DIRS), rng.choice(NAMES))
++        if p not in paths:
++            paths.append(p)
++    main = paths[0]
++
++    # cut points: mostly at headers and directives, sometimes anywhere
++    def cut(seq, k):
++        cand = [i for i, l in enumerate(seq) if i and l[:1] not in (" ", "", "#", ";")]
++        pts = set()
++        for _ in range(k):
++            if cand and rng.random() < 0.85:
++                pts.add(rng.choice(cand))
++            elif len(seq) > 1:
++                pts.add(rng.randrange(1, len(seq)))
++        out, last = [], 0
++        for q in sorted(pts):
++            out.append(seq[last:q])
++            last = q
++        out.append(seq[last:])
++        return out
++
++    extra_dirs = set()
++    content = {}
++    # a tree: every file but the first is included by an earlier one
++    pieces = cut(lines, nfiles - 1 + rng.randint(0, 3))
++    owner = [0] + [rng.randrange(i) for i in range(1, nfiles)]
++    # assign the pieces: walk the tree in reading order
++    bodies = {i: [] for i in range(nfiles)}
++    order = []  # (file index, piece) alternating with includes
++
++    children = {i: [j for j in range(nfiles) if j and owner[j] == i] for i in range(nfiles)}
++    pieces_iter = iter(pieces)
++
++    def take():
++        return next(pieces_iter, [])
++
++    def build(i):
++        body = bodies[i]
++        body += take()
++        for j in children[i]:
++            hd = posixpath.dirname(paths[i])
++            sp = " " * rng.randint(1, 3)
++            body.append("include" + sp + spell(rng, paths[j], hd, extra_dirs)
++                        + " " * rng.randint(0, 2))
++            build(j)
++            if rng.random() < 0.5:
++                body += take()
++        return body
++
++    build(0)
++    rest = [l for piece in pieces_iter for l in piece]
++    bodies[0] += rest
++
++    # oddities
++    r = rng.random()
++    victim = rng.randrange(nfiles)
++    hd = posixpath.dirname(paths[victim])
++    at = rng.randint(0, len(bodies[victim]))
++    if r < 0.06:
++        # a cycle: include a file that is being read
++        anc = victim
++        while rng.random() < 0.5 and anc:
++            anc = owner[anc]
++        bodies[victim].insert(at, "include " + spell(rng, paths[anc], hd, extra_dirs))
++    elif r < 0.12:
++        bodies[victim].insert(at, "include " + rng.choice(
++            ["missing.journal", "nodir/a.journal", "../nope", ".", "..", "/nonexistent/x.journal",
++             paths[victim] + "/", "books", "a\tb"]))
++    elif r < 0.16:
++        bodies[victim].insert(at, rng.choice(["include", "include ", "include   ", "includes x",
++                                              "include\tx", "Include x", " include x",
++                                              "  include x", "include:", "include;x"]))
++    elif r < 0.30:
++        # include some file again (maybe a cycle, maybe a second read)
++        other = rng.randrange(nfiles)
++        bodies[victim].insert(at, "include " + spell(rng, paths[other], hd, extra_dirs))
++
++    for i in range(nfiles):
++        t = "\n".join(bodies[i])
++        if bodies[i] and (trailing or rng.random() < 0.8):
++            t += "\n"
++        if rng.random() < 0.05:
++            t = t.replace("\n", "\r\n")
++        content[paths[i]] = t.encode("utf-8")
++
++    main_arg = main
++    if rng.random() < 0.15:
++        main_arg = "./" + main
++    r = rng.random()
++    if r < 0.3:
++        args = ["files", main_arg]
++        if rng.random() < 0.05:
++            args.append(rng.choice(["x", "--where", "-x"]))
++    elif r < 0.5:
++        args = ["check", main_arg]
++    else:
++        args = fuzz.gen_args(rng)
++        args = [main_arg if a == "j.txt" else a for a in args]
++    return content, args, extra_dirs
++
++
++def main():
++    n = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    global BIN
++    if len(sys.argv) > 3:
++        BIN = os.path.abspath(sys.argv[3])
++    rng = random.Random(seed)
++    stats = {}
++    bad = 0
++    with tempfile.TemporaryDirectory() as top:
++        for i in range(n):
++            content, args, extra_dirs = gen_case(rng)
++            d = os.path.join(top, "w")
++            shutil.rmtree(d, ignore_errors=True)
++            os.makedirs(d)
++            for e in extra_dirs:
++                os.makedirs(os.path.join(d, e), exist_ok=True)
++            for name, data in content.items():
++                os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
++                with open(os.path.join(d, name), "wb") as f:
++                    f.write(data)
++            want = ref.run(args, content)
++            p = subprocess.run([BIN] + args, cwd=d, capture_output=True)
++            out = p.stdout.decode("utf-8", "replace")
++            err = p.stderr.decode("utf-8", "replace")
++            ok = out == want[0] and p.returncode == want[1]
++            if want[2] is None:
++                ok = ok and err == ""
++            else:
++                ok = ok and err.startswith(want[2]) and err.endswith("\n")
++            kind = "-"
++            if want[2] and want[2].startswith("error: line"):
++                kind = "main"
++            elif want[2] and want[1] == 1:
++                kind = "included"
++            key = (args[0] if args else "-", want[1], kind, len(content) > 1)
++            stats[key] = stats.get(key, 0) + 1
++            if not ok:
++                bad += 1
++                if bad <= 5:
++                    print("MISMATCH seed=%d i=%d args=%r" % (seed, i, args))
++                    for name, data in content.items():
++                        print("--- %s\n%r" % (name, data))
++                    print("--- want %r" % (want,))
++                    print("--- got  %r" % ((out, p.returncode, err),))
++    for k in sorted(stats, key=str):
++        print(k, stats[k])
++    print("%d runs, %d mismatches" % (n, bad))
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/mkcases.py b/tests/mkcases.py
+index 177aad6..4ae7153 100644
+--- a/tests/mkcases.py
++++ b/tests/mkcases.py
+@@ -506,6 +506,157 @@ ok("readme-meta-example", META + ["trip"],
+    "2026-05-03 Ramen in Kyoto\n  trip: japan\n  expenses:food  12.00 EUR\n    paid-by: ana\n"
+    "  assets:cash\n", "japan  2\n")
+ 
++# include directives and the files command
++
++
++def multi(name, args, files, stdout="", exit=0, prefix=None):
++    cases.append(dict(name=name, args=args, stdin=None, files=files, stdout=stdout, exit=exit,
++                      stderr_prefix=prefix))
++
++
++def ierr(name, files, where, line, args=None):
++    """where: the shown path of the offending file, None for FILE itself."""
++    multi(name, args or ["check", "main.journal"], files, exit=1,
++          prefix="error: %sline %d: " % (where + ": " if where else "", line))
++
++
++TX = "2026-01-01 T\n  a  1.00 EUR\n  b\n"
++FILES = ["files", "main.journal"]
++multi("files-single", ["files", "j.txt"], {"j.txt": TX + TX}, "j.txt  2\n")
++multi("files-empty", ["files", "j.txt"], {"j.txt": ""}, "j.txt  0\n")
++usage("files-no-file", ["files"])
++usage("files-extra-argument", ["files", "j.txt", "x"])
++usage("files-option", ["files", "j.txt", "--where", "k"])
++usage("files-unreadable", ["files", "nope.txt"], prefix="error: cannot read ")
++err("files-needs-valid-file", "garbage\n", 1, args=["files", "j.txt"])
++multi("files-file-in-subdir", ["files", "proj/main.journal"],
++      {"proj/main.journal": "include ../shared/rates.journal\ninclude ../proj/more.journal\n"
++                            "include more.journal\n2026-01-01 T\n  a  1 JPY\n  b\n",
++       "shared/rates.journal": "currency JPY 0\n",
++       "proj/more.journal": "2026-01-02 M\n  a  5 JPY\n  b\n"},
++      "main.journal  1\n../shared/rates.journal  0\n../proj/more.journal  2\n")
++multi("include-balance-file-in-subdir", ["balance", "./proj/main.journal"],
++      {"proj/main.journal": "include ../shared/rates.journal\ninclude ../proj/more.journal\n"
++                            "include more.journal\n2026-01-01 T\n  a  1 JPY\n  b\n",
++       "shared/rates.journal": "currency JPY 0\n",
++       "proj/more.journal": "2026-01-02 M\n  a  5 JPY\n  b\n"},
++      "a  11 JPY\nb  -11 JPY\nTOTAL  0 JPY\n")
++multi("files-nested-relative", FILES,
++      {"main.journal": "include books/a.journal\n" + TX,
++       "books/a.journal": TX + "include sub/b.journal\n" + TX + "include ../c.journal\n",
++       "books/sub/b.journal": "include ../../c.journal\n",
++       "c.journal": TX},
++      "main.journal  1\nbooks/a.journal  2\nbooks/sub/b.journal  0\nc.journal  2\n")
++multi("files-path-spellings", FILES,
++      {"main.journal": "include   ./a.journal  \ninclude .//books///./b.journal\n"
++                       "include books/../books/x/../c d.journal\r\n",
++       "a.journal": TX, "books/b.journal": TX, "books/c d.journal": TX,
++       "books/x/keep.journal": ""},
++      "main.journal  0\na.journal  1\nbooks/b.journal  1\nbooks/c d.journal  1\n")
++multi("include-diamond-is-not-a-cycle", FILES,
++      {"main.journal": "include a.journal\ninclude b.journal\n",
++       "a.journal": "include c.journal\n", "b.journal": "include ./c.journal\n",
++       "c.journal": TX},
++      "main.journal  0\na.journal  0\nc.journal  2\nb.journal  0\n")
++multi("include-twice-counts-twice", ["check", "main.journal"],
++      {"main.journal": "include c.journal\ninclude c.journal\n" + TX, "c.journal": TX},
++      "ok: 3 transactions\n")
++multi("include-register-reading-order", ["register", "main.journal", "a"],
++      {"main.journal": "2026-01-03 First\n  a  1.00 EUR\n  b\ninclude in.journal\n"
++                       "2026-01-01 Last\n  a  3.00 EUR\n  b\n",
++       "in.journal": "2026-01-02 Middle\n  a  2.00 EUR\n  b\n"},
++      "2026-01-03 First | a | 1.00 EUR | 1.00 EUR\n2026-01-02 Middle | a | 2.00 EUR | 3.00 EUR\n"
++      "2026-01-01 Last | a | 3.00 EUR | 6.00 EUR\n")
++multi("include-currency-declared-in-included", ["register", "main.journal", "a"],
++      {"main.journal": "include r.journal\n2026-01-01 T\n  a  5 JPY\n  b\n",
++       "r.journal": "currency JPY 0\n"},
++      "2026-01-01 T | a | 5 JPY | 5 JPY\n")
++multi("include-assertion-across-files", ["check", "main.journal"],
++      {"main.journal": TX + "include in.journal\n",
++       "in.journal": "2026-01-02 T\n  a  1.00 EUR = 2.00 EUR\n  b\n"},
++      "ok: 2 transactions\n")
++multi("include-meta-across-files", ["meta", "main.journal", "k"],
++      {"main.journal": "2026-01-01 T\n  k: v\n  a  1.00 EUR\n  b\ninclude in.journal\n",
++       "in.journal": "2026-01-02 T\n  a  1.00 EUR\n    k: w\n  b\n"},
++      "v  2\nw  1\n")
++ierr("include-assertion-fails-in-included",
++     {"main.journal": TX + "include in.journal\n",
++      "in.journal": "2026-01-02 T\n  a  1.00 EUR = 1.00 EUR\n  b\n"}, "in.journal", 2)
++ierr("include-currency-after-use-across-files",
++     {"main.journal": "2026-01-01 T\n  a  1.00 JPY\n  b\ninclude r.journal\n",
++      "r.journal": "currency JPY 0\n"}, "r.journal", 1)
++ierr("include-currency-declared-twice-by-reread",
++     {"main.journal": "include r.journal\n" + TX + "include r.journal\n",
++      "r.journal": "\ncurrency JPY 0\n"}, "r.journal", 2)
++ierr("include-shown-by-first-path",
++     {"proj/main.journal": "include ../proj/r.journal\ninclude r.journal\n",
++      "proj/r.journal": "currency XAU 3\n"}, "../proj/r.journal", 1,
++     args=["check", "proj/main.journal"])
++ierr("include-shown-by-first-path-reversed",
++     {"proj/main.journal": "include r.journal\ninclude ../proj/r.journal\n",
++      "proj/r.journal": "currency XAU 3\n"}, "r.journal", 1,
++     args=["check", "proj/main.journal"])
++ierr("include-self", {"main.journal": TX + "include main.journal\n"}, None, 4)
++ierr("include-self-dot-slash", {"main.journal": "include ./main.journal\n"}, None, 1)
++ierr("include-self-through-subdir",
++     {"main.journal": "include sub/../main.journal\n", "sub/x": ""}, None, 1)
++ierr("include-self-in-included",
++     {"main.journal": "include a.journal\n", "a.journal": "\ninclude a.journal\n"},
++     "a.journal", 2)
++ierr("include-cycle-of-two",
++     {"main.journal": "include a.journal\n", "a.journal": "include b.journal\n",
++      "b.journal": TX + "include ./a.journal\n"}, "b.journal", 4)
++ierr("include-cycle-normalized-name",
++     {"main.journal": "include books/a.journal\n",
++      "books/a.journal": "include ../books/b.journal\n",
++      "books/b.journal": "include ../main.journal\n"}, "books/b.journal", 1)
++ierr("include-missing", {"main.journal": TX + "include nope.journal\n"}, None, 4)
++ierr("include-missing-in-included",
++     {"main.journal": "include books/a.journal\n", "books/a.journal": "include b.journal\n",
++      "b.journal": TX}, "books/a.journal", 1)
++ierr("include-directory", {"main.journal": "include books\n", "books/a.journal": TX}, None, 1)
++ierr("include-no-path", {"main.journal": TX + "include\n"}, None, 4)
++ierr("include-only-spaces", {"main.journal": TX + "include    \n"}, None, 4)
++ierr("include-tab-is-a-header", {"main.journal": "include\ta.journal\n", "a.journal": ""},
++     None, 1)
++ierr("include-indented-is-a-posting",
++     {"main.journal": TX + "  include a.journal\n", "a.journal": ""}, None, 4)
++ierr("include-ends-transaction",
++     {"main.journal": "2026-01-01 T\n  a  1.00 EUR\ninclude in.journal\n  b  -1.00 EUR\n",
++      "in.journal": ""}, None, 1)
++ierr("include-transaction-checked-before-include",
++     {"main.journal": "2026-01-01 T\n  a  1.00 EUR\ninclude nope.journal\n"}, None, 1)
++ierr("include-posting-in-included-has-no-transaction",
++     {"main.journal": TX + "include in.journal\n", "in.journal": "\n  c  0.00 EUR\n"},
++     "in.journal", 2)
++ierr("include-posting-after-include-has-no-transaction",
++     {"main.journal": TX + "include in.journal\n  c  0.00 EUR\n",
++      "in.journal": "2026-01-01 T\n  a  1.00 EUR\n  b"}, None, 5)
++ierr("include-end-of-file-ends-transaction",
++     {"main.journal": "include in.journal\n  b  -1.00 EUR\n",
++      "in.journal": "# c\n2026-01-01 T\n  a  1.00 EUR\n"}, "in.journal", 2)
++ierr("include-lines-numbered-per-file",
++     {"main.journal": "# 1\n# 2\ninclude in.journal\n# 4\nbogus\n", "in.journal": TX},
++     None, 5)
++ierr("include-error-in-nested",
++     {"main.journal": "include books/a.journal\n",
++      "books/a.journal": "include x/../sub/b.journal\n",
++      "books/sub/b.journal": "\n\n\nbogus\n", "books/x/keep": ""}, "books/sub/b.journal", 4)
++# a NAME/.. pair names the same file whether or not NAME exists
++ierr("include-pair-through-missing-directory",
++     {"main.journal": "include sub/../x.journal\n", "x.journal": TX + "bogus\n"},
++     "x.journal", 4)
++multi("include-crlf", FILES,
++      {"main.journal": "include a.journal\r\n" + TX.replace("\n", "\r\n"), "a.journal": TX},
++      "main.journal  1\na.journal  1\n")
++multi("readme-files-example", FILES,
++      {"main.journal": "include rates.journal\n2026-06-01 Rent\n  expenses:rent  700.00 EUR\n"
++                       "  assets:bank\ninclude books/june.journal\n",
++       "rates.journal": "currency JPY 0",
++       "books/june.journal": TX + TX},
++      "main.journal  1\nrates.journal  0\nbooks/june.journal  2\n")
++
++
+ out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cases", "extra.json")
+ with open(out, "w", encoding="utf-8") as f:
+     json.dump(cases, f, indent=1, ensure_ascii=False)
+diff --git a/tests/ref.py b/tests/ref.py
+index ce84fb7..88a7c70 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -3,6 +3,7 @@
+ 
+ run(args, files) -> (stdout, exit, stderr_prefix)
+ """
++import posixpath
+ import re
+ from fractions import Fraction
+ 
+@@ -22,6 +23,7 @@ class Err(Exception):
+         super().__init__(msg)
+         self.line = line
+         self.msg = msg
++        self.file = None  # the path shown for an included file
+ 
+ 
+ def round_half_even(fr):
+@@ -47,17 +49,34 @@ def parse_num(text, scale, line, signed=True):
+     return -v if m.group(1) else v
+ 
+ 
+-def validate(data):
+-    """data: bytes. Returns (txns, decs). txn = (date, desc, [postings]);
+-    a posting is a dict with acct, amt, code and meta (its transaction's metadata
+-    overlaid with its own)."""
++def shown_path(path):
++    """A path as errors and `files` show it: no `.` segments, no NAME/.. pairs."""
++    out = []
++    for seg in path.split("/"):
++        if seg in ("", "."):
++            continue
++        if seg == ".." and out and out[-1] != "..":
++            out.pop()
++        else:
++            out.append(seg)
++    return "/".join(out)
++
++
++def split_lines(data):
+     text = data.decode("utf-8", "surrogateescape")
+     lines = text.split("\n")
+     if lines and lines[-1] == "":
+         lines.pop()
+-        lines = [l[:-1] if l.endswith("\r") else l for l in lines]
+-    else:
+-        lines = [l[:-1] if l.endswith("\r") else l for l in lines[:-1]] + lines[-1:]
++        return [l[:-1] if l.endswith("\r") else l for l in lines]
++    return [l[:-1] if l.endswith("\r") else l for l in lines[:-1]] + lines[-1:]
++
++
++def validate(files, main):
++    """files: name -> bytes, names relative to the working directory; main: FILE.
++    Returns (txns, decs, counts). txn = (date, desc, [postings]); a posting is a dict
++    with acct, amt, code and meta (its transaction's metadata overlaid with its own).
++    counts: [shown path, transactions] per file in first-read order."""
++    base = posixpath.dirname(main)
+     decs = {}
+     used = set()
+     txns = []
+@@ -65,6 +84,8 @@ def validate(data):
+     roll = {}
+     total = {}
+     own = {}  # (account, code) -> sum of the postings to exactly that account
++    counts = {}  # key of a file on disk -> [shown path, transactions]
++    reading = []  # keys of the files being read
+ 
+     def dec(c):
+         return decs.get(c, 2)
+@@ -131,99 +152,138 @@ def validate(data):
+             p["meta"] = dict(tmeta, **p["own_meta"])
+         txns.append((date, desc, ps))
+ 
+-    for no, line in enumerate(lines, 1):
+-        stripped = line.lstrip(" ")
+-        if stripped == "":
+-            continue
+-        if stripped[0] in "#;":
+-            continue
+-        if line[0] == " ":
+-            if not line.startswith("  "):
+-                raise Err(no, "one space")
+-            if cur is None:
+-                raise Err(no, "no transaction")
+-            first = stripped.split(" ", 1)[0]
+-            if first.endswith(":"):
+-                key = first[:-1]
+-                value = stripped[len(first):].strip(" ")
+-                if not KEY_RE.match(key) or value == "":
+-                    raise Err(no, "bad metadata")
+-                where = cur[3][-1]["own_meta"] if cur[3] else cur[4]
+-                if key in where:
+-                    raise Err(no, "duplicate key")
+-                where[key] = value
++    def include(rel, no):
++        """rel: the included path, relative to the directory of FILE."""
++        key = posixpath.normpath(posixpath.join(base, rel))
++        if key not in files:
++            raise Err(no, "cannot read")
++        if key in reading:
++            raise Err(no, "cycle")
++        counts.setdefault(key, [shown_path(rel), 0])
++        read(key, rel)
++
++    def read(key, rel):
++        nonlocal cur
++        reading.append(key)
++        try:
++            scan(key, rel)
++            close()
++        except Err as e:
++            if e.file is None:
++                e.file = counts[key][0]
++            raise
++        reading.pop()
++
++    def scan(fid, rel):
++        nonlocal cur
++        lines = split_lines(files[fid])
++        for no, line in enumerate(lines, 1):
++            stripped = line.lstrip(" ")
++            if stripped == "":
+                 continue
+-            body = stripped.rstrip(" ")
+-            m = re.search(r" {2,}", body)
+-            if m:
+-                acct, rest = body[:m.start()], body[m.end():]
+-                words = [w for w in rest.split(" ") if w != ""]
+-            else:
+-                acct, words = body, []
+-            if not ACCT_RE.match(acct):
+-                raise Err(no, "bad account")
+-            p = {"acct": acct, "amt": None, "code": None, "w": None, "line": no,
+-                 "assign": False, "bal": None, "own_meta": {}}
+-            btxt = None
+-            if len(words) in (3, 5, 8) and words[-3] == "=":
+-                btxt, words = words[-2:], words[:-3]
+-            if words:
+-                if len(words) not in (2, 5):
+-                    raise Err(no, "bad shape")
+-                if not CODE_RE.match(words[1]):
+-                    raise Err(no, "bad code")
+-                c = words[1]
+-                a = parse_num(words[0], dec(c), no)
+-                p["amt"], p["code"], p["w"] = a, c, (c, a)
+-                if len(words) == 5:
+-                    if words[2] != "@" or not CODE_RE.match(words[4]) or words[4] == c:
+-                        raise Err(no, "bad price")
+-                    c2 = words[4]
+-                    pr = parse_num(words[3], 6, no, signed=False)
+-                    cost = round_half_even(
+-                        Fraction(a, 10 ** dec(c)) * Fraction(pr, 10 ** 6) * 10 ** dec(c2))
+-                    if abs(cost) > LIM:
+-                        raise Err(no, "amount too large")
+-                    p["w"] = (c2, cost)
+-                    used.add(c2)
+-                used.add(c)
+-            if btxt is not None:
+-                if not CODE_RE.match(btxt[1]):
+-                    raise Err(no, "bad code")
+-                p["bal"] = (btxt[1], parse_num(btxt[0], dec(btxt[1]), no))
+-                used.add(btxt[1])
+-                if p["amt"] is None:
+-                    p["assign"] = True
+-                    p["code"] = btxt[1]
+-            cur[3].append(p)
+-            continue
+-        close()
+-        if line == "currency" or line.startswith("currency "):
+-            words = [w for w in line.split(" ") if w != ""]
+-            if len(words) != 3 or not CODE_RE.match(words[1]) or \
+-                    not re.match(r"\A[0-6]\Z", words[2]):
+-                raise Err(no, "bad directive")
+-            if words[1] in decs or words[1] in used:
+-                raise Err(no, "bad declaration")
+-            decs[words[1]] = int(words[2])
+-            continue
+-        m = DATE_RE.match(line)
+-        if not m:
+-            raise Err(no, "bad date")
+-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+-        leap = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
+-        md = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+-        if y < 1 or not 1 <= mo <= 12 or not 1 <= d <= md[mo - 1]:
+-            raise Err(no, "bad date")
+-        rest = line[10:]
+-        if not rest.startswith(" "):
+-            raise Err(no, "bad header")
+-        desc = rest.strip(" ")
+-        if desc == "":
+-            raise Err(no, "no description")
+-        cur = (no, line[:10], desc, [], {})
+-    close()
+-    return txns, decs
++            if stripped[0] in "#;":
++                continue
++            if line[0] == " ":
++                if not line.startswith("  "):
++                    raise Err(no, "one space")
++                if cur is None:
++                    raise Err(no, "no transaction")
++                first = stripped.split(" ", 1)[0]
++                if first.endswith(":"):
++                    key = first[:-1]
++                    value = stripped[len(first):].strip(" ")
++                    if not KEY_RE.match(key) or value == "":
++                        raise Err(no, "bad metadata")
++                    where = cur[3][-1]["own_meta"] if cur[3] else cur[4]
++                    if key in where:
++                        raise Err(no, "duplicate key")
++                    where[key] = value
++                    continue
++                body = stripped.rstrip(" ")
++                m = re.search(r" {2,}", body)
++                if m:
++                    acct, rest = body[:m.start()], body[m.end():]
++                    words = [w for w in rest.split(" ") if w != ""]
++                else:
++                    acct, words = body, []
++                if not ACCT_RE.match(acct):
++                    raise Err(no, "bad account")
++                p = {"acct": acct, "amt": None, "code": None, "w": None, "line": no,
++                     "assign": False, "bal": None, "own_meta": {}}
++                btxt = None
++                if len(words) in (3, 5, 8) and words[-3] == "=":
++                    btxt, words = words[-2:], words[:-3]
++                if words:
++                    if len(words) not in (2, 5):
++                        raise Err(no, "bad shape")
++                    if not CODE_RE.match(words[1]):
++                        raise Err(no, "bad code")
++                    c = words[1]
++                    a = parse_num(words[0], dec(c), no)
++                    p["amt"], p["code"], p["w"] = a, c, (c, a)
++                    if len(words) == 5:
++                        if words[2] != "@" or not CODE_RE.match(words[4]) or words[4] == c:
++                            raise Err(no, "bad price")
++                        c2 = words[4]
++                        pr = parse_num(words[3], 6, no, signed=False)
++                        cost = round_half_even(
++                            Fraction(a, 10 ** dec(c)) * Fraction(pr, 10 ** 6) * 10 ** dec(c2))
++                        if abs(cost) > LIM:
++                            raise Err(no, "amount too large")
++                        p["w"] = (c2, cost)
++                        used.add(c2)
++                    used.add(c)
++                if btxt is not None:
++                    if not CODE_RE.match(btxt[1]):
++                        raise Err(no, "bad code")
++                    p["bal"] = (btxt[1], parse_num(btxt[0], dec(btxt[1]), no))
++                    used.add(btxt[1])
++                    if p["amt"] is None:
++                        p["assign"] = True
++                        p["code"] = btxt[1]
++                cur[3].append(p)
++                continue
++            close()
++            if line == "include" or line.startswith("include "):
++                target = line[7:].strip(" ")
++                if target == "":
++                    raise Err(no, "no path")
++                include(posixpath.join(posixpath.dirname(rel), target), no)
++                continue
++            if line == "currency" or line.startswith("currency "):
++                words = [w for w in line.split(" ") if w != ""]
++                if len(words) != 3 or not CODE_RE.match(words[1]) or \
++                        not re.match(r"\A[0-6]\Z", words[2]):
++                    raise Err(no, "bad directive")
++                if words[1] in decs or words[1] in used:
++                    raise Err(no, "bad declaration")
++                decs[words[1]] = int(words[2])
++                continue
++            m = DATE_RE.match(line)
++            if not m:
++                raise Err(no, "bad date")
++            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
++            leap = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
++            md = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
++            if y < 1 or not 1 <= mo <= 12 or not 1 <= d <= md[mo - 1]:
++                raise Err(no, "bad date")
++            rest = line[10:]
++            if not rest.startswith(" "):
++                raise Err(no, "bad header")
++            desc = rest.strip(" ")
++            if desc == "":
++                raise Err(no, "no description")
++            cur = (no, line[:10], desc, [], {})
++            counts[fid][1] += 1
++    main_key = posixpath.normpath(main)
++    counts[main_key] = [posixpath.basename(main), 0]
++    try:
++        read(main_key, posixpath.basename(main))
++    except Err as e:
++        if len(reading) == 1:
++            e.file = ""
++        raise
++    return txns, decs, list(counts.values())
+ 
+ 
+ def fmt(v, c, decs):
+@@ -250,11 +310,11 @@ def run(args, files):
+     depth = None
+     filters = []
+     pos = []
+-    if cmd not in ("check", "balance", "register", "meta"):
++    if cmd not in ("check", "balance", "register", "meta", "files"):
+         return USAGE
+     if len(rest) < 1:
+         return USAGE
+-    if cmd == "check":
++    if cmd in ("check", "files"):
+         if len(rest) != 1:
+             return USAGE
+     else:
+@@ -289,16 +349,20 @@ def run(args, files):
+     if len(pos) > 1 or (cmd == "register" and len(pos) != 1):
+         return USAGE
+     account = pos[0] if pos else None
+-    if rest[0] not in files:
++    files = {posixpath.normpath(k): v.encode("utf-8") if isinstance(v, str) else v
++             for k, v in files.items()}
++    if rest[0] == "" or rest[0].endswith("/") or posixpath.normpath(rest[0]) not in files:
+         return ("", 2, "error: cannot read ")
+-    data = files[rest[0]]
+-    if isinstance(data, str):
+-        data = data.encode("utf-8")
+     try:
+-        txns, decs = validate(data)
++        txns, decs, counts = validate(files, rest[0])
+     except Err as e:
++        if e.file:
++            return ("", 1, "error: %s: line %d: " % (e.file, e.line))
+         return ("", 1, "error: line %d: " % e.line)
+     out = []
++    if cmd == "files":
++        text = "".join("%s  %d\n" % (name, n) for name, n in counts)
++        return (text, 0, None)
+ 
+     def passes(p):
+         for fkey, op, value in filters:
+diff --git a/tests/run_cases.py b/tests/run_cases.py
+index 9614eb6..f98cbc2 100644
+--- a/tests/run_cases.py
++++ b/tests/run_cases.py
+@@ -14,6 +14,7 @@ BIN = os.path.abspath(os.environ.get("TALLY_BIN") or os.path.join(ROOT, "build",
+ def run_case(case):
+     with tempfile.TemporaryDirectory() as d:
+         for name, content in case.get("files", {}).items():
++            os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+             with open(os.path.join(d, name), "w", encoding="utf-8", newline="") as f:
+                 f.write(content)
+         stdin = case.get("stdin")

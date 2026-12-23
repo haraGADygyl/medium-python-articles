@@ -1,0 +1,951 @@
+ build/tally                           | Bin 0 -> 39816 bytes
+ src/main.c                            | 243 +++++++++++++++++++++++++++++-----
+ tests/__pycache__/ref.cpython-312.pyc | Bin 0 -> 28521 bytes
+ tests/big_include.py                  |  75 +++++++++++
+ tests/edge.py                         | 128 ++++++++++++++++++
+ tests/fuzz4.py                        | 175 ++++++++++++++++++++++++
+ tests/ref.py                          | 111 ++++++++++++++--
+ tests/ref_examples.py                 |   3 +-
+ tests/run_examples.py                 |   1 +
+ 9 files changed, 690 insertions(+), 46 deletions(-)
+
+diff --git a/build/tally b/build/tally
+new file mode 100755
+index 0000000..0d183ea
+Binary files /dev/null and b/build/tally differ
+diff --git a/src/main.c b/src/main.c
+index d847d10..347d57d 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,8 +1,12 @@
+ /* tally: validate a plain-text double-entry journal and report balances. */
++#define _POSIX_C_SOURCE 200809L /* stat(), to tell when two paths name the same file */
++#include <errno.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
+ 
+ typedef __int128 i128;
+ typedef unsigned __int128 u128;
+@@ -16,13 +20,35 @@ static void die_usage(void) {
+     fputs("usage: tally check FILE\n"
+           "       tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT]\n"
+           "       tally register FILE ACCOUNT [--where FILTER]...\n"
+-          "       tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n",
++          "       tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n"
++          "       tally files FILE\n",
+           stderr);
+     exit(2);
+ }
+ 
++/* ---------- files ---------- */
++
++typedef struct {
++    dev_t dev; /* dev and ino identify the file on disk */
++    ino_t ino;
++    char *display;  /* path shown in errors and by `files`: the one it was first read under */
++    char *buf;      /* contents; transactions point into it, so it is never freed */
++    size_t len;
++    long long ntxns; /* transactions read from it, over all the times it was read */
++    int active;      /* is it being read right now? */
++} File;
++
++static File *files;
++static int nfiles, cfiles;
++static int cur_file;           /* index of the file being read; 0 is FILE itself */
++static const char *cur_open;   /* path the file being read was opened under */
++static const char *cur_route;  /* its normalized path relative to the directory of FILE */
++
+ static void fail(size_t line, const char *msg) {
+-    fprintf(stderr, "error: line %zu: %s\n", line, msg);
++    if (cur_file > 0)
++        fprintf(stderr, "error: %s: line %zu: %s\n", files[cur_file].display, line, msg);
++    else
++        fprintf(stderr, "error: line %zu: %s\n", line, msg);
+     exit(1);
+ }
+ 
+@@ -526,6 +552,7 @@ static void do_header(const char *s, size_t n, size_t line) {
+     t->mcount = 0;
+     owner_stamp++;
+     in_txn = 1;
++    files[cur_file].ntxns++;
+ }
+ 
+ /* split s[0..n) into words separated by spaces; returns the count (capped at max+1) */
+@@ -731,6 +758,151 @@ static void do_meta(const char *s, size_t n, size_t indent, size_t wend, size_t
+         posts[nposts - 1].mcount++;
+ }
+ 
++/* ---------- include files ---------- */
++
++static char *read_file(const char *path, size_t *len) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return NULL;
++    size_t cap = 1 << 16, n = 0;
++    char *buf = xrealloc(NULL, cap);
++    for (;;) {
++        size_t r = fread(buf + n, 1, cap - n, f);
++        n += r;
++        if (r == 0) break;
++        if (n == cap) {
++            cap *= 2;
++            buf = xrealloc(buf, cap);
++        }
++    }
++    if (ferror(f)) {
++        fclose(f);
++        free(buf);
++        return NULL;
++    }
++    fclose(f);
++    *len = n;
++    return buf;
++}
++
++/*
++ * Normalize a path lexically: no empty or `.` segments, every `NAME/..` pair
++ * removed; a leading `..` stays (and is dropped right under the root).
++ */
++static char *normalize_path(const char *p, size_t n) {
++    char *out = xrealloc(NULL, n + 2);
++    size_t o = 0, i = 0;
++    int absolute = n > 0 && p[0] == '/';
++    size_t names = 0; /* segments in `out` that a `..` may remove */
++    if (absolute) out[o++] = '/';
++    size_t base = o;
++    while (i < n) {
++        while (i < n && p[i] == '/') i++;
++        size_t st = i;
++        while (i < n && p[i] != '/') i++;
++        size_t sl = i - st;
++        if (sl == 0) break;
++        if (sl == 1 && p[st] == '.') continue;
++        if (sl == 2 && p[st] == '.' && p[st + 1] == '.') {
++            if (names > 0) {
++                while (o > base && out[o - 1] != '/') o--;
++                if (o > base) o--;
++                names--;
++                continue;
++            }
++            if (absolute) continue;
++        } else {
++            names++;
++        }
++        if (o > base) out[o++] = '/';
++        memcpy(out + o, p + st, sl);
++        o += sl;
++    }
++    if (o == 0) out[o++] = '.';
++    out[o] = 0;
++    return out;
++}
++
++/* length of the directory part of a path, up to and including its last `/` */
++static size_t dir_len(const char *p) {
++    const char *slash = strrchr(p, '/');
++    return slash ? (size_t)(slash - p) + 1 : 0;
++}
++
++/* dir (dn bytes) followed by the path p (pn bytes), or p alone when it is absolute */
++static char *join_path(const char *dir, size_t dn, const char *p, size_t pn) {
++    if (pn > 0 && p[0] == '/') dn = 0;
++    char *out = xrealloc(NULL, dn + pn + 1);
++    memcpy(out, dir, dn);
++    memcpy(out + dn, p, pn);
++    out[dn + pn] = 0;
++    return out;
++}
++
++static int find_file(const struct stat *st) {
++    for (int i = 0; i < nfiles; i++)
++        if (files[i].dev == st->st_dev && files[i].ino == st->st_ino) return i;
++    return -1;
++}
++
++/* takes ownership of display and buf */
++static int add_file(const struct stat *st, char *display, char *buf, size_t len) {
++    if (nfiles == cfiles) {
++        cfiles = cfiles ? cfiles * 2 : 16;
++        files = xrealloc(files, (size_t)cfiles * sizeof *files);
++    }
++    File *f = &files[nfiles];
++    f->dev = st->st_dev;
++    f->ino = st->st_ino;
++    f->display = display;
++    f->buf = buf;
++    f->len = len;
++    f->ntxns = 0;
++    f->active = 0;
++    return nfiles++;
++}
++
++static void process_file(int fid, const char *open_path, const char *route);
++
++/* `include PATH`: s[0..n) starts with the word `include`, trailing spaces removed */
++static void do_include(const char *s, size_t n, size_t line) {
++    size_t i = 7;
++    while (i < n && s[i] == ' ') i++;
++    if (i == n) fail(line, "include needs a path");
++    const char *p = s + i;
++    size_t pn = n - i;
++    if (memchr(p, 0, pn)) fail(line, "cannot read the included file");
++
++    char *open_path = join_path(cur_open, dir_len(cur_open), p, pn);
++    char *joined = join_path(cur_route, dir_len(cur_route), p, pn);
++    char *route = normalize_path(joined, strlen(joined));
++    free(joined);
++
++    struct stat st;
++    if (stat(open_path, &st) != 0) {
++        if (errno != ENAMETOOLONG) fail(line, "cannot read the included file");
++        /* a long chain of includes piles up `NAME/..` pairs: drop them and try once more */
++        char *shorter = normalize_path(open_path, strlen(open_path));
++        free(open_path);
++        open_path = shorter;
++        if (stat(open_path, &st) != 0) fail(line, "cannot read the included file");
++    }
++    int fid = find_file(&st);
++    if (fid >= 0) {
++        if (files[fid].active) fail(line, "include cycle: the file is already being read");
++    } else {
++        size_t len = 0;
++        char *buf = read_file(open_path, &len);
++        if (!buf) fail(line, "cannot read the included file");
++        size_t rl = strlen(route);
++        char *display = xrealloc(NULL, rl + 1);
++        memcpy(display, route, rl + 1);
++        fid = add_file(&st, display, buf, len);
++    }
++    process_file(fid, open_path, route);
++    free(open_path);
++    free(route);
++}
++
+ static void process_line(const char *s, size_t n, size_t line) {
+     size_t i = 0;
+     while (i < n && s[i] == ' ') i++;
+@@ -752,11 +924,25 @@ static void process_line(const char *s, size_t n, size_t line) {
+         do_directive(s, n, line);
+         return;
+     }
++    if (n >= 7 && memcmp(s, "include", 7) == 0 && (n == 7 || s[7] == ' ')) {
++        do_include(s, n, line);
++        return;
++    }
+     do_header(s, n, line);
+ }
+ 
+-static void process_file(const char *buf, size_t len) {
++/* read file `fid`, opened as `open_path`, whose normalized path from FILE's directory is `route` */
++static void process_file(int fid, const char *open_path, const char *route) {
++    int saved_file = cur_file;
++    const char *saved_open = cur_open, *saved_route = cur_route;
++    const char *buf = files[fid].buf; /* `files` may move while this file is read */
++    size_t len = files[fid].len;
+     size_t pos = 0, line = 0;
++
++    cur_file = fid;
++    cur_open = open_path;
++    cur_route = route;
++    files[fid].active = 1;
+     while (pos < len) {
+         line++;
+         const char *nl = memchr(buf + pos, '\n', len - pos);
+@@ -772,7 +958,11 @@ static void process_file(const char *buf, size_t len) {
+         process_line(buf + pos, end - pos, line);
+         pos = next;
+     }
+-    finish_txn();
++    finish_txn(); /* a transaction never spans two files */
++    files[fid].active = 0;
++    cur_file = saved_file;
++    cur_open = saved_open;
++    cur_route = saved_route;
+ }
+ 
+ /* ---------- output ---------- */
+@@ -1086,39 +1276,15 @@ static void report_meta(const char *filter) {
+ 
+ /* ---------- main ---------- */
+ 
+-static char *read_file(const char *path, size_t *len) {
+-    FILE *f = fopen(path, "rb");
+-    if (!f) return NULL;
+-    size_t cap = 1 << 16, n = 0;
+-    char *buf = xrealloc(NULL, cap);
+-    for (;;) {
+-        size_t r = fread(buf + n, 1, cap - n, f);
+-        n += r;
+-        if (r == 0) break;
+-        if (n == cap) {
+-            cap *= 2;
+-            buf = xrealloc(buf, cap);
+-        }
+-    }
+-    if (ferror(f)) {
+-        fclose(f);
+-        free(buf);
+-        return NULL;
+-    }
+-    fclose(f);
+-    *len = n;
+-    return buf;
+-}
+-
+ int main(int argc, char **argv) {
+-    enum { CHECK, BALANCE, REGISTER, META } cmd;
++    enum { CHECK, BALANCE, REGISTER, META, FILES } cmd;
+     const char *file = NULL, *account = NULL;
+     int have_depth = 0;
+     unsigned long depth = 0;
+ 
+     if (argc < 2) die_usage();
+-    if (strcmp(argv[1], "check") == 0) {
+-        cmd = CHECK;
++    if (strcmp(argv[1], "check") == 0 || strcmp(argv[1], "files") == 0) {
++        cmd = argv[1][0] == 'c' ? CHECK : FILES;
+         if (argc != 3) die_usage();
+         file = argv[2];
+     } else if (strcmp(argv[1], "balance") == 0 || strcmp(argv[1], "register") == 0 ||
+@@ -1163,13 +1329,20 @@ int main(int argc, char **argv) {
+     }
+ 
+     size_t len = 0;
+-    char *buf = read_file(file, &len); /* transactions point into it */
++    struct stat st;
++    char *buf = stat(file, &st) == 0 ? read_file(file, &len) : NULL;
+     if (!buf) {
+         fprintf(stderr, "error: cannot read %s\n", file);
+         return 2;
+     }
+ 
+-    process_file(buf, len);
++    /* FILE is shown as its bare file name; included files, relative to its directory */
++    const char *base = file + dir_len(file);
++    size_t bl = strlen(base);
++    char *display = xrealloc(NULL, bl + 1);
++    memcpy(display, base, bl + 1);
++    add_file(&st, display, buf, len);
++    process_file(0, file, display);
+     resolve_filters();
+ 
+     switch (cmd) {
+@@ -1188,8 +1361,10 @@ int main(int argc, char **argv) {
+     case META:
+         report_meta(account);
+         break;
++    case FILES:
++        for (int i = 0; i < nfiles; i++) printf("%s  %lld\n", files[i].display, files[i].ntxns);
++        break;
+     }
+-    free(buf);
+     if (fflush(stdout) != 0) return 1;
+     return 0;
+ }
+diff --git a/tests/__pycache__/ref.cpython-312.pyc b/tests/__pycache__/ref.cpython-312.pyc
+new file mode 100644
+index 0000000..f47b500
+Binary files /dev/null and b/tests/__pycache__/ref.cpython-312.pyc differ
+diff --git a/tests/big_include.py b/tests/big_include.py
+new file mode 100644
+index 0000000..673d9ae
+--- /dev/null
++++ b/tests/big_include.py
+@@ -0,0 +1,75 @@
++#!/usr/bin/env python3
++"""Timing and depth checks for includes: one file included very many times, a long chain of
++nested files, a wide fan of files, and absolute paths. Usage: big_include.py"""
++import os
++import subprocess
++import sys
++import tempfile
++import time
++
++EXE = os.path.abspath("build/tally")
++ok = True
++
++
++def run(tmp, args, want_out=None, want_code=0, want_err=b"", last=None):
++    global ok
++    t0 = time.time()
++    p = subprocess.run([EXE] + args, cwd=tmp, capture_output=True)
++    dt = time.time() - t0
++    good = p.returncode == want_code and dt < 5 and p.stderr.startswith(want_err) and (want_err != b"" or p.stderr == b"")
++    if want_out is not None:
++        good = good and p.stdout == want_out
++    if last is not None:
++        good = good and p.stdout.endswith(last)
++    ok = ok and good
++    print("ok " if good else "BAD", args, p.returncode, p.stdout[-60:], p.stderr[:80], "%.2fs" % dt)
++
++
++with tempfile.TemporaryDirectory() as tmp:
++    def put(name, text):
++        full = os.path.join(tmp, name)
++        os.makedirs(os.path.dirname(full), exist_ok=True)
++        with open(full, "w") as f:
++            f.write(text)
++
++    # one small file included 200,000 times
++    put("many", "include d/one\n" * 200000)
++    put("d/one", "2026-01-01 x\n  k: v\n  a  1.00 EUR\n  b\n")
++    run(tmp, ["check", "many"], b"ok: 200000 transactions\n")
++    run(tmp, ["files", "many"], b"many  0\nd/one  200000\n")
++    run(tmp, ["balance", "many", "a"], b"a  200,000.00 EUR\nTOTAL  200,000.00 EUR\n")
++    run(tmp, ["meta", "many", "k"], b"v  400000\n")
++
++    # a chain of 6,000 files, each including the next, hopping between two directories (the path
++    # the files are opened under grows past PATH_MAX on the way)
++    depth = 6000
++
++    def chain(i):
++        return ("s/c%d" if i % 2 else "c%d") % i
++
++    for i in range(depth):
++        nxt = ("../c%d" if i % 2 else "s/c%d") % (i + 1) if i + 1 < depth else "/dev/null"
++        put(chain(i), "2026-01-01 t%d\n  a  1.00 EUR\n  b\ninclude %s\n2026-01-02 u\n  a  1.00 EUR\n  b\n" % (i, nxt))
++    run(tmp, ["check", "c0"], b"ok: %d transactions\n" % (2 * depth))
++    run(tmp, ["files", "c0"], last=b"\n%s  2\n/dev/null  0\n" % chain(depth - 1).encode())
++    # the last file of the chain closing it into a cycle
++    put(chain(depth - 1), "include ../c0\n")
++    run(tmp, ["check", "c0"], b"", 1, b"error: %s: line 1: " % chain(depth - 1).encode())
++
++    # a fan of 3,000 distinct files, each read twice
++    wide = 3000
++    for i in range(wide):
++        put("w/f%d" % i, "2026-01-01 t\n  a  1.00 EUR\n  b\n")
++    put("fan", "".join("include w/f%d\n" % i for i in range(wide)) * 2)
++    run(tmp, ["check", "fan"], b"ok: %d transactions\n" % (2 * wide))
++    run(tmp, ["files", "fan"], last=b"w/f%d  2\n" % (wide - 1))
++
++    # absolute paths: the file is found, and FILE reached through one is still a cycle
++    put("abs", "include %s\n" % os.path.join(tmp, "d", "one"))
++    run(tmp, ["check", "abs"], b"ok: 1 transaction\n")
++    run(tmp, ["files", "abs"], b"abs  0\n%s  1\n" % os.path.join(tmp, "d", "one").encode())
++    put("abs2", "\ninclude %s\n" % os.path.join(tmp, "abs2"))
++    run(tmp, ["check", "abs2"], b"", 1, b"error: line 2: ")
++    run(tmp, ["check", os.path.join(tmp, "many")], b"ok: 200000 transactions\n")
++
++sys.exit(0 if ok else 1)
+diff --git a/tests/edge.py b/tests/edge.py
+index 27e3c98..9c907e6 100644
+--- a/tests/edge.py
++++ b/tests/edge.py
+@@ -562,5 +562,133 @@ t("where usage before read", ["balance", "missing", "--where", "k="], None, code
+ t("meta missing file", ["meta", "missing", "trip"], None, code=2, err="error: cannot read ")
+ t("meta invalid file", ["meta", "j", "trip"], H + "  a  1 EUR\n", code=1, err=line(1))
+ 
++# ---- include files ----
++
++
++def tf(name, args, files, out="", code=0, err=None, cwd=""):
++    """files: path -> text, relative to a scratch directory; the command runs in its `cwd`."""
++    global fails, count
++    count += 1
++    with tempfile.TemporaryDirectory() as tmp:
++        for path, text in files.items():
++            full = os.path.join(tmp, path)
++            os.makedirs(os.path.dirname(full), exist_ok=True)
++            with open(full, "wb") as f:
++                f.write(text.encode() if isinstance(text, str) else text)
++        p = subprocess.run([EXE] + args, cwd=os.path.join(tmp, cwd), capture_output=True)
++    ok = p.returncode == code and p.stdout == out.encode()
++    ok = ok and (p.stderr.decode("utf-8", "replace").startswith(err) if err is not None else p.stderr == b"")
++    if not ok:
++        fails += 1
++        print(f"FAIL {name}: exit {p.returncode} want {code}\n  out {p.stdout!r}\n  want {out!r}\n"
++              f"  err {p.stderr!r} want prefix {err!r}")
++
++
++def inc(path, n):
++    return f"error: {path}: line {n}: "
++
++
++T1 = "2026-06-01 One\n  a  1.00 EUR\n  b\n"
++T2 = "2026-06-02 Two\n  a  2.00 EUR\n  b\n"
++tf("files alone", ["files", "m"], {"m": T1 + T2}, "m  2\n")
++tf("files empty", ["files", "m"], {"m": ""}, "m  0\n")
++tf("files extra arg", ["files", "m", "x"], {"m": T1}, code=2, err="usage:")
++tf("files no file", ["files"], {"m": T1}, code=2, err="usage:")
++tf("files option", ["files", "m", "--where", "k"], {"m": T1}, code=2, err="usage:")
++tf("files missing", ["files", "nope"], {"m": T1}, code=2, err="error: cannot read ")
++tf("files invalid journal", ["files", "m"], {"m": T1 + "  \n junk\n"}, code=1, err=line(5))
++tf("files bare name of FILE", ["files", "d/e/m.journal"], {"d/e/m.journal": T1 + "include ../x\n", "d/x": T2},
++   "m.journal  1\n../x  1\n")
++tf("files FILE with dots", ["files", "./d/../d/m"], {"d/m": "include x\n", "d/x": T2}, "m  0\nx  1\n")
++tf("include basic", ["check", "m"], {"m": T1 + "include x\n" + T2, "x": T2}, "ok: 3 transactions\n")
++tf("include spaces around path", ["files", "m"], {"m": "include    x y  \n", "x y": T1}, "m  0\nx y  1\n")
++tf("include path with spaces inside", ["files", "m"], {"m": "include d e/x  y\n", "d e/x  y": T1}, "m  0\nd e/x  y  1\n")
++tf("include no path", ["check", "m"], {"m": T1 + "include\n"}, code=1, err=line(4))
++tf("include only spaces", ["check", "m"], {"m": T1 + "include    \n"}, code=1, err=line(4))
++tf("include missing file", ["check", "m"], {"m": T1 + "\ninclude nope\n"}, code=1, err=line(5))
++tf("include a directory", ["check", "m"], {"m": "include d\n", "d/x": T1}, code=1, err=line(1))
++tf("include missing in included", ["check", "m"], {"m": "include d/x\n", "d/x": T1 + "include y\n", "y": T1},
++   code=1, err=inc("d/x", 4))
++tf("include tab is a header", ["check", "m"], {"m": "include\tx\n", "x": T1}, code=1, err=line(1))
++tf("includes is a header", ["check", "m"], {"m": "includes x\n", "x": T1}, code=1, err=line(1))
++tf("indented include is a posting", ["check", "m"], {"m": T1 + "  include x\n", "x": T1},
++   code=1, err=line(4))
++tf("include in a comment", ["check", "m"], {"m": "# include nope\n; include nope\n" + T1}, "ok: 1 transaction\n")
++tf("include is relative to its file", ["files", "m"],
++   {"m": "include d/a\n", "d/a": "include b\n" + T1, "d/b": T2 + T2, "b": "junk\n"}, "m  0\nd/a  1\nd/b  2\n")
++tf("include up from a sub directory", ["files", "m"],
++   {"m": "include d/a\n", "d/a": "include ../x\n", "x": T1}, "m  0\nd/a  0\nx  1\n")
++tf("include error path normalized", ["check", "m"],
++   {"m": "include ./d//a\n", "d/a": "include ./../d/../x\n", "x": T1 + "junk\n"}, code=1, err=inc("x", 4))
++tf("include leading dotdot stays", ["files", "m"], {"w/m": "include ../shared/./r\n", "shared/r": "currency JPY 0\n"},
++   "m  0\n../shared/r  0\n", cwd="w")
++tf("include leading dotdot error", ["check", "w/m"], {"w/m": "include ../shared/r\n", "shared/r": "currency JPY 9\n"},
++   code=1, err=inc("../shared/r", 1))
++tf("include two dotdots", ["files", "w/v/m"], {"w/v/m": "include ../../r\ninclude ../s\n", "r": T1, "w/s": T2},
++   "m  0\n../../r  1\n../s  1\n")
++tf("include self", ["check", "m"], {"m": T1 + "include m\n"}, code=1, err=line(4))
++tf("include self other spelling", ["check", "m"], {"m": T1 + "include d/.././m\n", "d/x": ""}, code=1, err=line(4))
++tf("include self from sub directory", ["check", "d/m"], {"d/m": "include ../d/m\n"}, code=1, err=line(1))
++tf("include indirect cycle", ["check", "m"], {"m": "include a\n", "a": T1 + "include d/b\n", "d/b": "\ninclude ../a\n"},
++   code=1, err=inc("d/b", 2))
++tf("include cycle back to FILE", ["check", "m"], {"m": "include a\n", "a": "include b\n", "b": "include ./m\n"},
++   code=1, err=inc("b", 1))
++tf("include twice", ["files", "m"], {"m": "include a\ninclude a\n" + T1 + "include ./a\n", "a": T1 + T2},
++   "m  1\na  6\n")
++tf("include twice check", ["check", "m"], {"m": "include a\ninclude a\n", "a": T1}, "ok: 2 transactions\n")
++tf("include twice balance", ["balance", "m", "a"], {"m": "include x\ninclude x\n", "x": T1 + T2},
++   "a  6.00 EUR\nTOTAL  6.00 EUR\n")
++tf("include diamond", ["files", "m"], {"m": "include a\ninclude b\n", "a": "include c\n", "b": T1 + "include c\n", "c": T2},
++   "m  0\na  0\nc  2\nb  1\n")
++tf("include after its includer finished", ["files", "m"], {"m": "include a\ninclude b\n", "a": "include b\n", "b": T1},
++   "m  0\na  0\nb  2\n")
++tf("include first path wins", ["files", "d/m"], {"d/m": "include ../d/a\ninclude a\n", "d/a": T1}, "m  0\n../d/a  2\n")
++ONCE = "\n2026-01-01 x\n  a  1.00 EUR = 1.00 EUR\n  b\n"  # its assertion fails the second time it is read
++tf("include first path wins in errors", ["check", "d/m"], {"d/m": "include a\ninclude ../d/a\n", "d/a": ONCE},
++   code=1, err=inc("a", 3))
++tf("include first path wins in errors 2", ["check", "d/m"], {"d/m": "include ../d/a\ninclude a\n", "d/a": ONCE},
++   code=1, err=inc("../d/a", 3))
++tf("include first path wins for nested", ["check", "d/m"],
++   {"d/m": "include e/a\ninclude ../d/e/a\n", "d/e/a": "include ../b\n", "d/b": ONCE}, code=1, err=inc("b", 3))
++tf("include currency declared twice by two reads", ["check", "m"], {"m": "include r\ninclude r\n", "r": "currency JPY 0\n"},
++   code=1, err=inc("r", 1))
++tf("include currency declared in included", ["balance", "m"],
++   {"m": "include r\n2026-01-01 x\n  a  5 JPY\n  b\n", "r": "currency JPY 0\n"}, "a  5 JPY\nb  -5 JPY\nTOTAL  0 JPY\n")
++tf("include currency used before declared", ["check", "m"],
++   {"m": "2026-01-01 x\n  a  5.00 JPY\n  b\ninclude r\n", "r": "\ncurrency JPY 0\n"}, code=1, err=inc("r", 2))
++tf("include currency used in included first", ["check", "m"],
++   {"m": "include t\ncurrency JPY 0\n", "t": "2026-01-01 x\n  a  5.00 JPY\n  b\n"}, code=1, err=line(2))
++tf("include decimals apply in included", ["check", "m"],
++   {"m": "currency JPY 0\ninclude t\n", "t": "2026-01-01 x\n  a  5.00 JPY\n  b\n"}, code=1, err=inc("t", 2))
++tf("include ends the transaction", ["check", "m"], {"m": "2026-01-01 x\n  a  1.00 EUR\ninclude t\n", "t": "  b\n"},
++   code=1, err=line(1))
++tf("include does not continue a transaction", ["check", "m"], {"m": T1 + "include t\n", "t": "  b  0.00 EUR\n"},
++   code=1, err=inc("t", 1))
++tf("included file ends its transaction", ["check", "m"], {"m": "include t\n  b\n", "t": "\n2026-01-01 x\n  a  1.00 EUR\n"},
++   code=1, err=inc("t", 2))
++tf("no posting after include", ["check", "m"], {"m": "include t\n  b  0.00 EUR\n", "t": T1}, code=1, err=line(2))
++tf("no metadata after include", ["check", "m"], {"m": "include t\n  k: v\n", "t": T1}, code=1, err=line(2))
++tf("transaction error before bad include", ["check", "m"], {"m": "2026-01-01 x\n  a  1.00 EUR\ninclude\n"},
++   code=1, err=line(1))
++tf("include unbalanced in included", ["check", "m"], {"m": T1 + "include d/t\n", "d/t": T1 + "2026-01-01 x\n  a  1.00 EUR\n  b  1.00 EUR\n"},
++   code=1, err=inc("d/t", 4))
++tf("include assertion across files", ["check", "m"], {"m": T1 + "include t\n", "t": "2026-01-01 x\n  a  1.00 EUR = 2.00 EUR\n  b\n"},
++   "ok: 2 transactions\n")
++tf("include assertion fails in included", ["check", "m"], {"m": T1 + "include t\n", "t": "2026-01-01 x\n  a  1.00 EUR = 3.00 EUR\n  b\n"},
++   code=1, err=inc("t", 2))
++tf("include assertion fails on second read", ["check", "m"],
++   {"m": "include t\ninclude t\n", "t": "2026-01-01 x\n  a  1.00 EUR = 1.00 EUR\n  b\n"}, code=1, err=inc("t", 2))
++tf("include crlf", ["files", "m"], {"m": "include t\r\n" + T1, "t": "2026-01-01 x\r\n  a  1.00 EUR\r\n  b\r\n"}, "m  1\nt  1\n")
++tf("include crlf line numbers", ["check", "m"], {"m": "\r\ninclude t\r\n", "t": "\r\n\r\njunk\r\n"}, code=1, err=inc("t", 3))
++tf("include no final newline", ["files", "m"], {"m": "include t", "t": T1.rstrip("\n")}, "m  0\nt  1\n")
++tf("include register order", ["register", "m", "a"], {"m": T1 + "include t\n" + T1, "t": T2},
++   "2026-06-01 One | a | 1.00 EUR | 1.00 EUR\n2026-06-02 Two | a | 2.00 EUR | 3.00 EUR\n"
++   "2026-06-01 One | a | 1.00 EUR | 4.00 EUR\n")
++tf("include metadata", ["meta", "m", "k"], {"m": "include t\ninclude t\n", "t": "2026-01-01 x\n  k: v\n  a  1.00 EUR\n  b\n"},
++   "v  4\n")
++tf("include error line after include", ["check", "m"], {"m": "include t\n\njunk\n", "t": T1 + T2}, code=1, err=line(3))
++tf("include missing through missing directory", ["check", "m"], {"m": "include nodir/../t\n", "t": T1}, code=1, err=line(1))
++tf("include through a file", ["check", "m"], {"m": "include t/../t\n", "t": T1}, code=1, err=line(1))
++
+ print(f"{count - fails}/{count} edge cases passed")
+ sys.exit(1 if fails else 0)
+diff --git a/tests/fuzz4.py b/tests/fuzz4.py
+new file mode 100644
+index 0000000..a4fdd07
+--- /dev/null
++++ b/tests/fuzz4.py
+@@ -0,0 +1,175 @@
++#!/usr/bin/env python3
++"""Differential fuzzer for include directives and the files command: build/tally vs tests/ref.py.
++
++Builds small trees of journals that include one another through plain, decorated and broken
++paths, with a share of cycles and of errors placed in any file.  Usage: fuzz4.py [N] [SEED]
++"""
++import os
++import posixpath
++import random
++import shutil
++import subprocess
++import sys
++import tempfile
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import ref  # noqa: E402
++
++EXE = os.path.abspath("build/tally")
++
++# directories, relative to the working directory `w` (whose parent is the root of the model)
++DIRS = ["", "", "sub", "sub/deep", "books", "../shared", "x y"]
++NAMES = ["a.journal", "b.journal", "c.j", "d", "rates.journal", "é.journal", "x y.txt", "include", "..j"]
++ACCTS = ["a", "a:b", "b", "assets:bank", "expenses:food"]
++CODES = ["EUR", "USD", "JPY"]
++BAD_LINES = ["2026-02-30 bad date", "  orphan  1.00 EUR", "  k: v", "currency EUR 9", "junk", " include a.journal",
++             "2026-01-01 one posting\n  a  1.00 EUR", "2026-01-01 unbalanced\n  a  1.00 EUR\n  b  2.00 EUR",
++             "currency EUR 2\ncurrency EUR 2", "2026-01-01 x\n  a  1.001 EUR\n  b"]
++BAD_INCLUDES = ["include", "include   ", "include nothere.journal", "include sub", "include .", "include ..",
++                "include\ta.journal", "includes a.journal", "include /nonexistent/zz.journal", "include sub/",
++                "include nodir/../a.journal", "include a.journal/", "include a.journal/.", "include a.journal/../b.journal",
++                "include ./", "include \ta.journal", "Include a.journal", "include \"a.journal\"", "include a.journal b.journal"]
++
++
++def relpath(target, start):
++    return posixpath.relpath("/r/w/" + target, "/r/w/" + start if start else "/r/w")
++
++
++def decorate(r, path):
++    """spell the same path another way (every directory it passes through exists)"""
++    k = r.random()
++    if k < 0.55:
++        return path
++    if k < 0.7:
++        return "./" + path
++    if k < 0.8:
++        return path.replace("/", "//", 1) if "/" in path else "././" + path
++    if k < 0.9:
++        return "sub/../" + path  # `sub` may not exist from here: then the include is unreadable
++    return "../w/" + path if not path.startswith("..") else path
++
++
++def gen(r):
++    nfiles = r.choice([1, 2, 2, 3, 3, 4, 5, 6])
++    paths = []
++    while len(paths) < nfiles:
++        d = r.choice(DIRS)
++        p = (d + "/" if d else "") + r.choice(NAMES)
++        if p not in paths and not any(q.startswith(p + "/") or p.startswith(q + "/") for q in paths):
++            paths.append(p)
++    clean = r.random() < 0.6
++
++    def rare(p):
++        return (not clean) and r.random() < p
++
++    decl = {}
++    declared_in = r.randrange(nfiles) if r.random() < 0.4 else -1
++    files = {}
++    for i, p in enumerate(paths):
++        d = posixpath.dirname(p)
++        lines = []
++        if i == declared_in:
++            c = r.choice(CODES)
++            lines.append(f"currency {c} {r.choice([0, 2, 3])}")
++        for _ in range(r.choice([0, 1, 1, 2, 3, 4])):
++            k = r.random()
++            if k < 0.5:
++                cur = r.choice(CODES)
++                v = r.randrange(1, 500)
++                lines.append(f"2026-01-{r.randrange(1, 29):02d} T {p}")
++                if r.random() < 0.2:
++                    lines.append("  src: " + r.choice(["x", "y"]))
++                lines.append(f"  {r.choice(ACCTS)}  {v} {cur}")
++                if r.random() < 0.3:
++                    lines.append(f"  {r.choice(ACCTS)}  -{v} {cur}")
++                elif rare(0.1):
++                    pass  # falls one posting short, or is cut by whatever follows
++                else:
++                    lines.append(f"  {r.choice(ACCTS)}")
++            elif k < 0.9:
++                # mostly forward edges, so that most trees have no cycle
++                if i + 1 < nfiles and r.random() < 0.9:
++                    j = r.randrange(i + 1, nfiles)
++                else:
++                    j = r.randrange(nfiles)
++                    if j <= i and not rare(0.5) and r.random() < 0.8:
++                        continue
++                path = decorate(r, relpath(paths[j], d))
++                lines.append("include" + " " * r.choice([1, 1, 1, 3]) + path + " " * r.choice([0, 0, 2]))
++                if rare(0.1):
++                    lines.append("  a  1.00 EUR")  # a posting cannot follow an include
++            elif k < 0.95:
++                lines.append(r.choice(["", "# c", "; include nothere", "   "]))
++            elif rare(0.5):
++                lines.append(r.choice(BAD_LINES) if r.random() < 0.5 else r.choice(BAD_INCLUDES))
++            elif r.random() < 0.3:
++                lines.append(f"currency {r.choice(CODES)} {r.choice([0, 2, 3])}")
++        eol = r.choice(["\n", "\n", "\n", "\r\n"])
++        text = eol.join(lines)
++        if lines and r.random() < 0.85:
++            text += eol
++        files[p] = text.encode("utf-8")
++    main = paths[0]
++    if r.random() < 0.15:
++        main = decorate(r, main)
++    cmd = r.choice(["check", "files", "files", "files", "balance", "register", "meta"])
++    args = [cmd, main]
++    if cmd == "register":
++        args.append(r.choice(ACCTS + ["a", "a"]))
++    elif cmd == "meta":
++        args.append("src")
++    elif cmd == "balance" and r.random() < 0.5:
++        args += ["--depth", "1"]
++    if r.random() < 0.02:
++        args.append("extra")
++    return files, args
++
++
++def main():
++    n = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    r = random.Random(seed)
++    stats = {}
++    with tempfile.TemporaryDirectory() as tmp:
++        for i in range(n):
++            files, args = gen(r)
++            root = os.path.join(tmp, "r%d" % i)
++            cwd = os.path.join(root, "w")
++            os.makedirs(cwd)
++            for name, data in files.items():
++                path = os.path.normpath(os.path.join(cwd, name))
++                os.makedirs(os.path.dirname(path), exist_ok=True)
++                with open(path, "wb") as f:
++                    f.write(data)
++            want_out, want_code, kind = ref.run(args, files, cwd=(b"w",))
++            p = subprocess.run([EXE] + args, cwd=cwd, capture_output=True)
++            ok = p.stdout == want_out and p.returncode == want_code
++            if kind == "usage":
++                ok = ok and p.stderr.startswith(b"usage:")
++            elif kind == "cannot read":
++                ok = ok and p.stderr.startswith(b"error: cannot read ")
++            elif kind:
++                where = kind[2] + b": " if len(kind) > 2 else b""
++                ok = ok and p.stderr.startswith(b"error: %sline %d: " % (where, kind[1])) and p.stderr.count(b"\n") == 1
++            else:
++                ok = ok and p.stderr == b""
++            key = "ok-" + args[0] if kind is None else (kind if isinstance(kind, str) else
++                                                       "line-error" + ("-included" if len(kind) > 2 else ""))
++            stats[key] = stats.get(key, 0) + 1
++            if not ok:
++                print("MISMATCH iteration", i, "args", args)
++                for name, data in files.items():
++                    print("--- file", name, "---")
++                    print(data.decode())
++                print("--- want ---", want_code, kind)
++                print(want_out.decode())
++                print("--- got ---", p.returncode)
++                print(p.stdout.decode())
++                print(p.stderr)
++                sys.exit(1)
++            shutil.rmtree(root)
++    print("all", n, "agree;", stats)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/ref.py b/tests/ref.py
+index 5789501..61ac9aa 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -2,8 +2,13 @@
+ """Independent Python model of tally, used for differential testing.
+ 
+ run(args, files) -> (stdout_bytes, exit_code, stderr_kind)
+-stderr_kind is None, 'usage', 'cannot read', or ('line', N).
++stderr_kind is None, 'usage', 'cannot read', ('line', N) for an error in FILE itself, or
++('line', N, PATH) for an error in an included file shown as PATH (bytes).
++
++`files` maps paths to contents; the paths are relative to the working directory, which is the
++directory `cwd` (a tuple of names) below the root of the modelled file system.
+ """
++import posixpath
+ import re
+ from fractions import Fraction
+ 
+@@ -74,8 +79,57 @@ def valid_date(d):
+     return dd <= days
+ 
+ 
++class VFS:
++    """A model of the file system: regular files and the directories that hold them."""
++
++    def __init__(self, files, cwd):
++        self.cwd = tuple(cwd)
++        self.files = {}
++        self.dirs = {()}
++        for i in range(len(self.cwd)):
++            self.dirs.add(self.cwd[:i + 1])
++        for name, data in files.items():
++            if isinstance(name, str):
++                name = name.encode('utf-8', 'surrogateescape')
++            parts = self.cwd
++            for seg in name.split(b'/'):
++                parts = parts[:-1] if seg == b'..' else parts + (seg,)
++            for i in range(len(parts)):
++                self.dirs.add(parts[:i])
++            self.files[parts] = data
++
++    def resolve(self, base, path):
++        """the file `path` names, seen from directory `base`; None if it cannot be read"""
++        if path.startswith(b'/') or b'\0' in path or path == b'':
++            return None
++        cur = tuple(base)
++        for seg in path.split(b'/'):
++            if cur not in self.dirs:
++                return None
++            if seg in (b'', b'.'):
++                continue
++            if seg == b'..':
++                if not cur:
++                    return None
++                cur = cur[:-1]
++            else:
++                if len(seg) > 255:
++                    return None
++                cur = cur + (seg,)
++        if path.endswith(b'/') or cur not in self.files:
++            return None
++        return cur
++
++
+ class Journal:
+-    def __init__(self):
++    def __init__(self, vfs=None):
++        self.vfs = vfs
++        self.stack = []         # files being read, outermost first
++        self.route = None       # normalized path of the file being read, from FILE's directory
++        self.where = None       # how errors name the file being read (None: FILE itself)
++        self.shown = {}         # file -> path it was first read under
++        self.order = []         # files in the order they were first read
++        self.count = {}         # file -> transactions read from it
+         self.decl = {}
+         self.used = set()
+         self.txns = []          # completed: (date, desc, [(account, amount, code)])
+@@ -157,6 +211,35 @@ class Journal:
+             m.update(p['meta'])
+             out.append((acct, amt, code, m))
+         self.txns.append((date, desc, out))
++        if self.stack:
++            self.count[self.stack[-1]] += 1
++
++    def read(self, target, route):
++        saved = self.route, self.where
++        first = not self.stack
++        self.stack.append(target)
++        if target not in self.shown:
++            self.shown[target] = route
++            self.order.append(target)
++            self.count[target] = 0
++        self.route = route
++        self.where = None if first else self.shown[target]
++        for i, line in enumerate(split_lines(self.vfs.files[target]), 1):
++            self.feed(i, line)
++        self.close()
++        self.stack.pop()
++        self.route, self.where = saved
++
++    def include(self, n, line):
++        path = line[len(b'include'):].strip(b' ')
++        if not path:
++            raise LineError(n, 'empty include path')
++        target = self.vfs.resolve(self.stack[-1][:-1], path)
++        if target is None:
++            raise LineError(n, 'cannot read include')
++        if target in self.stack:
++            raise LineError(n, 'include cycle')
++        self.read(target, posixpath.normpath(posixpath.join(posixpath.dirname(self.route), path)))
+ 
+     def feed(self, n, line):
+         stripped = line.lstrip(b' ')
+@@ -184,6 +267,9 @@ class Journal:
+                 raise LineError(n, 'bad declaration')
+             self.decl[code] = int(d)
+             return
++        if line == b'include' or line.startswith(b'include '):
++            self.include(n, line)
++            return
+         date = line[:10]
+         if not valid_date(date):
+             raise LineError(n, 'bad date')
+@@ -312,7 +398,7 @@ def parse_args(args):
+     if not args:
+         raise Usage()
+     cmd = args[0]
+-    if cmd == 'check':
++    if cmd in ('check', 'files'):
+         if len(args) != 2:
+             raise Usage()
+         return cmd, args[1], None, None, [], None
+@@ -367,21 +453,21 @@ def passes(meta, filters):
+     return True
+ 
+ 
+-def run(args, files):
++def run(args, files, cwd=()):
+     try:
+         cmd, fname, acct, depth, filters, key = parse_args(args)
+     except Usage:
+         return b'', 2, 'usage'
+-    if fname not in files:
++    vfs = VFS(files, cwd)
++    fname = fname.encode('utf-8', 'surrogateescape')
++    main = vfs.resolve(vfs.cwd, fname)
++    if main is None:
+         return b'', 2, 'cannot read'
+-    j = Journal()
++    j = Journal(vfs)
+     try:
+-        lines = split_lines(files[fname])
+-        for i, line in enumerate(lines, 1):
+-            j.feed(i, line)
+-        j.close()
++        j.read(main, posixpath.basename(fname))
+     except LineError as e:
+-        return b'', 1, ('line', e.line)
++        return b'', 1, (('line', e.line) if j.where is None else ('line', e.line, j.where))
+     out = []
+     flt = acct.encode('utf-8', 'surrogateescape') if acct is not None else None
+     selected = [(date, desc, a, amt, code, m) for date, desc, posts in j.txns
+@@ -389,6 +475,9 @@ def run(args, files):
+     if cmd == 'check':
+         n = len(j.txns)
+         out.append(b'ok: %d transaction%s' % (n, b'' if n == 1 else b's'))
++    elif cmd == 'files':
++        for f in j.order:
++            out.append(j.shown[f] + b'  %d' % j.count[f])
+     elif cmd == 'balance':
+         rows = {}
+         for _, _, a, amt, code, _ in selected:
+diff --git a/tests/ref_examples.py b/tests/ref_examples.py
+index aa02555..12d7002 100644
+--- a/tests/ref_examples.py
++++ b/tests/ref_examples.py
+@@ -17,7 +17,8 @@ for f in sorted(glob.glob('examples/*.json')):
+     out, code, kind = ref.run(c['args'], files)
+     ok = out.decode() == c['stdout'] and code == c['exit']
+     if kind and not isinstance(kind, str):
+-        ok = ok and c['stderr_prefix'] == 'error: line %d:' % kind[1]
++        where = kind[2].decode() + ': ' if len(kind) > 2 else ''
++        ok = ok and c['stderr_prefix'] == 'error: %sline %d:' % (where, kind[1])
+     if not ok:
+         bad += 1
+         print('REF FAIL', f, out, code, kind)
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+index c9374d1..044dc02 100644
+--- a/tests/run_examples.py
++++ b/tests/run_examples.py
+@@ -20,6 +20,7 @@ for d in dirs:
+             total += 1
+             with tempfile.TemporaryDirectory() as tmp:
+                 for name, content in c.get("files", {}).items():
++                    os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
+                     with open(os.path.join(tmp, name), "w", encoding="utf-8", newline="") as f:
+                         f.write(content)
+                 r = subprocess.run([exe] + c["args"], cwd=tmp, capture_output=True,

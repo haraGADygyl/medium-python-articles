@@ -1,0 +1,2511 @@
+ src/main.s         | 920 ++++++++++++++++++++++++++++++++++++++++++++++-------
+ tests/dbg.sh       |  13 +
+ tests/edge.py      | 250 ++++++++++++++-
+ tests/fuzz.py      | 292 ++++++++++++++---
+ tests/fuzz_many.sh |  21 ++
+ tests/leak.sh      |  55 ++++
+ tests/limits.sh    |  14 +
+ tests/ref.py       | 135 ++++++--
+ 8 files changed, 1520 insertions(+), 180 deletions(-)
+
+diff --git a/src/main.s b/src/main.s
+index 2007f89..9f32237 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -11,6 +11,19 @@
+ #      is the operand stack; rbx = pc, rbp = frame of the running function,
+ #      r12 = call depth.
+ #
++# Values.  A value on the operand stack is 16 bytes: the tag at (%rsp)
++# (0 = integer, 1 = string) and the payload at 8(%rsp) (the integer, or a
++# pointer to a string object).  A string object is
++#          [ reference count | byte length | code point count | UTF-8 bytes ]
++# Every stack slot, global and parameter that holds a string owns one
++# reference; an operator consumes its operands' references.  Literals live
++# in their own arena with a count that never reaches zero.  Other strings
++# live in power-of-two blocks that are recycled through free lists.
++# Two things keep accumulator-style recursion cheap: the textually last
++# read of a parameter moves the value out of the frame instead of copying
++# the reference, and "+" appends in place when it holds the only reference
++# to its left operand and the block has room.
++#
+ # Parser registers: r12 = token type, r13 = token value (integer or symbol
+ # entry), r14 = source cursor, r15 = code emit pointer.
+ 
+@@ -19,12 +32,18 @@
+     .set SYS_open, 2
+     .set SYS_close, 3
+     .set SYS_mmap, 9
++    .set SYS_munmap, 11
+     .set SYS_mremap, 25
+     .set SYS_exit, 60
+ 
+     .set OUTBUF_SIZE, 65536
+     .set HASH_SIZE, 65536
+     .set MAX_DEPTH, 10000
++    .set MAX_STR, 1000000       # longest string, in code points
++    .set SMALL_CLASS, 16        # blocks up to 1 << 16 are carved from chunks
++    .set MAX_CLASS, 22          # blocks up to 1 << 22 are recycled when freed
++    .set CHUNK, 0x100000
++    .set CACHE_MAX, 0x4000000   # most bytes of free large blocks kept mapped
+ 
+ # token types
+     .set T_END, 0
+@@ -57,26 +76,41 @@
+     .set T_COMMA, 27
+     .set T_BAD, 28              # character that cannot start a token
+     .set T_BIG, 29              # integer literal out of range
++    .set T_STR, 30              # string literal (value: string object)
++    .set T_BADESC, 31           # bad escape in a string literal
++    .set T_UNTERM, 32           # string literal without closing quote
+ 
+ # symbol table entry
+     .set S_NAME, 0
+     .set S_LEN, 8
+     .set S_NEXT, 16
+     .set S_KIND, 24
+-    .set S_VAL, 32              # integer value, or code address of a function
++    .set S_VAL, 32              # integer, string object, or code of a function
+     .set S_NPAR, 40
+     .set S_PGEN, 48             # == cur_gen: parameter of the fn being parsed
+     .set S_PIDX, 56
+-    .set S_SIZE, 64
++    .set S_PLAST, 64            # last instruction loading this parameter
++    .set S_PNEXT, 72            # next parameter of the fn being parsed
++    .set S_SIZE, 80
+ 
+ # binding kinds
+     .set K_NONE, 0
+-    .set K_INT, 1
+-    .set K_FN, 2
+-    .set K_ABS, 3               # >= K_ABS: built-in
+-    .set K_MIN, 4
+-    .set K_MAX, 5
+-    .set K_GCD, 6
++    .set K_INT, 1               # K_INT and K_STR are the value tag + 1
++    .set K_STR, 2
++    .set K_FN, 3
++    .set K_ABS, 4               # >= K_ABS: built-in
++    .set K_MIN, 5
++    .set K_MAX, 6
++    .set K_GCD, 7
++    .set K_LEN, 8
++    .set K_TOSTR, 9
++    .set K_TOINT, 10
++
++# string object
++    .set ST_REF, 0
++    .set ST_NB, 8               # length in bytes
++    .set ST_NCP, 16             # length in code points
++    .set ST_DATA, 24
+ 
+ # ---------------------------------------------------------------- macros
+ 
+@@ -109,13 +143,36 @@ serr_\name:
+     jmp *(%rbx)
+ .endm
+ 
+-.macro CMPOP name, cc
++# Drop one reference to the string in \reg, freeing it at zero.
++# Clobbers rax, rcx, rsi, rdi, r11.
++.macro DECREF reg
++    decq (\reg)
++    jnz 7f
++    mov \reg, %rdi
++    call str_free
++7:
++.endm
++
++# slow = cmp_any (kinds may differ) or cmp_ord (they may not)
++.macro CMPOP name, cc, slow
+ op_\name:
+-    pop %rax
++    mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz 1f
++    mov 8(%rsp), %rax
++    add $16, %rsp
+     xor %ecx, %ecx
+-    cmp %rax, (%rsp)
++    cmp %rax, 8(%rsp)
+     set\cc %cl
+-    mov %rcx, (%rsp)
++    mov %rcx, 8(%rsp)
++    NEXT
++1:  call \slow                  # rax = left compared with right: <0, 0, >0
++    add $16, %rsp
++    xor %ecx, %ecx
++    cmp $0, %rax
++    set\cc %cl
++    mov %rcx, 8(%rsp)
++    movq $0, (%rsp)
+     NEXT
+ .endm
+ 
+@@ -135,6 +192,15 @@ line_start: .skip 8
+ tok_start:  .skip 8
+ cur_gen:    .skip 8
+ fn_nparams: .skip 8
++line_cont:  .skip 8             # UTF-8 continuation bytes in this line's literals
++tok_cont:   .skip 8             # ... of those, the ones before the current token
++lit_next:   .skip 8             # next free byte of the literal arena
++running:    .skip 8             # set once the program runs
++heap_ptr:   .skip 8
++heap_end:   .skip 8
++cached:     .skip 8             # bytes of free large blocks
++param_list: .skip 8
++freelist:   .skip (MAX_CLASS+1)*8   # indexed by log2 of the block size
+ 
+     .section .rodata
+     .align 8
+@@ -153,11 +219,9 @@ arith_ops:                      # indexed by token - T_PLUS
+ cmp_ops:                        # indexed by token - T_EQ
+     .quad op_eq, op_ne, op_lt, op_le, op_gt, op_ge
+ builtin_ops:                    # indexed by kind - K_ABS
+-    .quad op_abs, op_min, op_max, op_gcd
+-n_abs:  .ascii "abs"
+-n_min:  .ascii "min"
+-n_max:  .ascii "max"
+-n_gcd:  .ascii "gcd"
++    .quad op_abs, op_min, op_max, op_gcd, op_len, op_tostr, op_toint
++builtin_names:                  # 3 letters each, in kind order
++    .ascii "absminmaxgcdlenstrint"
+ m_prefix:   .ascii "error: "
+ m_usage:    .ascii "error: usage: ember FILE\n"
+     .set l_usage, . - m_usage
+@@ -178,21 +242,16 @@ _start:
+     jne usage_error
+ 
+     # Private stack: big enough for deep recursion and long expressions.
++    # When address space is short, a modest one that leaves room for data.
+     mov $0x40000000, %r12
+-1:  mov $SYS_mmap, %eax
+-    xor %edi, %edi
+-    mov %r12, %rsi
+-    mov $3, %edx                # PROT_READ | PROT_WRITE
+-    mov $0x4022, %r10d          # MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+-    mov $-1, %r8
+-    xor %r9d, %r9d
+-    syscall
++1:  mov %r12, %rdi
++    call try_alloc
+     cmp $-4096, %rax
+     jbe 2f
+-    shr $1, %r12
+-    cmp $0x400000, %r12
+-    jae 1b
+-    jmp 3f                      # keep the stack the kernel gave us
++    cmp $0x800000, %r12
++    je 3f                       # keep the stack the kernel gave us
++    mov $0x800000, %r12
++    jmp 1b
+ 2:  lea (%rax,%r12), %rsp
+ 3:
+     # ---- read the file
+@@ -252,29 +311,27 @@ rd_done:
+     call alloc
+     mov %rax, code_start(%rip)
+     mov %rax, %rbx
+-    mov %r15, %rdi
+-    shl $5, %rdi
++    lea (%r15,%r15,4), %rdi     # a symbol per two source bytes at most
++    shl $3, %rdi
+     add $4096, %rdi
+     call alloc
+     mov %rax, sym_next(%rip)
++    mov %r15, %rdi              # literal arena: under 16 bytes per source byte
++    shl $4, %rdi
++    add $4096, %rdi
++    call alloc
++    mov %rax, lit_next(%rip)
+     mov %rbx, %r15              # emit pointer
+ 
+-    mov $n_abs, %edi
+-    mov $3, %esi
+-    call intern
+-    movq $K_ABS, S_KIND(%rax)
+-    mov $n_min, %edi
+-    mov $3, %esi
+-    call intern
+-    movq $K_MIN, S_KIND(%rax)
+-    mov $n_max, %edi
+-    mov $3, %esi
+-    call intern
+-    movq $K_MAX, S_KIND(%rax)
+-    mov $n_gcd, %edi
+-    mov $3, %esi
+-    call intern
+-    movq $K_GCD, S_KIND(%rax)
++    mov $builtin_names, %edi
++    mov $K_ABS, %ebx
++1:  mov $3, %esi
++    call intern                 # keeps rdi
++    mov %rbx, S_KIND(%rax)
++    add $3, %rdi
++    inc %ebx
++    cmp $K_TOINT, %ebx
++    jbe 1b
+ 
+     movq $1, line_no(%rip)
+     mov %r14, line_start(%rip)
+@@ -338,6 +395,7 @@ st_fn:
+     jne serr_lparen
+     call next_token
+     xor %ebx, %ebx              # parameter count
++    movq $0, param_list(%rip)
+     cmp $T_RPAREN, %r12d
+     je 2f
+ 1:  cmp $T_NAME, %r12d
+@@ -349,6 +407,10 @@ st_fn:
+     je serr_dup
+     mov %rax, S_PGEN(%r13)
+     mov %rbx, S_PIDX(%r13)
++    movq $0, S_PLAST(%r13)
++    mov param_list(%rip), %rax
++    mov %rax, S_PNEXT(%r13)
++    mov %r13, param_list(%rip)
+     inc %rbx
+     call next_token
+     cmp $T_COMMA, %r12d
+@@ -369,8 +431,18 @@ st_fn:
+     push %r15
+     add $32, %r15
+     call parse_expr
+-    mov fn_nparams(%rip), %rax
+-    shl $3, %rax
++    # Code only runs forward, so nothing reads a parameter after its
++    # textually last load: that load may take the value out of the frame.
++    mov param_list(%rip), %rax
++1:  test %rax, %rax
++    jz 3f
++    mov S_PLAST(%rax), %rcx
++    test %rcx, %rcx
++    jz 2f
++    movq $op_movep, (%rcx)
++2:  mov S_PNEXT(%rax), %rax
++    jmp 1b
++3:  mov fn_nparams(%rip), %rax
+     mov %rax, 8(%r15)
+     movq $op_ret, (%r15)
+     add $32, %r15
+@@ -390,9 +462,11 @@ pl_eol:
+     inc %r14
+     incq line_no(%rip)
+     mov %r14, line_start(%rip)
++    movq $0, line_cont(%rip)
+     jmp pl_line
+ pl_done:
+     movq $op_halt, (%r15)
++    movq $1, running(%rip)
+ 
+ # ---- run
+     mov code_start(%rip), %rbx
+@@ -406,11 +480,14 @@ pl_done:
+ parse_expr:
+     cmp $T_IF, %r12d
+     jne parse_or
++    call tokpos
++    push %rax                   # position of the "if"
+     call next_token
+     call parse_expr
+     cmp $T_THEN, %r12d
+     jne serr_then
+     movq $op_jz, (%r15)
++    pop 24(%r15)
+     push %r15
+     add $32, %r15
+     call next_token
+@@ -433,7 +510,10 @@ parse_or:
+     call parse_and
+ 1:  cmp $T_OR, %r12d
+     jne 2f
++    call tokpos
++    mov %rax, 24(%r15)          # both checks report at the keyword
+     movq $op_orjnz, (%r15)
++    push %rax
+     push %r15
+     add $32, %r15
+     call next_token
+@@ -442,6 +522,7 @@ parse_or:
+     add $32, %r15
+     pop %rax
+     mov %r15, 8(%rax)
++    pop -8(%r15)                # position field of the op_bool
+     jmp 1b
+ 2:  ret
+ 
+@@ -450,7 +531,10 @@ parse_and:
+     call parse_not
+ 1:  cmp $T_AND, %r12d
+     jne 2f
++    call tokpos
++    mov %rax, 24(%r15)          # both checks report at the keyword
+     movq $op_andjz, (%r15)
++    push %rax
+     push %r15
+     add $32, %r15
+     call next_token
+@@ -459,6 +543,7 @@ parse_and:
+     add $32, %r15
+     pop %rax
+     mov %r15, 8(%rax)
++    pop -8(%r15)                # position field of the op_bool
+     jmp 1b
+ 2:  ret
+ 
+@@ -466,8 +551,11 @@ parse_and:
+ parse_not:
+     cmp $T_NOT, %r12d
+     jne parse_compare
++    call tokpos
++    push %rax
+     call next_token
+     call parse_not
++    pop 24(%r15)
+     movq $op_not, (%r15)
+     add $32, %r15
+     ret
+@@ -479,8 +567,11 @@ parse_compare:
+     cmp $5, %eax
+     ja 1f
+     push cmp_ops(,%rax,8)
++    call tokpos
++    push %rax
+     call next_token
+     call parse_sum
++    pop 24(%r15)
+     pop (%r15)
+     add $32, %r15
+ 1:  ret
+@@ -547,10 +638,13 @@ parse_power:
+     add $32, %r15
+ 1:  ret
+ 
+-# atom = INTEGER | NAME | NAME "(" [ expr { "," expr } ] ")" | "(" expr ")"
++# atom = INTEGER | STRING | NAME | NAME "(" [ expr { "," expr } ] ")"
++#      | "(" expr ")"
+ parse_atom:
+     cmp $T_INT, %r12d
+     je pa_int
++    cmp $T_STR, %r12d
++    je pa_str
+     cmp $T_NAME, %r12d
+     je pa_name
+     cmp $T_LPAREN, %r12d
+@@ -565,6 +659,11 @@ pa_int:
+     movq $op_push, (%r15)
+     add $32, %r15
+     jmp next_token
++pa_str:
++    mov %r13, 8(%r15)
++    movq $op_pushs, (%r15)
++    add $32, %r15
++    jmp next_token
+ pa_name:
+     call tokpos
+     push %rax                   # position of the name
+@@ -584,12 +683,13 @@ pa_name:
+     ret
+ pa_param:
+     # arguments are pushed left to right, then return pc and old rbp:
+-    # parameter i lives at rbp + 16 + 8*(n-1-i)
++    # parameter i lives at rbp + 16 + 16*(n-1-i)
+     mov fn_nparams(%rip), %rax
+     sub S_PIDX(%rdx), %rax
+-    lea 8(,%rax,8), %rax
++    shl $4, %rax
+     mov %rax, 8(%r15)
+     movq $op_loadp, (%r15)
++    mov %r15, S_PLAST(%rdx)
+     add $32, %r15
+     ret
+ pa_call:
+@@ -598,7 +698,7 @@ pa_call:
+     mov cur_gen(%rip), %rax
+     cmp %rax, S_PGEN(%rdx)
+     jne 1f
+-    mov %rcx, 24(%r15)          # a parameter is an integer: not a function
++    mov %rcx, 24(%r15)          # a parameter holds a value: not a function
+     movq $op_notfunc, (%r15)
+     add $32, %r15
+     jmp 2f
+@@ -641,10 +741,12 @@ pa_call:
+     add $32, %r15
+ 6:  jmp next_token
+ 
+-# position of the current token: rax = line << 32 | column
++# position of the current token: rax = line << 32 | column.  Columns count
++# code points; only string literals put multi-byte characters before a token.
+ tokpos:
+     mov tok_start(%rip), %rax
+     sub line_start(%rip), %rax
++    sub tok_cont(%rip), %rax
+     inc %rax
+     mov line_no(%rip), %rcx
+     shl $32, %rcx
+@@ -666,6 +768,8 @@ tokpos:
+     SYNERR trailing, "unexpected token"
+     DEFMSG badchar, "unexpected character"
+     DEFMSG bigint, "integer literal too large"
++    DEFMSG badesc, "invalid escape in string literal"
++    DEFMSG unterm, "unterminated string literal"
+ 
+ # rsi/rdx = message; reported at the current token
+ syn_error:
+@@ -677,7 +781,15 @@ syn_error:
+     jne 2f
+     mov $m_bigint, %esi
+     mov $l_bigint, %edx
+-2:  push %rsi
++2:  cmp $T_BADESC, %r12d
++    jne 3f
++    mov $m_badesc, %esi
++    mov $l_badesc, %edx
++3:  cmp $T_UNTERM, %r12d
++    jne 4f
++    mov $m_unterm, %esi
++    mov $l_unterm, %edx
++4:  push %rsi
+     push %rdx
+     call tokpos
+     pop %rdx
+@@ -697,6 +809,8 @@ next_token:
+ 1:  inc %r14
+     jmp next_token
+ 2:  mov %r14, tok_start(%rip)
++    mov line_cont(%rip), %rcx
++    mov %rcx, tok_cont(%rip)
+     cmp $'\n', %al
+     je nt_end
+     cmp $'#', %al
+@@ -713,6 +827,8 @@ next_token:
+     sub $'a', %ecx
+     cmp $25, %ecx
+     jbe nt_name
++    cmp $'"', %al
++    je nt_str
+ 
+     inc %r14
+     mov $T_PLUS, %r12d
+@@ -820,6 +936,67 @@ nt_int:
+ 4:  mov $T_BIG, %r12d
+     ret
+ 
++# String literal: unescaped into the literal arena.  A bad escape is
++# reported at its backslash, a missing closing quote at the opening quote.
++nt_str:
++    mov lit_next(%rip), %rdi
++    lea ST_DATA(%rdi), %rdx     # write pointer
++    lea 1(%r14), %rsi           # read pointer
++    xor %r8d, %r8d              # continuation bytes seen
++1:  movzbl (%rsi), %eax
++    cmp $'"', %al
++    je 5f
++    cmp $'\n', %al
++    je 4f
++    cmp $'\\', %al
++    je 2f
++    mov %eax, %ecx
++    and $0xC0, %ecx
++    cmp $0x80, %ecx
++    jne 3f
++    inc %r8
++    jmp 3f
++2:  inc %rsi                    # the escaped character
++    movzbl (%rsi), %eax
++    cmp $'"', %al
++    je 3f
++    cmp $'\\', %al
++    je 3f
++    cmp $'n', %al
++    jne 21f
++    mov $'\n', %al
++    jmp 3f
++21: cmp $'t', %al
++    jne 6f
++    mov $'\t', %al
++3:  mov %al, (%rdx)
++    inc %rdx
++    inc %rsi
++    jmp 1b
++4:  mov $T_UNTERM, %r12d        # tok_start is still the opening quote
++    ret
++5:  lea 1(%rsi), %r14
++    add %r8, line_cont(%rip)
++    lea ST_DATA(%rdi), %rcx
++    mov %rdx, %rax
++    sub %rcx, %rax
++    mov %rax, ST_NB(%rdi)
++    sub %r8, %rax
++    mov %rax, ST_NCP(%rdi)
++    mov $0x4000000000000000, %rax
++    mov %rax, ST_REF(%rdi)      # never freed
++    add $7, %rdx
++    and $-8, %rdx
++    mov %rdx, lit_next(%rip)
++    mov %rdi, %r13
++    mov $T_STR, %r12d
++    ret
++6:  dec %rsi                    # back to the backslash
++    mov %rsi, tok_start(%rip)
++    add %r8, tok_cont(%rip)
++    mov $T_BADESC, %r12d
++    ret
++
+ nt_name:
+     mov %r14, %rdi
+ 1:  inc %r14
+@@ -905,96 +1082,263 @@ intern:
+ 
+ op_push:
+     push 8(%rbx)
++    push $0
++    NEXT
++
++op_pushs:                       # string literal
++    mov 8(%rbx), %rax
++    incq ST_REF(%rax)
++    push %rax
++    push $1
+     NEXT
+ 
+ op_loadg:
+     mov 8(%rbx), %rax
+-    cmpq $K_INT, S_KIND(%rax)
++    mov S_KIND(%rax), %rcx
++    cmp $K_INT, %rcx
+     jne 1f
+     push S_VAL(%rax)
++    push $0
++    NEXT
++1:  cmp $K_STR, %rcx
++    jne 2f
++    mov S_VAL(%rax), %rax
++    incq ST_REF(%rax)
++    push %rax
++    push $1
+     NEXT
+-1:  cmpq $K_NONE, S_KIND(%rax)
+-    je err_undefined
++2:  test %rcx, %rcx
++    jz err_undefined
+     jmp err_notvalue
+ 
+ op_loadp:
+     mov 8(%rbx), %rax
++    mov (%rbp,%rax), %rdx       # tag
++    mov 8(%rbp,%rax), %rcx
++    test %rdx, %rdx
++    jz 1f
++    incq ST_REF(%rcx)
++1:  push %rcx
++    push %rdx
++    NEXT
++
++op_movep:                       # last read of a parameter: no copy
++    mov 8(%rbx), %rax
++    push 8(%rbp,%rax)
+     push (%rbp,%rax)
++    movq $0, (%rbp,%rax)        # the frame slot no longer owns a string
+     NEXT
+ 
+ op_store:
+     mov 8(%rbx), %rax
++    mov S_KIND(%rax), %rcx      # the old binding
++    mov S_VAL(%rax), %rdi
++    pop %rdx
+     pop S_VAL(%rax)
+-    movq $K_INT, S_KIND(%rax)
+-    NEXT
++    inc %rdx                    # tag -> kind
++    mov %rdx, S_KIND(%rax)
++    cmp $K_STR, %rcx
++    jne 1f
++    DECREF %rdi
++1:  NEXT
+ 
+ op_deffn:
+     mov 8(%rbx), %rax
++    mov S_KIND(%rax), %rdx      # the old binding
++    mov S_VAL(%rax), %rdi
+     movq $K_FN, S_KIND(%rax)
+     mov 16(%rbx), %rcx
+     mov %rcx, S_NPAR(%rax)
+     lea 32(%rbx), %rcx
+     mov %rcx, S_VAL(%rax)
+-    mov 24(%rbx), %rbx
++    cmp $K_STR, %rdx
++    jne 1f
++    DECREF %rdi
++1:  mov 24(%rbx), %rbx
+     jmp *(%rbx)
+ 
+ op_add:
+-    pop %rax
+-    add %rax, (%rsp)
++    mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz add_slow
++    mov 8(%rsp), %rax
++    add $16, %rsp
++    add %rax, 8(%rsp)
+     jo err_overflow
+     NEXT
++add_slow:                       # string + string, or a type error
++    mov (%rsp), %rax
++    and 16(%rsp), %rax
++    jz err_type
++    mov 24(%rsp), %r13          # left
++    mov 8(%rsp), %r14           # right
++    mov ST_NCP(%r13), %r15
++    add ST_NCP(%r14), %r15
++    cmp $MAX_STR, %r15
++    ja err_toolong
++    cmpq $1, ST_REF(%r13)
++    jne 1f
++    mov ST_NB(%r13), %rax       # sole owner of the left operand:
++    lea ST_DATA-1(%rax), %rcx   # append in place if its block has room
++    bsr %rcx, %rcx
++    add ST_NB(%r14), %rax
++    lea ST_DATA-1(%rax), %rdx
++    bsr %rdx, %rdx
++    cmp %rcx, %rdx
++    jne 1f
++    cmp $MAX_CLASS-1, %ecx
++    ja 1f
++    mov ST_NB(%r13), %rdi
++    lea ST_DATA(%r13,%rdi), %rdi
++    lea ST_DATA(%r14), %rsi
++    mov ST_NB(%r14), %rcx
++    rep movsb
++    mov %rax, ST_NB(%r13)
++    mov %r15, ST_NCP(%r13)
++    add $16, %rsp               # the left operand is the result
++    DECREF %r14
++    NEXT
++1:  mov ST_NB(%r13), %rdi
++    add ST_NB(%r14), %rdi
++    call str_alloc
++    mov %r15, ST_NCP(%rax)
++    lea ST_DATA(%rax), %rdi
++    lea ST_DATA(%r13), %rsi
++    mov ST_NB(%r13), %rcx
++    rep movsb
++    lea ST_DATA(%r14), %rsi
++    mov ST_NB(%r14), %rcx
++    rep movsb
++    add $16, %rsp
++    mov %rax, 8(%rsp)           # the tag below is already "string"
++    DECREF %r13
++    DECREF %r14
++    NEXT
+ 
+ op_sub:
+-    pop %rax
+-    sub %rax, (%rsp)
++    mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz err_type
++    mov 8(%rsp), %rax
++    add $16, %rsp
++    sub %rax, 8(%rsp)
+     jo err_overflow
+     NEXT
+ 
+ op_mul:
+-    pop %rax
+-    imul (%rsp), %rax
++    mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz mul_slow
++    mov 8(%rsp), %rax
++    add $16, %rsp
++    imul 8(%rsp), %rax
+     jo err_overflow
+-    mov %rax, (%rsp)
++    mov %rax, 8(%rsp)
++    NEXT
++mul_slow:                       # string * count, count * string, or a type error
++    mov (%rsp), %rax
++    and 16(%rsp), %rax
++    jnz err_type
++    mov 8(%rsp), %r13
++    mov 24(%rsp), %r14
++    cmpq $0, (%rsp)
++    jne 1f
++    xchg %r13, %r14
++1:  test %r14, %r14             # r13 = string, r14 = count
++    js err_negrep
++    mov ST_NCP(%r13), %rax
++    test %rax, %rax
++    jz 4f                       # "" repeated is "", whatever the count
++    cmp $MAX_STR, %r14
++    ja err_toolong
++    imul %r14, %rax
++    cmp $MAX_STR, %rax
++    ja err_toolong
++    mov %rax, %r15
++    mov ST_NB(%r13), %rdi
++    imul %r14, %rdi
++    call str_alloc
++    mov %r15, ST_NCP(%rax)
++    mov ST_NB(%rax), %rdx       # bytes to fill
++    test %rdx, %rdx
++    jz 3f
++    lea ST_DATA(%rax), %r8
++    mov %r8, %rdi
++    lea ST_DATA(%r13), %rsi
++    mov ST_NB(%r13), %rcx
++    mov %rcx, %r9               # bytes filled so far
++    rep movsb
++2:  mov %rdx, %rcx              # double the filled part until done
++    sub %r9, %rcx
++    jz 3f
++    cmp %r9, %rcx
++    cmova %r9, %rcx
++    add %rcx, %r9
++    mov %r8, %rsi
++    rep movsb
++    jmp 2b
++3:  add $16, %rsp
++    mov %rax, 8(%rsp)
++    movq $1, (%rsp)
++    DECREF %r13
++    NEXT
++4:  add $16, %rsp
++    mov %r13, 8(%rsp)
++    movq $1, (%rsp)
+     NEXT
+ 
+ op_div:
+-    pop %rcx
+     mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz err_type
++    mov 8(%rsp), %rcx
++    add $16, %rsp
++    mov 8(%rsp), %rax
+     test %rcx, %rcx
+     jz err_divzero
+     cmp $-1, %rcx
+     je 1f
+     cqo
+     idiv %rcx
+-    mov %rax, (%rsp)
++    mov %rax, 8(%rsp)
+     NEXT
+ 1:  neg %rax
+     jo err_overflow
+-    mov %rax, (%rsp)
++    mov %rax, 8(%rsp)
+     NEXT
+ 
+ op_mod:
+-    pop %rcx
+     mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz err_type
++    mov 8(%rsp), %rcx
++    add $16, %rsp
++    mov 8(%rsp), %rax
+     test %rcx, %rcx
+     jz err_divzero
+     cmp $-1, %rcx
+     je 1f
+     cqo
+     idiv %rcx
+-    mov %rdx, (%rsp)
++    mov %rdx, 8(%rsp)
+     NEXT
+-1:  movq $0, (%rsp)
++1:  movq $0, 8(%rsp)
+     NEXT
+ 
+ op_neg:
+-    negq (%rsp)
++    cmpq $0, (%rsp)
++    jne err_type
++    negq 8(%rsp)
+     jo err_overflow
+     NEXT
+ 
+ op_pow:
+-    pop %rcx                    # exponent
+-    mov (%rsp), %rsi            # base
++    mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz err_type
++    mov 8(%rsp), %rcx           # exponent
++    add $16, %rsp
++    mov 8(%rsp), %rsi           # base
+     test %rcx, %rcx
+     js err_negexp
+     mov $1, %eax
+@@ -1009,50 +1353,108 @@ op_pow:
+     imul %rsi, %rsi             # still needed, so overflow here is final
+     jo err_overflow
+     jmp 1b
+-3:  mov %rax, (%rsp)
++3:  mov %rax, 8(%rsp)
+     NEXT
+ 
+-    CMPOP eq, e
+-    CMPOP ne, ne
+-    CMPOP lt, l
+-    CMPOP le, le
+-    CMPOP gt, g
+-    CMPOP ge, ge
++    CMPOP eq, e, cmp_any
++    CMPOP ne, ne, cmp_any
++    CMPOP lt, l, cmp_ord
++    CMPOP le, le, cmp_ord
++    CMPOP gt, g, cmp_ord
++    CMPOP ge, ge, cmp_ord
++
++# Comparison with at least one string operand.  Called with the operands
++# still on the stack (right at 8(%rsp), left at 24(%rsp)); releases the
++# strings and returns rax = -1, 0 or 1.
++cmp_ord:
++    mov 8(%rsp), %rax
++    and 24(%rsp), %rax
++    jz err_type                 # a string against an integer
++    jmp cmp_strs
++cmp_any:
++    mov 8(%rsp), %rax
++    and 24(%rsp), %rax
++    jnz cmp_strs
++    mov 16(%rsp), %rdi          # different kinds: never equal
++    cmpq $0, 8(%rsp)
++    jne 1f
++    mov 32(%rsp), %rdi
++1:  DECREF %rdi
++    mov $1, %eax
++    ret
++cmp_strs:
++    mov 32(%rsp), %r13          # left
++    mov 16(%rsp), %r14          # right
++    mov ST_NB(%r13), %rcx
++    mov ST_NB(%r14), %rdx
++    cmp %rdx, %rcx
++    cmova %rdx, %rcx            # common length
++    lea ST_DATA(%r13), %rsi
++    lea ST_DATA(%r14), %rdi
++    cmp %rax, %rax              # "equal so far", also when rcx is 0
++    repe cmpsb                  # UTF-8 byte order is code point order
++    jne 2f
++    mov ST_NB(%r13), %rcx       # one is a prefix of the other
++    cmp ST_NB(%r14), %rcx
++2:  seta %r15b
++    setb %al
++    movzbl %r15b, %r15d
++    movzbl %al, %eax
++    sub %rax, %r15
++    DECREF %r13
++    DECREF %r14
++    mov %r15, %rax
++    ret
+ 
+ op_not:
+-    xor %eax, %eax
+     cmpq $0, (%rsp)
++    jne err_type
++    xor %eax, %eax
++    cmpq $0, 8(%rsp)
+     sete %al
+-    mov %rax, (%rsp)
++    mov %rax, 8(%rsp)
+     NEXT
+ 
+-op_bool:
+-    xor %eax, %eax
++op_bool:                        # right operand of "and" / "or"
+     cmpq $0, (%rsp)
++    jne err_type
++    xor %eax, %eax
++    cmpq $0, 8(%rsp)
+     setne %al
+-    mov %rax, (%rsp)
++    mov %rax, 8(%rsp)
+     NEXT
+ 
+ op_andjz:                       # left operand of "and"
++    pop %rcx
+     pop %rax
++    test %rcx, %rcx
++    jnz err_type
+     test %rax, %rax
+     jnz 1f
+     push $0
++    push $0
+     mov 8(%rbx), %rbx
+     jmp *(%rbx)
+ 1:  NEXT
+ 
+ op_orjnz:                       # left operand of "or"
++    pop %rcx
+     pop %rax
++    test %rcx, %rcx
++    jnz err_type
+     test %rax, %rax
+     jz 1f
+     push $1
++    push $0
+     mov 8(%rbx), %rbx
+     jmp *(%rbx)
+ 1:  NEXT
+ 
+-op_jz:
++op_jz:                          # condition of "if"
++    pop %rcx
+     pop %rax
++    test %rcx, %rcx
++    jnz err_type
+     test %rax, %rax
+     jnz 1f
+     mov 8(%rbx), %rbx
+@@ -1092,59 +1494,98 @@ op_call:                        # steps 3 and 4: arity, depth, enter
+     jmp *(%rbx)
+ 
+ op_ret:
+-    pop %rax
++    pop %r13                    # the result
++    pop %r14
+     pop %rbp
+-    pop %rcx
+-    add 8(%rbx), %rsp           # drop the arguments
+-    mov %rcx, %rbx
+-    push %rax
++    pop %r15                    # return pc
++    mov 8(%rbx), %r8            # argument count
++    test %r8, %r8
++    jz 3f
++1:  pop %rax                    # drop the arguments
++    pop %rdi
++    test %rax, %rax
++    jz 2f
++    DECREF %rdi
++2:  dec %r8
++    jnz 1b
++3:  mov %r15, %rbx
++    push %r14
++    push %r13
+     dec %r12
+     jmp *(%rbx)
+ 
++# Built-ins: 8(%rbx) = argument count.  The count is checked first, then
++# the kinds of the arguments.
++
+ op_abs:
+     cmpq $1, 8(%rbx)
+     jne err_arity
+-    mov (%rsp), %rax
++    cmpq $0, (%rsp)
++    jne err_type
++    mov 8(%rsp), %rax
+     test %rax, %rax
+     jns 1f
+     neg %rax
+     jo err_overflow
+-    mov %rax, (%rsp)
++    mov %rax, 8(%rsp)
+ 1:  NEXT
+ 
++# rcx = argument count (not zero): type error unless all are integers
++all_ints:
++    lea 8(%rsp), %rsi
++    mov %rcx, %rdx
++1:  cmpq $0, (%rsi)
++    jne err_type
++    add $16, %rsi
++    dec %rdx
++    jnz 1b
++    ret
++
+ op_min:
+     mov 8(%rbx), %rcx
+     test %rcx, %rcx
+     jz err_arity
++    call all_ints
++    pop %rax
+     pop %rax
+ 1:  dec %rcx
+     jz 2f
+     pop %rdx
++    pop %rdx
+     cmp %rax, %rdx
+     cmovl %rdx, %rax
+     jmp 1b
+ 2:  push %rax
++    push $0
+     NEXT
+ 
+ op_max:
+     mov 8(%rbx), %rcx
+     test %rcx, %rcx
+     jz err_arity
++    call all_ints
++    pop %rax
+     pop %rax
+ 1:  dec %rcx
+     jz 2f
+     pop %rdx
++    pop %rdx
+     cmp %rax, %rdx
+     cmovg %rdx, %rax
+     jmp 1b
+ 2:  push %rax
++    push $0
+     NEXT
+ 
+ op_gcd:
+     cmpq $2, 8(%rbx)
+     jne err_arity
+-    pop %rcx
+-    pop %rax
++    mov (%rsp), %rax
++    or 16(%rsp), %rax
++    jnz err_type
++    mov 8(%rsp), %rcx
++    add $16, %rsp
++    mov 8(%rsp), %rax
+     test %rax, %rax
+     jns 1f
+     neg %rax                    # magnitudes as unsigned (2^63 fits)
+@@ -1160,23 +1601,116 @@ op_gcd:
+     jmp 2b
+ 3:  test %rax, %rax
+     js err_overflow
+-    push %rax
++    mov %rax, 8(%rsp)
++    NEXT
++
++op_len:
++    cmpq $1, 8(%rbx)
++    jne err_arity
++    cmpq $0, (%rsp)
++    je err_type
++    mov 8(%rsp), %rdi
++    mov ST_NCP(%rdi), %rax
++    mov %rax, 8(%rsp)
++    movq $0, (%rsp)
++    DECREF %rdi
+     NEXT
+ 
++op_tostr:
++    cmpq $1, 8(%rbx)
++    jne err_arity
++    cmpq $0, (%rsp)
++    jne 2f                      # a string stays as it is
++    mov 8(%rsp), %rax
++    sub $32, %rsp               # scratch for the digits
++    mov %rsp, %rdi
++    test %rax, %rax
++    jns 1f
++    movb $'-', (%rdi)
++    inc %rdi
++    neg %rax
++1:  call fmt_u64
++    sub %rsp, %rdi
++    mov %rdi, %r13              # length
++    call str_alloc
++    mov %r13, ST_NCP(%rax)
++    lea ST_DATA(%rax), %rdi
++    mov %rsp, %rsi
++    mov %r13, %rcx
++    rep movsb
++    add $32, %rsp
++    mov %rax, 8(%rsp)
++    movq $1, (%rsp)
++2:  NEXT
++
++op_toint:
++    cmpq $1, 8(%rbx)
++    jne err_arity
++    cmpq $0, (%rsp)
++    je 6f                       # an integer stays as it is
++    mov 8(%rsp), %rdi
++    mov ST_NB(%rdi), %rcx
++    lea ST_DATA(%rdi), %rsi
++    test %rcx, %rcx
++    jz err_invalid
++    xor %r8d, %r8d              # set for a leading '-'
++    movzbl (%rsi), %eax
++    cmp $'+', %al
++    je 1f
++    cmp $'-', %al
++    jne 2f
++    mov $1, %r8d
++1:  inc %rsi
++    dec %rcx
++    jz err_invalid              # a sign alone
++2:  xor %eax, %eax              # magnitude, unsigned
++    mov $10, %r9d
++3:  movzbl (%rsi), %r10d
++    sub $'0', %r10d
++    cmp $9, %r10d
++    ja err_invalid
++    mul %r9
++    jc err_invalid
++    add %r10, %rax
++    jc err_invalid
++    inc %rsi
++    dec %rcx
++    jnz 3b
++    test %r8d, %r8d
++    jnz 4f
++    test %rax, %rax
++    js err_invalid              # above the maximum
++    jmp 5f
++4:  mov $0x8000000000000000, %rdx
++    cmp %rdx, %rax
++    ja err_invalid              # below the minimum
++    neg %rax
++5:  mov %rax, 8(%rsp)
++    movq $0, (%rsp)
++    DECREF %rdi
++6:  NEXT
++
+ op_print:
+     mov 8(%rbx), %r13
++    shl $4, %r13                # bytes of operands
+     mov %r13, %r14
+-1:  dec %r14
+-    mov (%rsp,%r14,8), %rax
++1:  sub $16, %r14
++    mov 8(%rsp,%r14), %rax
++    cmpq $0, (%rsp,%r14)
++    jne 2f
+     call out_int
+-    test %r14, %r14
+-    jz 2f
++    jmp 3f
++2:  mov %rax, %r15
++    call out_str
++    DECREF %r15
++3:  test %r14, %r14
++    jz 4f
+     mov $' ', %al
+     call out_char
+     jmp 1b
+-2:  mov $'\n', %al
++4:  mov $'\n', %al
+     call out_char
+-    lea (%rsp,%r13,8), %rsp
++    add %r13, %rsp
+     NEXT
+ 
+ op_halt:
+@@ -1184,6 +1718,130 @@ op_halt:
+     xor %edi, %edi
+     jmp exit
+ 
++# ---------------------------------------------------------------- strings
++
++# A string of n bytes lives in a block of 1 << c bytes, c the smallest
++# with 1 << c >= n + ST_DATA (at least 32 bytes).  Blocks up to SMALL_CLASS
++# are carved from chunks, larger ones are mappings of their own; freed
++# blocks go on freelist[c].  Free large blocks beyond CACHE_MAX bytes are
++# unmapped, as are the rare blocks above MAX_CLASS (page-rounded).
++
++# rdi = length in bytes -> rax = new string object: reference count 1,
++# byte length set, contents and code point count up to the caller.
++# Keeps rbx, rbp and r12-r15.
++str_alloc:
++    push %rdi
++    lea ST_DATA-1(%rdi), %rax
++    bsr %rax, %rcx
++    inc %ecx                    # block class
++    cmp $MAX_CLASS, %ecx
++    ja 5f
++    mov $1, %edx
++    shl %cl, %rdx               # block size
++    mov freelist(,%rcx,8), %rax
++    test %rax, %rax
++    jz 1f
++    mov (%rax), %rsi            # reuse a freed block
++    mov %rsi, freelist(,%rcx,8)
++    cmp $SMALL_CLASS, %ecx
++    jbe 4f
++    sub %rdx, cached(%rip)
++    jmp 4f
++1:  cmp $SMALL_CLASS, %ecx
++    ja 3f
++    mov heap_ptr(%rip), %rax
++    lea (%rax,%rdx), %rsi
++    cmp heap_end(%rip), %rsi
++    ja 2f
++    mov %rsi, heap_ptr(%rip)
++    jmp 4f
++2:  push %rdx                   # start a new chunk
++    mov $CHUNK, %edi
++    call map_block
++    pop %rdx
++    lea (%rax,%rdx), %rsi
++    mov %rsi, heap_ptr(%rip)
++    lea CHUNK(%rax), %rsi
++    mov %rsi, heap_end(%rip)
++    jmp 4f
++3:  mov %rdx, %rdi
++    call map_block
++    jmp 4f
++5:  add $ST_DATA+4095, %rdi
++    and $-4096, %rdi
++    call map_block
++4:  pop %rdx
++    mov %rdx, ST_NB(%rax)
++    movq $1, ST_REF(%rax)
++    ret
++
++# rdi = string object with no references left.
++# Clobbers rax, rcx, rsi, rdi, r11.
++str_free:
++.ifdef DEBUG_FREE               # test build (as --defsym DEBUG_FREE=1):
++    push %rdi                   # scribble over the string and never reuse
++    mov ST_NB(%rdi), %rcx       # the block, so a use after free shows up
++    add $ST_DATA, %rdi
++    mov $'~', %al
++    rep stosb
++    pop %rdi
++    movq $0x100000, ST_REF(%rdi)
++    ret
++.endif
++    mov ST_NB(%rdi), %rsi
++    add $ST_DATA-1, %rsi
++    bsr %rsi, %rcx
++    inc %ecx
++    cmp $SMALL_CLASS, %ecx
++    ja 2f
++1:  mov freelist(,%rcx,8), %rax
++    mov %rax, (%rdi)
++    mov %rdi, freelist(,%rcx,8)
++    ret
++2:  cmp $MAX_CLASS, %ecx
++    ja 3f
++    mov $1, %esi
++    shl %cl, %rsi
++    mov cached(%rip), %rax
++    add %rsi, %rax
++    cmp $CACHE_MAX, %rax
++    ja 4f
++    mov %rax, cached(%rip)
++    jmp 1b
++3:  add $4096, %rsi             # page-rounded size of an oversized block
++    and $-4096, %rsi
++4:  mov $SYS_munmap, %eax
++    syscall
++    ret
++
++# rdi = size -> rax = fresh zeroed mapping.  When memory is short the
++# cached free blocks are given back first.  Keeps rbx, rbp and r12-r15.
++map_block:
++    push %rdi
++    call try_alloc
++    cmp $-4096, %rax
++    jbe 3f
++    mov $SMALL_CLASS+1, %r8d
++1:  mov freelist(,%r8,8), %rdi
++    test %rdi, %rdi
++    jz 2f
++    mov (%rdi), %rax
++    mov %rax, freelist(,%r8,8)
++    mov $1, %esi
++    mov %r8d, %ecx
++    shl %cl, %rsi
++    mov $SYS_munmap, %eax
++    syscall
++    jmp 1b
++2:  inc %r8d
++    cmp $MAX_CLASS, %r8d
++    jbe 1b
++    movq $0, cached(%rip)
++    mov (%rsp), %rdi
++    call alloc
++3:  add $8, %rsp
++    ret
++
+     RTERR overflow, "integer overflow"
+     RTERR divzero, "division by zero"
+     RTERR negexp, "negative exponent"
+@@ -1192,6 +1850,11 @@ op_halt:
+     RTERR notfunc, "not a function"
+     RTERR arity, "wrong number of arguments"
+     RTERR recursion, "recursion limit"
++    RTERR type, "type error"
++    RTERR negrep, "negative repeat count"
++    RTERR toolong, "string too long"
++    RTERR invalid, "invalid integer"
++    RTERR nomem, "out of memory"
+ 
+ # rsi/rdx = message; position comes from the faulting instruction
+ rt_error:
+@@ -1240,6 +1903,8 @@ read_error:
+     mov $l_read, %edx
+     jmp die
+ mem_error:
++    cmpq $0, running(%rip)
++    jne err_nomem               # at run time: flush output, report a position
+     mov $m_mem, %esi
+     mov $l_mem, %edx
+     # fall through
+@@ -1257,6 +1922,13 @@ exit:
+ 
+ # rdi = size -> rax = zeroed memory
+ alloc:
++    call try_alloc
++    cmp $-4096, %rax
++    ja mem_error
++    ret
++
++# rdi = size -> rax = zeroed memory, or an error code above -4096
++try_alloc:
+     mov %rdi, %rsi
+     mov $SYS_mmap, %eax
+     xor %edi, %edi
+@@ -1265,8 +1937,6 @@ alloc:
+     mov $-1, %r8
+     xor %r9d, %r9d
+     syscall
+-    cmp $-4096, %rax
+-    ja mem_error
+     ret
+ 
+ # edi = fd, rsi = buffer, rdx = length
+@@ -1330,9 +2000,39 @@ out_int:
+     mov %rdi, out_len(%rip)
+     ret
+ 
+-# al = character appended to the output buffer (room is kept by out_int)
++# rax = string object, appended to the output
++out_str:
++    mov ST_NB(%rax), %rdx
++    lea ST_DATA(%rax), %rsi
++    mov out_len(%rip), %rdi
++    lea (%rdi,%rdx), %rcx
++    cmp $OUTBUF_SIZE, %rcx
++    jbe 1f
++    push %rsi
++    push %rdx
++    call flush_out
++    pop %rdx
++    pop %rsi
++    xor %edi, %edi
++    cmp $OUTBUF_SIZE, %rdx
++    jbe 1f
++    mov $1, %edi                # too long to buffer: write it directly
++    jmp write_all
++1:  lea (%rdi,%rdx), %rcx
++    mov %rcx, out_len(%rip)
++    add $outbuf, %rdi
++    mov %rdx, %rcx
++    rep movsb
++    ret
++
++# al = character appended to the output buffer
+ out_char:
+-    mov out_len(%rip), %rcx
++    cmpq $OUTBUF_SIZE, out_len(%rip)
++    jb 1f
++    push %rax
++    call flush_out
++    pop %rax
++1:  mov out_len(%rip), %rcx
+     mov %al, outbuf(%rcx)
+     inc %rcx
+     mov %rcx, out_len(%rip)
+diff --git a/tests/dbg.sh b/tests/dbg.sh
+new file mode 100644
+index 0000000..deebb3f
+--- /dev/null
++++ b/tests/dbg.sh
+@@ -0,0 +1,13 @@
++#!/bin/bash
++# Use-after-free check: build a variant whose freed strings are overwritten
++# and never reused, then run the edge cases and the fuzzer against it.
++# usage: dbg.sh [COUNT SEED...]
++cd "$(dirname "$0")/.." || exit 1
++mkdir -p build/dbg
++as --64 --defsym DEBUG_FREE=1 -o build/dbg/main.o src/main.s || exit 1
++ld -static -o build/dbg/ember build/dbg/main.o || exit 1
++export EMBER_BIN="$PWD/build/dbg/ember"
++python3 tests/edge.py | tail -n 12
++if [ $# -ge 2 ]; then
++    bash tests/fuzz_many.sh "$@"
++fi
+diff --git a/tests/edge.py b/tests/edge.py
+index fbd4242..b50b671 100644
+--- a/tests/edge.py
++++ b/tests/edge.py
+@@ -6,7 +6,7 @@ import sys
+ import tempfile
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+-EMBER = os.path.join(ROOT, "build", "ember")
++EMBER = os.environ.get("EMBER_BIN") or os.path.join(ROOT, "build", "ember")
+ MAX = "9223372036854775807"
+ MIN = "(-9223372036854775807 - 1)"
+ 
+@@ -201,6 +201,250 @@ CASES += [
+ ]
+ 
+ 
++# --- strings (expected values worked out by hand from the README)
++E = "é".encode()
++SM = "😀".encode()
++JP = "日本語".encode()
++CASES += [
++    # literals, escapes, columns
++    (b'print "a#b" # c\nprint "x\\\\y", "l1\\nl2", "t\\tq\\""\n', 'a#b\nx\\y l1\nl2 t\tq"\n', 0, None),
++    (b'print "", "", 1\n', "  1\n", 0, None),
++    (b'print"a"+"b"\n', "ab\n", 0, None),
++    (b'print "a\tb", "c d"\n', "a\tb c d\n", 0, None),
++    (b'print "a\rb"\n', "a\rb\n", 0, None),
++    (b'print "a"\r\nprint "b"\r\n', "a\nb\n", 0, None),
++    (b'print "a\x00b"\n', "a\x00b\n", 0, None),
++    (b'print "' + E + SM + JP + b'", len("' + E + SM + JP + b'")\n', "é😀日本語 5\n", 0, None),
++    (b'print "abc\n', "", 1, "1:7"),
++    (b'print "abc', "", 1, "1:7"),
++    (b'print "abc\r\n', "", 1, "1:7"),
++    (b'print 1\nlet s = "open\n', "", 1, "2:9"),
++    (b'print "abc\\q"\n', "", 1, "1:11"),
++    (b'print "abc\\\n', "", 1, "1:11"),
++    (b'print "abc\\', "", 1, "1:11"),
++    (b'print "abc\\\r\n', "", 1, "1:11"),
++    (b'print "abc\\"\n', "", 1, "1:7"),
++    (b'print "a\\qb\n', "", 1, "1:9"),
++    (b'print "a\\nb\\0c\n', "", 1, "1:12"),
++    (b'print "\\N"\n', "", 1, "1:8"),
++    (b'print "\\\'"\n', "", 1, "1:8"),
++    (b'print "' + E + b'\\q"\n', "", 1, "1:9"),
++    (b'print "' + E + SM + b'\\ "\n', "", 1, "1:10"),
++    (b'print "' + E + b'" $\n', "", 1, "1:11"),
++    (b'print "' + SM + b'" + $\n', "", 1, "1:13"),
++    (b'print "' + JP + b'", "' + JP + b'" "x"\n', "", 1, "1:20"),
++    (b'print "' + JP + b'", "' + JP + b'\n', "", 1, "1:14"),
++    (b'print "' + JP + b'", (1\n', "", 1, "1:16"),
++    (b'print "' + JP + b'", (1 # ' + JP + b'\n', "", 1, "1:17"),
++    (b'print "' + JP + b'", len("' + JP + b'"), 1/0\n', "", 1, "1:27"),
++    (b'print "' + E + b'" + 1\n', "", 1, "1:11"),
++    (b'print "' + E + b'"\nprint "' + E + b'" ' + E + b'\n', "", 1, "2:11"),
++    (b'print "a" "b"\n', "", 1, "1:11"),
++    (b'print "abc"def\n', "", 1, "1:12"),
++    (b'print 1 "abc\n', "", 1, "1:9"),
++    (b'print # "abc\n', "", 1, "1:7"),
++    (b'print 1 # "abc\n', "1\n", 0, None),
++    (b'print "a" # \\\n', "a\n", 0, None),
++    (b'let "a" = 1\n', "", 1, "1:5"),
++    (b'"a"\n', "", 1, "1:1"),
++    (b'fn f("a") = 1\n', "", 1, "1:6"),
++    (b'print "a"("b")\n', "", 1, "1:10"),
++    (b'let len = 1\n', "", 1, "1:5"),
++    (b'let str = 1\n', "", 1, "1:5"),
++    (b'fn int(a) = a\n', "", 1, "1:4"),
++    (b'fn f(a, len) = a\n', "", 1, "1:9"),
++    (b'fn f(str) = 1\n', "", 1, "1:6"),
++    (b'let lens = 1\nlet strs = 2\nlet int_ = 3\nprint lens, strs, int_\n', "1 2 3\n", 0, None),
++    # concatenation and repetition
++    (b'print "ab" * 3, 3 * "ab", "ab" * 1\n', "ababab ababab ab\n", 0, None),
++    (b'print "ab" * 0, 0 * "x", 7\n', "  7\n", 0, None),
++    (b'print "" * 9223372036854775807, 9223372036854775807 * "", 1\n', "  1\n", 0, None),
++    (b'print "a" * -1\n', "", 1, "1:11"),
++    (b'print (0 - 3) * "abc"\n', "", 1, "1:15"),
++    (b'print "" * -1\n', "", 1, "1:10"),
++    (b'print "a" * 9223372036854775807\n', "", 1, "1:11"),
++    (b'print len("a" * 1000000), len(1000000 * "a")\n', "1000000 1000000\n", 0, None),
++    (b'print len("a" * 1000001)\n', "", 1, "1:15"),
++    (b'print len("ab" * 500000), len("abc" * 333333)\n', "1000000 999999\n", 0, None),
++    (b'print len("ab" * 500001)\n', "", 1, "1:16"),
++    (b'print len("abc" * 333334)\n', "", 1, "1:17"),
++    (b'print len("' + E + b'" * 1000000), len("' + SM + b'" * 1000000)\n', "1000000 1000000\n", 0, None),
++    (b'print len("' + SM + b'" * 1000001)\n', "", 1, "1:15"),
++    (b'let s = "a" * 1000000\nprint len(s + ""), len("" + s)\nprint len(s + "b")\n', "1000000 1000000\n", 1, "3:13"),
++    (b'let s = "a" * 500000\nprint len(s + s)\nprint len(s + s + "' + E + b'")\n', "1000000\n", 1, "3:17"),
++    (b'let s = "a" * 600000\nprint 1\nprint len(s + s)\n', "1\n", 1, "3:13"),
++    (b'let s = "abc" * 4\nlet s = s + s\nlet s = s * 2\nprint s, len(s)\n', "abc" * 16 + " 48\n", 0, None),
++    (b'print "x" * 2 + "y" * 3, 2 * "x" * 2\n', "xxyyy xxxx\n", 0, None),
++    (b'print "ab" * 500000\n', "ab" * 500000 + "\n", 0, None),
++    (b'print 1, "ab" * 40000, 2, "' + E + b'" * 70000, 3\n', "1 " + "ab" * 40000 + " 2 " + "é" * 70000 + " 3\n", 0, None),
++    (b'let s = "0123456789" * 6553\nprint s, s, s\n', " ".join(["0123456789" * 6553] * 3) + "\n", 0, None),
++    # kind mixes
++    (b'print 1 + "a"\n', "", 1, "1:9"),
++    (b'print "a" + 1\n', "", 1, "1:11"),
++    (b'print "a" - "b"\n', "", 1, "1:11"),
++    (b'print "a" - 1\n', "", 1, "1:11"),
++    (b'print 1 - "a"\n', "", 1, "1:9"),
++    (b'print "a" / 0\n', "", 1, "1:11"),
++    (b'print 0 / "a"\n', "", 1, "1:9"),
++    (b'print "a" % 2\n', "", 1, "1:11"),
++    (b'print "a" ** 2\n', "", 1, "1:11"),
++    (b'print 2 ** "a"\n', "", 1, "1:9"),
++    (b'print 2 ** -"a"\n', "", 1, "1:12"),
++    (b'print "a" * "b"\n', "", 1, "1:11"),
++    (b'print -"a"\n', "", 1, "1:7"),
++    (b'print - - "a"\n', "", 1, "1:9"),
++    (b'print "a" + (1/0)\n', "", 1, "1:15"),
++    (b'print "a" - x\n', "", 1, "1:13"),
++    (b'print (1/0) + "a"\n', "", 1, "1:9"),
++    (b'print "a" < (1 % 0)\n', "", 1, "1:16"),
++    (b'print 1, "a", 2 + "b", 3\n', "", 1, "1:17"),
++    (b'print "ok"\nprint "a", 1 + "b"\nprint "no"\n', "ok\n", 1, "2:14"),
++    # comparisons
++    (b'print 1 == "1", 1 != "1", "a" == "a", "a" != "a", "" == "", "x" != 2, "1" == 1\n', "0 1 1 0 1 1 0\n", 0, None),
++    (b'print "ab" < "abc", "Z" < "a", "abc" < "abd", "b" > "abc", "" < "a", "a" <= "a", "a" >= "b"\n',
++     "1 1 1 1 1 1 0\n", 0, None),
++    (b'print "abc" > "ab", "abc" >= "abc", "abc" <= "ab", "" >= "", "" > "", "a" < ""\n', "1 1 0 1 0 0\n", 0, None),
++    (b'print "' + E + b'" < "z", "' + SM + b'" > "' + JP + b'", "' + E + b'" == "' + E + b'", "e" == "' + E + b'"\n',
++     "0 1 1 0\n", 0, None),
++    (b'print "a" + "b" == "ab", "ab" * 2 == "abab", str(12) == "12", "a\\tb" == "a\tb"\n', "1 1 1 1\n", 0, None),
++    (b'print "a" < 1\n', "", 1, "1:11"),
++    (b'print 1 < "a"\n', "", 1, "1:9"),
++    (b'print 1 >= "a"\n', "", 1, "1:9"),
++    (b'print "a" <= 1\n', "", 1, "1:11"),
++    (b'print "a" > 0\n', "", 1, "1:11"),
++    (b'print ("a" == "a") + 1, not "a" == "b"\n', "2 1\n", 0, None),
++    (b'print "a" < "b" < "c"\n', "", 1, "1:17"),
++    # conditions
++    (b'print not "a"\n', "", 1, "1:7"),
++    (b'print not ""\n', "", 1, "1:7"),
++    (b'print not not "a"\n', "", 1, "1:11"),
++    (b'print "a" and 1\n', "", 1, "1:11"),
++    (b'print 1 and "a"\n', "", 1, "1:9"),
++    (b'print 0 and "x", 1 or "x"\n', "0 1\n", 0, None),
++    (b'print 0 or "x"\n', "", 1, "1:9"),
++    (b'print "x" or 1\n', "", 1, "1:11"),
++    (b'print 1 and 1 and "x"\n', "", 1, "1:15"),
++    (b'print 0 or 0 or "x"\n', "", 1, "1:14"),
++    (b'print 1 and "x" and 0\n', "", 1, "1:9"),
++    (b'print "x" and (1/0)\n', "", 1, "1:11"),
++    (b'print if "yes" then 1 else 0\n', "", 1, "1:7"),
++    (b'print if "" then 1 else 0\n', "", 1, "1:7"),
++    (b'print 1 + (if "a" then 1 else 0)\n', "", 1, "1:12"),
++    (b'print if 1 then "a" else 2, if 0 then "a" else 2, if 0 then 1/0 else "z"\n', "a 2 z\n", 0, None),
++    (b'print if 1 then if "c" then 1 else 2 else 3\n', "", 1, "1:17"),
++    (b'print if "a" == "a" then "same" else "diff"\n', "same\n", 0, None),
++    # built-ins
++    (b'print abs("a")\n', "", 1, "1:7"),
++    (b'print min(1, "a")\n', "", 1, "1:7"),
++    (b'print min("a", 1)\n', "", 1, "1:7"),
++    (b'print max("a")\n', "", 1, "1:7"),
++    (b'print max(1, 2, "a", 4)\n', "", 1, "1:7"),
++    (b'print gcd("a", 1)\n', "", 1, "1:7"),
++    (b'print gcd(1, "a")\n', "", 1, "1:7"),
++    (b'print 1 + gcd(4, "a")\n', "", 1, "1:11"),
++    (b'print abs("a", 1)\n', "", 1, "1:7"),
++    (b'print gcd("a")\n', "", 1, "1:7"),
++    (b'print len(1)\n', "", 1, "1:7"),
++    (b'print len()\n', "", 1, "1:7"),
++    (b'print len("a", "b")\n', "", 1, "1:7"),
++    (b'print str()\n', "", 1, "1:7"),
++    (b'print str(1, 2)\n', "", 1, "1:7"),
++    (b'print int()\n', "", 1, "1:7"),
++    (b'print int("1", "2")\n', "", 1, "1:7"),
++    (b'print len, 1\n', "", 1, "1:7"),
++    (b'print 1 + str\n', "", 1, "1:11"),
++    (b'print int\n', "", 1, "1:7"),
++    (b'print len(1/0)\n', "", 1, "1:12"),
++    (b'print len(""), len("a"), len("a\\nb"), len("\\\\\\""), len(str(1000))\n', "0 1 3 2 4\n", 0, None),
++    (b'print str(-5) + "x", str("a"), str(0), str(007), str(str(1))\n', "-5x a 0 7 1\n", 0, None),
++    (("print str(%s), len(str(%s)), str(%s)\n" % (MIN, MIN, MAX)).encode(),
++     "-9223372036854775808 20 9223372036854775807\n", 0, None),
++    (b'print int("42"), int("-42"), int("+42"), int("007"), int("-0"), int("+0"), int(5), int(-5)\n',
++     "42 -42 42 7 0 0 5 -5\n", 0, None),
++    (b'print int("9223372036854775807"), int("-9223372036854775808"), int("+9223372036854775807")\n',
++     "9223372036854775807 -9223372036854775808 9223372036854775807\n", 0, None),
++    (b'print int("' + b"0" * 60 + b'1"), int("-' + b"0" * 60 + b'9223372036854775808")\n',
++     "1 -9223372036854775808\n", 0, None),
++    (b'print int(str(123)) + 1, str(int("12")) + "3", int("1" + "2") * 2\n', "124 123 24\n", 0, None),
++    (b'print int("12x")\n', "", 1, "1:7"),
++]
++for bad in ['9223372036854775808', '-9223372036854775809', '+9223372036854775808', '18446744073709551616',
++            '18446744073709551617', '99999999999999999999999999', '-99999999999999999999999999', '', '+', '-',
++            ' 1', '1 ', '1_0', '0x10', '１', '+-1', '--1', '1.0', '1e3', 'a', '-a', '1\\n', '\\t1', '+ 1', '1+',
++            '12ab', 'é', '٣']:
++    CASES.append((('print 7\nprint 1 + int("%s")\n' % bad).encode(), "7\n", 1, "2:11"))
++CASES += [
++    # strings as values in bindings and calls
++    (b'let s = "a"\nlet s = s + s\nfn f() = s\nprint f(), s\nlet s = 1\nprint s\nfn s() = "z"\nprint s()\n',
++     "aa aa\n1\nz\n", 0, None),
++    (b'let s = "x"\nfn s() = 1\nlet s = "y"\nlet s = "w" + s\nprint s\n', "wy\n", 0, None),
++    (b'let s = "x"\nprint s()\n', "", 1, "2:7"),
++    (b'let s = "x"\nprint s(1/0)\n', "", 1, "2:7"),
++    (b'fn f(a) = a()\nprint f("s")\n', "", 1, "1:11"),
++    (b'fn f(a, b) = a + b\nprint f("x", "y"), f(1, 2)\nprint f("x", 2)\n', "xy 3\n", 1, "1:16"),
++    (b'fn f(a, b) = a\nprint f("x", "y"), f("p" + "q", 1), f(1, "p" * 3)\n', "x pq 1\n", 0, None),
++    (b'fn f(a, b, c) = c + b + a + a\nprint f("1", "2", "3")\n', "3211\n", 0, None),
++    (b'fn f(a) = 5\nlet s = "keep"\nprint f(s), f(s), s, f(s + s), s\n', "5 5 keep 5 keep\n", 0, None),
++    (b'fn rep(s, n) = if n == 0 then "" else s + rep(s, n - 1)\nprint rep("ab", 5), len(rep("' + E + b'", 2000))\n',
++     "ababababab 2000\n", 0, None),
++    (b'fn r(n, acc) = if n == 0 then acc else r(n - 1, acc + "x")\nprint len(r(9999, ""))\n', "9999\n", 0, None),
++    (b'fn r(n, acc) = if n == 0 then acc else r(n - 1, acc + "x")\nprint len(r(10000, ""))\n', "", 1, "1:40"),
++    (b'fn f(n) = if n == 0 then 0 else len("ab" * 100000) + f(n - 1)\nprint f(3000)\n', "600000000\n", 0, None),
++    (b'fn f(n, s) = if n == 0 then len(s) else f(n - 1, s + s)\nprint f(19, "x")\nprint f(20, "ab")\n',
++     "524288\n", 1, "1:52"),
++    (b'fn pad(s, n) = if len(s) >= n then s else pad(" " + s, n)\nprint pad(str(42), 6) + "|"\n', "    42|\n", 0, None),
++    (b'fn f(s) = if s == "" then 0 else 1\nprint f(""), f("a"), f(0)\n', "0 1 1\n", 0, None),
++    (b'fn f(s) = s < "m"\nprint f("a"), f("z")\nprint f(1)\n', "1 0\n", 1, "1:13"),
++    (b'let a = "x"\nlet b = a\nlet a = 5\nprint b, a\nlet b = b * 3\nprint b\n', "x 5\nxxx\n", 0, None),
++    (b'let x = "s"\nlet x = x\nlet x = x\nprint x, x, x\n', "s s s\n", 0, None),
++    (b'print "a"\nprint y\n', "a\n", 1, "2:7"),
++]
++CASES += [
++    (b'print ' + b' + '.join([b'"a"'] * 10001) + b'\n', "a" * 10001 + "\n", 0, None),
++    (b'print ' + b', '.join([b'"s%d"' % i for i in range(10000)]) + b'\n',
++     " ".join("s%d" % i for i in range(10000)) + "\n", 0, None),
++    (b'print len("' + b"a" * 1500000 + b'"), 1\n', "1500000 1\n", 0, None),
++    (b'let s = "' + b"a" * 1000001 + b'"\nprint len(s), len(str(s))\nprint len(s + "")\n', "1000001 1000001\n", 1, "3:13"),
++    (b'let s = "' + b"a" * 1000001 + b'"\nprint len(s * 1)\n', "", 1, "2:13"),
++    (b'print "' + E * 100000 + b'" + 1\n', "", 1, "1:100010"),
++    (b"".join(b'let v%d = "%d"\n' % (i, i) for i in range(20000)) + b"print v0 + v19999 + v12345\n",
++     "01999912345\n", 0, None),
++    (b"".join(b'let s = "ab" * %d\nprint len(s)\n' % (i * 37) for i in range(3000)),
++     "".join("%d\n" % (i * 74) for i in range(3000)), 0, None),
++    (b'let s = ""\n' + b'let s = s + "ab"\n' * 20000 + b'print len(s)\n', "40000\n", 0, None),
++    (b'fn f(n) = if n == 0 then "" else str(n) + f(n - 1)\n' + b'print len(f(2000))\n' * 200,
++     "6893\n" * 200, 0, None),
++]
++
++# moving the last read of a parameter, appending in place
++CASES += [
++    (b'fn f(a) = a + a\nprint f("x"), f("ab") + f("c")\n', "xx ababcc\n", 0, None),
++    (b'fn f(a) = (a + "1") + (a + "2")\nlet s = "k"\nprint f(s), s, f(s + s), s\n', "k1k2 k kk1kk2 k\n", 0, None),
++    (b'fn f(a, b) = a + b + a + b\nprint f("p", "q"), f("p" + "q", "r" * 2)\n', "pqpq pqrrpqrr\n", 0, None),
++    (b'fn g(a, b) = a + "|" + b\nfn f(a) = g(a + "x", a) + g(a, a + "y") + a\nprint f("m"), f("m" + "n")\n',
++     "mx|mm|mym mnx|mnmn|mnymn\n", 0, None),
++    (b'fn f(a) = if len(a) > 5 then a else f(a + "x") + a\nprint f("ab"), f("abcdefg")\n',
++     "abxxxxabxxxabxxabxab abcdefg\n", 0, None),
++    (b'fn f(a) = if a == "" then a else a\nlet s = "v" + "w"\nprint f(s), s, f(""), f(s + "1") + "2", s\n',
++     "vw vw  vw12 vw\n", 0, None),
++    (b'let s = "a" + "b"\nlet t = s + "c"\nlet u = t + "d" + "e" + "f" + "g" + "h" + "i" + "j"\nprint s, t, u\n',
++     "ab abc abcdefghij\n", 0, None),
++    (b'fn id(a) = a\nlet s = id("a" + "b")\nlet t = id(s) + "c"\nlet u = id(id(s) + "d") + "e"\nprint s, t, u, id(s)\n',
++     "ab abc abde ab\n", 0, None),
++    (b'fn two(a) = id(a) + id(a)\nfn id(a) = a\nlet s = "x" + "y"\nprint two(s), two(s + "z"), s\n',
++     "xyxy xyzxyz xy\n", 0, None),
++    (b'fn f(a, n) = if n == 0 then a else f(a + str(n), n - 1) + "," + a\nprint f("", 3)\n',
++     "321,32,3,\n", 0, None),
++    (b'fn f(a) = len(a) + len(a + "12345678") + len(a)\nprint f(""), f("abc"), f("x" * 100)\n', "8 17 308\n", 0, None),
++    (b'fn f(n) = n * 2 + n\nfn g(a, b) = b\nprint f(7), g(1, 2), g("a", "b")\n', "21 2 b\n", 0, None),
++    (b'fn r(n, acc) = if n == 0 then acc else r(n - 1, acc + "0123456789")\n'
++     b'let s = r(9999, "")\nprint len(s), s == "0123456789" * 9999, len(r(5, "ab"))\n', "99990 1 52\n", 0, None),
++    (b'fn r(n, acc) = if n == 0 then len(acc) else r(n - 1, acc + "' + b"x" * 100 + b'")\nprint r(9999, "")\n',
++     "999900\n", 0, None),
++    (b'fn d(n, s) = if n == 0 then s else d(n - 1, s + s)\nlet s = d(18, "ab")\nprint len(s), s == "ab" * 262144\n'
++     b'print len(d(20, "a"))\n', "524288 1\n", 1, "1:47"),
++]
++
+ def main():
+     failed = 0
+     with tempfile.TemporaryDirectory() as d:
+@@ -210,7 +454,7 @@ def main():
+                 f.write(prog)
+             p = subprocess.run([EMBER, path], capture_output=True, timeout=20)
+             err = p.stderr.decode("utf-8", "replace")
+-            ok = p.stdout.decode() == out and p.returncode == code
++            ok = p.stdout.decode("utf-8", "replace") == out and p.returncode == code
+             if pos is None:
+                 ok = ok and err == ""
+             else:
+@@ -219,7 +463,7 @@ def main():
+                 failed += 1
+                 print("FAIL #%d %r" % (i, prog[:120]))
+                 print("   want", repr(out[:120]), code, pos)
+-                print("   got ", repr(p.stdout.decode()[:120]), p.returncode, repr(err[:120]))
++                print("   got ", repr(p.stdout.decode("utf-8", "replace")[:120]), p.returncode, repr(err[:120]))
+ 
+         # command-line errors
+         def cli(args, want_out=""):
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index d2bb216..6db285d 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ import ref  # noqa: E402
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+-EMBER = os.path.join(ROOT, "build", "ember")
++EMBER = os.environ.get("EMBER_BIN") or os.path.join(ROOT, "build", "ember")
+ 
+ INTS = ["0", "1", "2", "3", "5", "7", "10", "007", "63", "64", "100", "1000",
+         "9223372036854775807", "9223372036854775808", "4611686018427387904",
+@@ -27,12 +27,26 @@ ALLTOK = INTS[:8] + NAMES + BINOPS + ["(", ")", ",", "=", "not", "if", "then", "
+                                       "print", "-", "#", "$", "!", "é", "@", "\t", ".", "&"]
+ 
+ 
++STRS = ['""', '"a"', '"b"', '"ab"', '"abc"', '"Z"', '"é"', '"😀"', '"日本"', '"a#b"', '" "', '"12"',
++        '"-5"', '"+7"', '"007"', '"9223372036854775807"', '"-9223372036854775808"', '"9223372036854775808"',
++        '"-9223372036854775809"', '"1x"', '" 1"', '"+"', '"-"', '"\\n"', '"\\t"', '"\\""', '"\\\\"',
++        '"x\\ty\\n"', '"é\\"ü"', '"if"', '"0"', '"-0"', '"+0"', '"00000000000000000000000000012"',
++        '"１２"', '"a\\\\"', '"\\\\\\""']
++BADSTRS = ['"abc', '"a\\q"', '"a\\', '"é\\x"', '"\\"', '"日本\\0 x"', '"', '"a\\ "', '"é😀', '"ab\\N"']
++ALLTOK += STRS[:12] + BADSTRS + ['"', "\\", "len", "str", "int"]
++NAMES += ["len", "str", "int", "s", "t", "u"]
++RT_MSGS = ("integer overflow", "division by zero", "negative exponent", "undefined name", "not a value",
++           "not a function", "wrong number of arguments", "recursion limit", "type error",
++           "negative repeat count", "string too long", "invalid integer")
++
++
+ class Gen:
+     def __init__(self, rnd):
+         self.r = rnd
+-        self.fn_arity = {}
+-        self.vars = []
++        self.fns = {}                     # name -> (param types, return type)
++        self.vars = {}                    # name -> type
+         self.clean = rnd.random() < 0.6   # mostly well-formed, mostly defined names
++        self.strings = rnd.random() < 0.8
+ 
+     def intlit(self):
+         r = self.r
+@@ -44,19 +58,78 @@ class Gen:
+             return r.choice(["9223372036854775807", "4611686018427387904", "3037000500", "4294967296"])
+         return r.choice(INTS)
+ 
+-    def expr(self, d, params):
++    def strlit(self):
++        r = self.r
++        x = r.random()
++        if x < 0.01:
++            return r.choice(BADSTRS)
++        if x < 0.75:
++            return r.choice(STRS)
++        parts = []
++        for _ in range(r.randint(0, 6)):
++            parts.append(r.choice(["a", "b", "z", "A", "0", "9", " ", "#", "é", "ü", "😀", "日", "\\n", "\\t",
++                                   "\\\"", "\\\\", "-", "+", "(", "'", "\t"]))
++        return '"' + "".join(parts) + '"'
++
++    def pick(self, params, want):
++        """A name of the wanted type, or None."""
+         r = self.r
++        c = [n for n, t in params.items() if t == want or want == "any"]
++        c2 = [n for n, t in self.vars.items() if (t == want or want == "any") and n not in params]
++        if c and (not c2 or r.random() < 0.6):
++            return r.choice(c)
++        if c2:
++            return r.choice(c2)
++        return None
++
++    def expr(self, d, params, want="int"):
++        r = self.r
++        if not self.strings:
++            want = "int"
++        elif r.random() < (0.03 if self.clean else 0.15):
++            want = r.choice(["int", "str"])     # deliberate kind confusion
+         if d <= 0 or r.random() < 0.25:
+             x = r.random()
+             if x < 0.5:
+-                return [self.intlit()]
+-            if x < 0.75 and params:
+-                return [r.choice(params)]
+-            if self.clean and self.vars and r.random() < 0.93:
+-                return [r.choice(self.vars)]
++                return [self.strlit() if want == "str" else self.intlit()]
++            n = self.pick(params, want)
++            if n is not None and r.random() < 0.95:
++                return [n]
++            if self.clean and r.random() < 0.9:
++                return [self.strlit() if want == "str" else self.intlit()]
+             return [r.choice(NAMES)]
+         x = r.random()
+-        if x < 0.45:
++        if want == "str" and x < 0.55:
++            y = r.random()
++            if y < 0.45:
++                a, b = self.expr(d - 1, params, "str"), self.expr(d - 1, params, "str")
++                return self.wrap(a) + ["+"] + self.wrap(b)
++            if y < 0.75:
++                a = self.expr(d - 1, params, "str")
++                if r.random() < 0.8:
++                    n = [r.choice(["0", "1", "2", "3", "5", "-1", "100", "1000", "9223372036854775807",
++                                   "1000000", "1000001", "500000", "333334", "250001"])]
++                    if n[0][0] == "-":
++                        n = ["(", "-", n[0][1:], ")"]
++                else:
++                    n = self.wrap(self.expr(d - 1, params, "int"))
++                a = self.wrap(a)
++                return a + ["*"] + n if r.random() < 0.6 else n + ["*"] + a
++            return ["str", "("] + self.expr(d - 1, params, r.choice(["int", "int", "str"])) + [")"]
++        if want == "int" and self.strings and x < 0.3:
++            y = r.random()
++            if y < 0.3:
++                return ["len", "("] + self.expr(d - 1, params, "str") + [")"]
++            if y < 0.5:
++                return ["int", "("] + self.expr(d - 1, params, r.choice(["int", "str", "str"])) + [")"]
++            op = r.choice(["==", "!=", "<", "<=", ">", ">="])
++            ta = "str"
++            tb = "str" if r.random() < 0.9 or op not in ("==", "!=") else "int"
++            if r.random() < 0.3 and op in ("==", "!="):
++                ta, tb = tb, ta
++            a, b = self.expr(d - 1, params, ta), self.expr(d - 1, params, tb)
++            return ["("] + self.wrap(a) + [op] + self.wrap(b) + [")"]
++        if x < 0.45 and want == "int":
+             op = r.choice(BINOPS)
+             a, b = self.expr(d - 1, params), self.expr(d - 1, params)
+             if self.clean and r.random() < 0.97:
+@@ -66,63 +139,83 @@ class Gen:
+                     b = ["("] + b + [")"]
+             return a + [op] + b
+         if x < 0.55:
+-            return ["("] + self.expr(d - 1, params) + [")"]
+-        if x < 0.63:
++            return ["("] + self.expr(d - 1, params, want) + [")"]
++        if x < 0.63 and want == "int":
+             return ["-"] + self.expr(d - 1, params)
+-        if x < 0.68:
++        if x < 0.68 and want == "int":
+             if self.clean:
+                 return ["(", "not"] + self.expr(d - 1, params) + [")"]
+             return ["not"] + self.expr(d - 1, params)
+-        if x < 0.78:
+-            t = ["if"] + self.expr(d - 1, params) + ["then"] + self.expr(d - 1, params) + \
+-                ["else"] + self.expr(d - 1, params)
++        if x < 0.8:
++            t = ["if"] + self.expr(d - 1, params) + ["then"] + self.expr(d - 1, params, want) + \
++                ["else"] + self.expr(d - 1, params, want)
+             if r.random() < 0.8 or self.clean:
+                 t = ["("] + t + [")"]
+             return t
+         # call
+-        name = r.choice(NAMES + params) if r.random() < 0.3 else r.choice(
+-            ["abs", "min", "max", "gcd"] + list(self.fn_arity) * 2 + ["f", "g"])
+-        if name in self.fn_arity and r.random() < 0.85:
+-            n = self.fn_arity[name]
+-        elif name == "abs" and r.random() < 0.8:
+-            n = 1
++        good = [n for n, (pt, rt) in self.fns.items() if rt == want]
++        if good and r.random() < 0.7:
++            name = r.choice(good)
++        elif r.random() < 0.3:
++            name = r.choice(NAMES + list(params))
++        else:
++            name = r.choice(["abs", "min", "max", "gcd"] + list(self.fns) * 2 + ["f", "g"])
++        if name in self.fns and r.random() < 0.9:
++            types = self.fns[name][0]
++        elif name in ("abs", "len", "str", "int") and r.random() < 0.8:
++            types = ["str" if name == "len" else "int"]
+         elif name == "gcd" and r.random() < 0.8:
+-            n = 2
++            types = ["int", "int"]
+         else:
+-            n = r.randint(0, 3)
++            types = ["int"] * r.randint(0, 3)
+         t = [name, "("]
+-        for i in range(n):
++        for i, ty in enumerate(types):
+             if i:
+                 t.append(",")
+-            t += self.expr(d - 1, params)
++            t += self.expr(d - 1, params, ty)
+         return t + [")"]
+ 
++    def wrap(self, a):
++        if len(a) > 1 and a[0] != "(" or self.r.random() < 0.05:
++            return ["("] + a + [")"]
++        if len(a) > 1 and a.count("(") != 1 and self.clean:
++            return ["("] + a + [")"]
++        return a
++
++    def ty(self):
++        return "str" if self.strings and self.r.random() < 0.4 else "int"
++
+     def statement(self):
+         r = self.r
+         x = r.random()
+         if x < 0.3:
+-            name = r.choice(NAMES[:12] if r.random() < 0.95 else NAMES)
+-            t = ["let", name, "="] + self.expr(r.randint(0, 4), [])
+-            if name not in self.vars:
+-                self.vars.append(name)
++            ty = self.ty()
++            pool = ["s", "t", "u"] if ty == "str" else NAMES[:6]
++            name = r.choice(pool if r.random() < 0.95 else NAMES)
++            t = ["let", name, "="] + self.expr(r.randint(0, 4), {}, ty)
++            self.vars[name] = ty
++            self.fns.pop(name, None)
+             return t
+         if x < 0.5:
+             name = r.choice(NAMES[6:11] if r.random() < 0.9 else NAMES)
+             n = r.randint(0, 3)
+-            params = r.sample(NAMES[:8], n) if r.random() < 0.95 else [r.choice(NAMES) for _ in range(n)]
++            names = r.sample(NAMES[:8], n) if r.random() < 0.95 else [r.choice(NAMES) for _ in range(n)]
++            params = {p: self.ty() for p in names}
++            rt = self.ty()
+             t = ["fn", name, "("]
+-            for i, p in enumerate(params):
++            for i, p in enumerate(names):
+                 if i:
+                     t.append(",")
+                 t.append(p)
+-            t += [")", "="] + self.expr(r.randint(0, 4), params)
+-            self.fn_arity[name] = n
++            t += [")", "="] + self.expr(r.randint(0, 4), params, rt)
++            self.fns[name] = ([params[p] for p in names] if len(params) == n else ["int"] * n, rt)
++            self.vars.pop(name, None)
+             return t
+         t = ["print"]
+         for i in range(r.randint(1, 3)):
+             if i:
+                 t.append(",")
+-            t += self.expr(r.randint(0, 4), [])
++            t += self.expr(r.randint(0, 4), {}, self.ty())
+         return t
+ 
+     def join(self, toks):
+@@ -141,7 +234,7 @@ class Gen:
+         if x < 0.05:
+             s = r.choice([" ", "\t", "   "]) + s
+         if x > 0.9:
+-            s += r.choice([" ", "  ", "\t", " # comment é ü", "# x", " #", " # 日本語 $ !"])
++            s += r.choice([" ", "  ", "\t", " # comment é ü", "# x", " #", " # 日本語 $ !", ' # "open', '# \\'])
+         return s
+ 
+     def program(self):
+@@ -174,10 +267,118 @@ class Gen:
+         data = text.encode("utf-8")
+         if mutate and r.random() < 0.1 and data:
+             i = r.randrange(len(data))
+-            data = data[:i] + bytes([r.choice([0, 13, 255, 0xC3, 12, 11, 127, 96, 36, 126, 10])]) + data[i + 1:]
++            data = data[:i] + bytes([r.choice([0, 13, 255, 0xC3, 12, 11, 127, 96, 36, 126, 10, 34, 92])]) + data[i + 1:]
+         return data
+ 
+ 
++class StrGen:
++    """Well-typed string programs: most run to the end, so values get compared."""
++
++    LITS = ['""', '"a"', '"b"', '"ab"', '"xyz"', '"é"', '"😀"', '"日本"', '" "', '"12"', '"-5"', '"0"',
++            '"abcdefgh"', '"abcdefghi"', '"0123456789abcdef0123456"', '"0123456789abcdef01234567"', '"\\n"',
++            '"q\\"q"', '"a b"', '"abcdefg"']
++
++    def __init__(self, rnd):
++        self.r = rnd
++        self.fns = []      # (name, [param types], return type)
++        self.vars = {}     # name -> type
++
++    def names(self, env, ty):
++        out = [n for n, t in env.items() if t == ty]
++        out += [n for n, t in self.vars.items() if t == ty and n not in env]
++        return out
++
++    def call(self, d, env, ty):
++        c = [f for f in self.fns if f[2] == ty]
++        if not c:
++            return None
++        name, pts, _ = self.r.choice(c)
++        return name + "(" + ", ".join(self.s(d - 1, env) if t == "str" else self.i(d - 1, env) for t in pts) + ")"
++
++    def s(self, d, env):
++        r = self.r
++        ns = self.names(env, "str")
++        if d <= 0 or r.random() < 0.2:
++            if ns and r.random() < 0.7:
++                return r.choice(ns)
++            return r.choice(self.LITS)
++        x = r.random()
++        if x < 0.4:
++            return "(" + self.s(d - 1, env) + " + " + self.s(d - 1, env) + ")"
++        if x < 0.55:
++            n = r.choice(["0", "1", "2", "3", "4", "7", "30", self.i(d - 1, env)])
++            a = self.s(d - 1, env)
++            return "(" + a + " * " + n + ")" if r.random() < 0.5 else "(" + n + " * " + a + ")"
++        if x < 0.65:
++            return "str(" + (self.i(d - 1, env) if r.random() < 0.7 else self.s(d - 1, env)) + ")"
++        if x < 0.8:
++            return "(if " + self.i(d - 1, env) + " then " + self.s(d - 1, env) + " else " + self.s(d - 1, env) + ")"
++        if x < 0.85:
++            return "(" + self.s(d - 1, env) + ")"
++        c = self.call(d, env, "str")
++        return c if c else self.s(d - 1, env)
++
++    def i(self, d, env):
++        r = self.r
++        ns = self.names(env, "int")
++        if d <= 0 or r.random() < 0.25:
++            if ns and r.random() < 0.6:
++                return r.choice(ns)
++            return str(r.randint(0, 5))
++        x = r.random()
++        if x < 0.25:
++            return "len(" + self.s(d - 1, env) + ")"
++        if x < 0.5:
++            op = r.choice(["==", "!=", "<", "<=", ">", ">="])
++            return "(" + self.s(d - 1, env) + " " + op + " " + self.s(d - 1, env) + ")"
++        if x < 0.6:
++            return "(" + self.i(d - 1, env) + " " + r.choice(["+", "-", "*", "%", "and", "or", "<", "=="]) + " " + \
++                self.i(d - 1, env) + ")"
++        if x < 0.68:
++            return "int(str(" + self.i(d - 1, env) + "))"
++        if x < 0.74:
++            return "int(" + r.choice(['"12"', '"-7"', '"+3"', '"0"']) + " + str(" + self.i(d - 1, env) + "))"
++        if x < 0.8:
++            return "(" + self.s(d - 1, env) + " == " + self.i(d - 1, env) + ")"
++        if x < 0.9:
++            return "(if " + self.i(d - 1, env) + " then " + self.i(d - 1, env) + " else " + self.i(d - 1, env) + ")"
++        c = self.call(d, env, "int")
++        return c if c else self.i(d - 1, env)
++
++    def program(self):
++        r = self.r
++        lines = []
++        for k in range(r.randint(2, 12)):
++            x = r.random()
++            if x < 0.3:
++                name = "f%d" % r.randint(0, 3)
++                pn = r.sample(["a", "b", "c", "s", "n"], r.randint(0, 4))
++                env = {q: r.choice(["str", "str", "int"]) for q in pn}
++                ty = r.choice(["str", "str", "int"])
++                body = self.s(r.randint(1, 5), env) if ty == "str" else self.i(r.randint(1, 5), env)
++                lines.append("fn %s(%s) = %s" % (name, ", ".join(pn), body))
++                self.fns = [f for f in self.fns if f[0] != name] + [(name, [env[q] for q in pn], ty)]
++            elif x < 0.6:
++                ty = r.choice(["str", "str", "int"])
++                name = r.choice(["s", "t", "u", "v"] if ty == "str" else ["n", "m", "k"])
++                lines.append("let %s = %s" % (name, self.s(r.randint(1, 4), {}) if ty == "str"
++                                                else self.i(r.randint(1, 4), {})))
++                self.vars[name] = ty
++            else:
++                es = [self.s(r.randint(0, 4), {}) if r.random() < 0.7 else self.i(r.randint(0, 4), {})
++                      for _ in range(r.randint(1, 4))]
++                lines.append("print " + ", ".join(es))
++        return ("\n".join(lines) + "\n").encode("utf-8")
++
++
++def valid_utf8(data):
++    try:
++        data.decode("utf-8")
++        return True
++    except UnicodeDecodeError:
++        return False
++
++
+ ERR_RE = re.compile(r"^error: (\d+):(\d+): (.*)\n$")
+ 
+ 
+@@ -191,7 +392,10 @@ def main():
+     with tempfile.TemporaryDirectory() as d:
+         path = os.path.join(d, "p.em")
+         for n in range(count):
+-            data = Gen(rnd).program()
++            data = StrGen(rnd).program() if rnd.random() < 0.3 else Gen(rnd).program()
++            if not valid_utf8(data) and b'"' in data:
++                stats["skipped"] += 1      # invalid UTF-8 inside a literal is unspecified
++                continue
+             try:
+                 out, code, err = ref.run(data)
+             except RecursionError:
+@@ -210,7 +414,7 @@ def main():
+             if m:
+                 got_err = (int(m.group(1)), int(m.group(2)), m.group(3))
+             bad = []
+-            if p.stdout.decode() != out:
++            if p.stdout.decode("utf-8", "replace") != out:
+                 bad.append("stdout")
+             if p.returncode != code:
+                 bad.append("exit")
+@@ -219,9 +423,7 @@ def main():
+             elif err is not None:
+                 if err[:2] != got_err[:2]:
+                     bad.append("error position")
+-                elif out or err[2] in ("integer overflow", "division by zero", "negative exponent",
+-                                       "undefined name", "not a value", "not a function",
+-                                       "wrong number of arguments", "recursion limit"):
++                elif out or err[2] in RT_MSGS:
+                     if err[2] != got_err[2]:
+                         bad.append("error message")
+             if bad:
+@@ -230,13 +432,11 @@ def main():
+                 print(repr(data))
+                 print(data.decode("utf-8", "replace"))
+                 print("--- expected", repr(out), code, err)
+-                print("--- got     ", repr(p.stdout.decode()), p.returncode, repr(p.stderr.decode("utf-8", "replace")))
++                print("--- got     ", repr(p.stdout.decode("utf-8", "replace")), p.returncode, repr(p.stderr.decode("utf-8", "replace")))
+                 sys.exit(1)
+             if err is None:
+                 stats["ok"] += 1
+-            elif out == "" and err[2] not in ("integer overflow", "division by zero", "negative exponent",
+-                                              "undefined name", "not a value", "not a function",
+-                                              "wrong number of arguments", "recursion limit"):
++            elif out == "" and err[2] not in RT_MSGS:
+                 stats["syntax"] += 1
+             else:
+                 stats["runtime"] += 1
+diff --git a/tests/fuzz_many.sh b/tests/fuzz_many.sh
+new file mode 100644
+index 0000000..76a43d4
+--- /dev/null
++++ b/tests/fuzz_many.sh
+@@ -0,0 +1,21 @@
++#!/bin/bash
++# Run several fuzz.py seeds in parallel: fuzz_many.sh COUNT SEED...
++cd "$(dirname "$0")/.." || exit 1
++count=$1
++shift
++mkdir -p build
++for seed in "$@"; do
++    python3 tests/fuzz.py "$count" "$seed" > "build/fuzz.$seed.log" 2>&1 &
++done
++wait
++status=0
++for seed in "$@"; do
++    if ! grep -q '^all agree' "build/fuzz.$seed.log"; then
++        status=1
++        echo "=== seed $seed"
++        tail -n 14 "build/fuzz.$seed.log"
++    else
++        tail -n 1 "build/fuzz.$seed.log"
++    fi
++done
++exit $status
+diff --git a/tests/leak.sh b/tests/leak.sh
+new file mode 100644
+index 0000000..aba24e5
+--- /dev/null
++++ b/tests/leak.sh
+@@ -0,0 +1,55 @@
++#!/bin/bash
++# Memory stays bounded when strings are created and dropped many times.
++# Prints the peak resident set size of each run; none should be large.
++cd "$(dirname "$0")/.." || exit 1
++T=$(mktemp -d)
++trap 'rm -rf "$T"' EXIT
++E=build/ember
++
++run() {
++    echo "--- $1"
++    /usr/bin/time -f "exit=%x  peak=%M KiB  time=%es" $E "$T/$1.em" | cut -c1-200
++}
++
++cat > "$T/big.em" <<'EOF'
++let s = "ab" * 100000
++fn g(a, b) = len(a)
++fn h(a, b) = a
++fn f(n) = if n == 0 then 0 else len(s + s) + (s == s) + (s < s) + len(str(s)) + (s != 1) + (2 == s) + len(s * 2) + len(2 * s) + g(s, s + "x") + len(h(s + "y", s)) + (if s + "a" == s then 1 else 0) + (s + "b" > s + "a") + f(n - 1)
++print f(3000)
++EOF
++run big
++
++cat > "$T/small.em" <<'EOF'
++let s = "ab"
++fn g(a, b) = len(a)
++fn h(a, b) = a
++fn f(n) = if n == 0 then 0 else len(s + s) + (s == s) + (s < s) + len(str(n)) + int(str(n) + "0") + (s != 1) + len(s * 20) + len(200 * s) + g(s, s + "x") + len(h(s + "y", s)) + (str(n) == s) + f(n - 1)
++fn loop(k) = if k == 0 then 0 else f(9000) * 0 + loop(k - 1)
++print loop(300)
++EOF
++run small
++
++cat > "$T/rebind.em" <<'EOF'
++fn mk(n) = "0123456789" * n
++fn spin(n) = if n == 0 then 0 else len(mk(n * 10)) + spin(n - 1)
++EOF
++for i in $(seq 1 400); do
++    printf 'let a = mk(%d)\nlet b = a + a\nlet a = b + "!"\nfn b() = 1\nlet t = spin(50)\n' $((i * 100)) >> "$T/rebind.em"
++done
++echo 'print len(a), t' >> "$T/rebind.em"
++run rebind
++
++cat > "$T/grow.em" <<'EOF'
++fn r(n, acc) = if n == 0 then len(acc) else r(n - 1, acc + "0123456789")
++fn loop(k) = if k == 0 then 0 else r(9000, "") * 0 + 1 + loop(k - 1)
++print loop(20), r(9999, "")
++EOF
++run grow
++
++cat > "$T/print.em" <<'EOF'
++let s = "x" * 1000000
++EOF
++for i in $(seq 1 200); do echo 'print s + "", len(s)' >> "$T/print.em"; done
++echo "--- print"
++/usr/bin/time -f "exit=%x  peak=%M KiB  time=%es" $E "$T/print.em" | wc -c
+diff --git a/tests/limits.sh b/tests/limits.sh
+index dafe11b..4478c0f 100644
+--- a/tests/limits.sh
++++ b/tests/limits.sh
+@@ -19,6 +19,20 @@ echo "--- 200 MB address space"
+ (ulimit -v 200000; $E "$T/d.em"; echo "exit=$?")
+ echo "--- 20 MB address space"
+ (ulimit -v 20000; $E "$T/d.em"; echo "exit=$?")
++printf 'fn h(a, b) = len(a) + b\nfn g(n) = if n == 0 then 0 else h("a" * 100000, g(n - 1))\nprint g(100)\nprint len("ab" * 500000)\nprint len("\xf0\x9f\x98\x80" * 1000000)\nprint g(100)\n' > "$T/s.em"
++echo "--- strings, 24 MB address space (free blocks are given back when short)"
++(ulimit -v 24000; $E "$T/s.em"; echo "exit=$?")
++printf 'fn h(a, b) = len(a) + b\nfn g(n) = if n == 0 then 0 else h("' > "$T/oom.em"
++head -c 200000 /dev/zero | tr '\0' 'x' >> "$T/oom.em"
++printf '" + "y", g(n - 1))\nprint "start"\nprint g(100)\nprint g(2000)\n' >> "$T/oom.em"
++echo "--- strings, out of memory is a clean runtime error"
++(ulimit -v 100000; $E "$T/oom.em"; echo "exit=$?")
++echo "--- long string to /dev/full and to a closed stdout"
++printf 'print "ab" * 500000\nprint 1\n' > "$T/long.em"
++$E "$T/long.em" > /dev/full
++echo "exit=$?"
++$E "$T/long.em" >&-
++echo "exit=$?"
+ echo "--- stdout is /dev/full"
+ $E "$T/fib.em" > /dev/full
+ echo "exit=$?"
+diff --git a/tests/ref.py b/tests/ref.py
+index cb084bf..d663e89 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -10,7 +10,8 @@ import threading
+ IMAX = 9223372036854775807
+ IMIN = -9223372036854775808
+ KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not"}
+-BUILTINS = {"abs", "min", "max", "gcd"}
++BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int"}
++MAXSTR = 1000000
+ SYMS = ["**", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ","]
+ 
+ 
+@@ -68,6 +69,31 @@ class Lexer:
+             if w in KEYWORDS:
+                 return (w, None, col)
+             return ("name", w, col)
++        if c == '"':
++            j = self.i + 1
++            out = []
++            while True:
++                if j >= len(s):
++                    raise SynErr(self.lineno, col, "unterminated string")
++                ch = s[j]
++                if ch == '"':
++                    break
++                if ch == "\\":
++                    nx = s[j + 1] if j + 1 < len(s) else ""
++                    if nx == '"' or nx == "\\":
++                        out.append(nx)
++                    elif nx == "n":
++                        out.append("\n")
++                    elif nx == "t":
++                        out.append("\t")
++                    else:
++                        raise SynErr(self.lineno, j + 1, "bad escape")
++                    j += 2
++                    continue
++                out.append(ch)
++                j += 1
++            self.i = j + 1
++            return ("str", "".join(out), col)
+         for sym in SYMS:
+             if s.startswith(sym, self.i):
+                 self.i += len(sym)
+@@ -154,45 +180,48 @@ class Parser:
+ 
+     def expr(self):
+         if self.tok[0] == "if":
++            p = self.pos()
+             self.adv()
+             c = self.expr()
+             self.expect("then")
+             a = self.expr()
+             self.expect("else")
+             b = self.expr()
+-            return ("if", c, a, b)
++            return ("if", c, a, b, p)
+         return self.or_()
+ 
+     def or_(self):
+         l = self.and_()
+         while self.tok[0] == "or":
++            p = self.pos()
+             self.adv()
+-            l = ("or", l, self.and_())
++            l = ("or", l, self.and_(), p)
+         return l
+ 
+     def and_(self):
+         l = self.not_()
+         while self.tok[0] == "and":
++            p = self.pos()
+             self.adv()
+-            l = ("and", l, self.not_())
++            l = ("and", l, self.not_(), p)
+         return l
+ 
+     def not_(self):
+-        n = 0
++        ps = []
+         while self.tok[0] == "not":
+-            n += 1
++            ps.append(self.pos())
+             self.adv()
+         e = self.compare()
+-        for _ in range(n):
+-            e = ("not", e)
++        for p in reversed(ps):
++            e = ("not", e, p)
+         return e
+ 
+     def compare(self):
+         l = self.sum()
+         if self.tok[0] in ("==", "!=", "<", "<=", ">", ">="):
+-            op = self.tok[0]
++            op, p = self.tok[0], self.pos()
+             self.adv()
+-            return ("cmp", op, l, self.sum())
++            return ("cmp", op, l, self.sum(), p)
+         return l
+ 
+     def sum(self):
+@@ -232,6 +261,10 @@ class Parser:
+             v = self.tok[1]
+             self.adv()
+             return ("int", v)
++        if k == "str":
++            v = self.tok[1]
++            self.adv()
++            return ("str", v)
+         if k == "name":
+             name, p = self.tok[1], self.pos()
+             self.adv()
+@@ -268,7 +301,7 @@ class Interp:
+ 
+     def ev(self, e, env):
+         k = e[0]
+-        if k == "int":
++        if k == "int" or k == "str":
+             return e[1]
+         if k == "name":
+             name, pos = e[1], e[2]
+@@ -279,13 +312,27 @@ class Interp:
+             if name not in self.g:
+                 raise RunErr(pos, "undefined name")
+             v = self.g[name]
+-            if not isinstance(v, int):
++            if isinstance(v, tuple):
+                 raise RunErr(pos, "not a value")
+             return v
+         if k == "bin":
+             op, pos = e[1], e[2]
+             a = self.ev(e[3], env)
+             b = self.ev(e[4], env)
++            sa, sb = isinstance(a, str), isinstance(b, str)
++            if sa or sb:
++                if op == "+" and sa and sb:
++                    if len(a) + len(b) > MAXSTR:
++                        raise RunErr(pos, "string too long")
++                    return a + b
++                if op == "*" and sa != sb:
++                    st, n = (a, b) if sa else (b, a)
++                    if n < 0:
++                        raise RunErr(pos, "negative repeat count")
++                    if len(st) * n > MAXSTR:
++                        raise RunErr(pos, "string too long")
++                    return st * n
++                raise RunErr(pos, "type error")
+             if op == "+":
+                 return chk(a + b, pos)
+             if op == "-":
+@@ -309,24 +356,33 @@ class Interp:
+                         (1 if b == 0 else 0) if a == 0 else (1 if a == 1 or b % 2 == 0 else -1)), pos)
+                 raise RunErr(pos, "integer overflow")
+         if k == "neg":
+-            return chk(-self.ev(e[2], env), e[1])
++            v = self.ev(e[2], env)
++            if isinstance(v, str):
++                raise RunErr(e[1], "type error")
++            return chk(-v, e[1])
+         if k == "cmp":
+             a = self.ev(e[2], env)
+             b = self.ev(e[3], env)
+             op = e[1]
++            if type(a) is not type(b):
++                if op == "==":
++                    return 0
++                if op == "!=":
++                    return 1
++                raise RunErr(e[4], "type error")
+             return int({"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op])
+         if k == "not":
+-            return int(self.ev(e[1], env) == 0)
++            return int(self.cond(e[1], env, e[2]) == 0)
+         if k == "and":
+-            if self.ev(e[1], env) == 0:
++            if self.cond(e[1], env, e[3]) == 0:
+                 return 0
+-            return int(self.ev(e[2], env) != 0)
++            return int(self.cond(e[2], env, e[3]) != 0)
+         if k == "or":
+-            if self.ev(e[1], env) != 0:
++            if self.cond(e[1], env, e[3]) != 0:
+                 return 1
+-            return int(self.ev(e[2], env) != 0)
++            return int(self.cond(e[2], env, e[3]) != 0)
+         if k == "if":
+-            if self.ev(e[1], env) != 0:
++            if self.cond(e[1], env, e[4]) != 0:
+                 return self.ev(e[2], env)
+             return self.ev(e[3], env)
+         if k == "call":
+@@ -338,20 +394,50 @@ class Interp:
+                 if name not in self.g:
+                     raise RunErr(pos, "undefined name")
+                 fn = self.g[name]
+-                if isinstance(fn, int):
++                if not isinstance(fn, tuple):
+                     raise RunErr(pos, "not a function")
+             vals = [self.ev(a, env) for a in args]
+             if fn is None:
++                if name in ("len", "str", "int"):
++                    if len(vals) != 1:
++                        raise RunErr(pos, "wrong number of arguments")
++                    v = vals[0]
++                    if name == "len":
++                        if not isinstance(v, str):
++                            raise RunErr(pos, "type error")
++                        return len(v)
++                    if name == "str":
++                        return v if isinstance(v, str) else str(v)
++                    if isinstance(v, int):
++                        return v
++                    t = v[1:] if v[:1] in ("+", "-") else v
++                    if not t or any(ch not in "0123456789" for ch in t):
++                        raise RunErr(pos, "invalid integer")
++                    t = t.lstrip("0") or "0"
++                    if len(t) > 19:
++                        raise RunErr(pos, "invalid integer")
++                    n = int(t)
++                    if v[0] == "-":
++                        n = -n
++                    if n < IMIN or n > IMAX:
++                        raise RunErr(pos, "invalid integer")
++                    return n
+                 if name == "abs":
+                     if len(vals) != 1:
+                         raise RunErr(pos, "wrong number of arguments")
++                    if isinstance(vals[0], str):
++                        raise RunErr(pos, "type error")
+                     return chk(abs(vals[0]), pos)
+                 if name in ("min", "max"):
+                     if len(vals) < 1:
+                         raise RunErr(pos, "wrong number of arguments")
++                    if any(isinstance(v, str) for v in vals):
++                        raise RunErr(pos, "type error")
+                     return min(vals) if name == "min" else max(vals)
+                 if len(vals) != 2:
+                     raise RunErr(pos, "wrong number of arguments")
++                if any(isinstance(v, str) for v in vals):
++                    raise RunErr(pos, "type error")
+                 a, b = abs(vals[0]), abs(vals[1])
+                 while b:
+                     a, b = b, a % b
+@@ -367,6 +453,12 @@ class Interp:
+             return r
+         raise AssertionError(k)
+ 
++    def cond(self, e, env, pos):
++        v = self.ev(e, env)
++        if isinstance(v, str):
++            raise RunErr(pos, "type error")
++        return v
++
+     def run(self, stmts):
+         for st in stmts:
+             if st is None:
+@@ -408,7 +500,8 @@ def run_big_stack(data):
+ if __name__ == "__main__":
+     with open(sys.argv[1], "rb") as f:
+         out, code, err = run_big_stack(f.read())
+-    sys.stdout.write(out)
++    sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))
++    sys.stdout.flush()
+     if err:
+         sys.stderr.write("error: %d:%d: %s\n" % err)
+     sys.exit(code)

@@ -1,0 +1,814 @@
+ build/stash             | Bin 0 -> 60840 bytes
+ build/stash_asan        | Bin 0 -> 745144 bytes
+ src/main.c              | 375 +++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/fuzz.py           |   2 +
+ tests/fuzz_matrix.sh    |  21 +++
+ tests/keymgmt_runs.py   | 246 +++++++++++++++++++++++++++++++
+ tests/keymgmt_stress.py |  34 +++++
+ tests/list_runs.py      |   2 +-
+ 8 files changed, 675 insertions(+), 5 deletions(-)
+
+diff --git a/build/stash b/build/stash
+new file mode 100755
+index 0000000..97268e8
+Binary files /dev/null and b/build/stash differ
+diff --git a/build/stash_asan b/build/stash_asan
+new file mode 100755
+index 0000000..69a6461
+Binary files /dev/null and b/build/stash_asan differ
+diff --git a/src/main.c b/src/main.c
+index 19f2429..4f3a97a 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -192,6 +192,14 @@ static HField *hmap_unlink(HMap *h, const char *f, size_t flen) {
+     return NULL;
+ }
+ 
++static HMap *hmap_clone(const HMap *src) {
++    HMap *h = hmap_new();
++    for (size_t i = 0; i < src->nb; i++)
++        for (const HField *f = src->buckets[i]; f; f = f->next)
++            hmap_add(h, f->f, f->flen, f->v, f->vlen);
++    return h;
++}
++
+ static List *list_new(void) {
+     List *l = xmalloc(sizeof *l);
+     l->cap = 8;
+@@ -252,6 +260,61 @@ static LElem list_pop_tail(List *l) {
+     return l->a[(l->head + l->count) & (l->cap - 1)];
+ }
+ 
++/* Make room for at least `need` elements in total. */
++static void list_reserve_n(List *l, size_t need) {
++    if (need <= l->cap) return;
++    size_t ncap = l->cap;
++    while (ncap < need) ncap *= 2;
++    LElem *na = xmalloc(ncap * sizeof(LElem));
++    for (size_t i = 0; i < l->count; i++) na[i] = *list_at(l, i);
++    free(l->a);
++    l->a = na;
++    l->cap = ncap;
++    l->head = 0;
++}
++
++/* Insert an element so that it ends up at position `pos` (at most count). Takes ownership of `s`. */
++static void list_insert_at(List *l, size_t pos, char *s, size_t n) {
++    list_reserve(l);
++    if (pos < l->count / 2) {
++        /* nearer the head: move the elements before it one step towards the head */
++        l->head = (l->head + l->cap - 1) & (l->cap - 1);
++        l->count++;
++        for (size_t i = 0; i < pos; i++) *list_at(l, i) = *list_at(l, i + 1);
++    } else {
++        l->count++;
++        for (size_t i = l->count - 1; i > pos; i--) *list_at(l, i) = *list_at(l, i - 1);
++    }
++    LElem *x = list_at(l, pos);
++    x->s = s;
++    x->n = n;
++}
++
++/* Remove the element at position `pos` (below count) and hand it to the caller. */
++static LElem list_remove_at(List *l, size_t pos) {
++    LElem x = *list_at(l, pos);
++    if (pos < l->count / 2) {
++        for (size_t i = pos; i > 0; i--) *list_at(l, i) = *list_at(l, i - 1);
++        l->head = (l->head + 1) & (l->cap - 1);
++    } else {
++        for (size_t i = pos; i + 1 < l->count; i++) *list_at(l, i) = *list_at(l, i + 1);
++    }
++    l->count--;
++    return x;
++}
++
++static List *list_clone(List *src) {
++    List *l = list_new();
++    list_reserve_n(l, src->count);
++    for (size_t i = 0; i < src->count; i++) {
++        LElem *x = list_at(src, i);
++        l->a[i].s = xmemdup(x->s, x->n);
++        l->a[i].n = x->n;
++    }
++    l->count = src->count;
++    return l;
++}
++
+ /* Turn an index (negative: from the tail) into a position; 0 if it is outside the list. */
+ static int list_resolve(const List *l, int64_t idx, size_t *pos) {
+     int64_t len = (int64_t)l->count;
+@@ -389,7 +452,10 @@ enum {
+     U_LSET,  /* the element at position `idx` was replaced: put the old one back */
+     U_FLUSH, /* database `db` was emptied: put back its saved contents `st` */
+     U_SWAP,  /* databases `db` and `idx` were swapped: swap them back */
+-    U_MOVE   /* the key moved from database `db` to database `idx`: move it back */
++    U_MOVE,   /* the key moved from database `db` to database `idx`: move it back */
++    U_RENAME, /* the key `key` was renamed to `field`: give it its old name back */
++    U_LREM,   /* `npos` elements equal to `val` were removed from positions `pos`: reinsert */
++    U_LINS    /* an element was inserted at position `idx`: remove it */
+ };
+ 
+ typedef struct {
+@@ -405,6 +471,8 @@ typedef struct {
+     HMap *h; /* U_KEY: hash value */
+     List *l; /* U_KEY: list value */
+     size_t idx; /* list kinds: a position or a count */
++    size_t *pos; /* U_LREM: the positions the elements had, increasing */
++    size_t npos;
+     char *field;
+     size_t flen;
+     int has_exp;
+@@ -437,6 +505,8 @@ static Undo *undo_new(int kind, const char *key, size_t klen) {
+     u->h = NULL;
+     u->l = NULL;
+     u->idx = 0;
++    u->pos = NULL;
++    u->npos = 0;
+     u->field = NULL;
+     u->flen = 0;
+     u->has_exp = 0;
+@@ -474,11 +544,13 @@ static void undo_take_key_db(int db, Entry *e) {
+ 
+ static void undo_take_key(Entry *e) { undo_take_key_db(g_sel, e); }
+ 
+-/* A key that does not exist is about to be created. */
+-static void undo_absent_key(const char *key, size_t klen) {
+-    if (g_depth > 0) undo_new(U_KEY, key, klen);
++/* A key that does not exist in database `db` is about to be created there. */
++static void undo_absent_key_db(int db, const char *key, size_t klen) {
++    if (g_depth > 0) undo_new(U_KEY, key, klen)->db = db;
+ }
+ 
++static void undo_absent_key(const char *key, size_t klen) { undo_absent_key_db(g_sel, key, klen); }
++
+ /* The entry's expiry is about to change. */
+ static void undo_expiry(const Entry *e) {
+     if (g_depth > 0) {
+@@ -570,6 +642,7 @@ static void undo_truncate(size_t n) {
+         free(u->key);
+         free(u->val);
+         free(u->field);
++        free(u->pos);
+         hmap_free(u->h);
+         list_free(u->l);
+         if (u->st) {
+@@ -602,6 +675,19 @@ static void undo_rollback(size_t mark) {
+             if (m) store_link(st, m);
+             continue;
+         }
++        if (u->kind == U_RENAME) {
++            Entry *m = store_unlink(st, u->field, u->flen);
++            if (m) {
++                store_del(st, u->key, u->klen);
++                free(m->key);
++                m->key = u->key;
++                m->klen = u->klen;
++                m->hash = hash_bytes(m->key, m->klen);
++                u->key = NULL;
++                store_link(st, m);
++            }
++            continue;
++        }
+         Entry *e = store_find(st, u->key, u->klen);
+         if (u->kind == U_KEY) {
+             if (!u->had) {
+@@ -650,6 +736,28 @@ static void undo_rollback(size_t mark) {
+             x->s = u->val;
+             x->n = u->vlen;
+             u->val = NULL;
++        } else if (u->kind == U_LINS) {
++            if (!e || e->type != T_LIST || u->idx >= e->l->count) continue;
++            LElem x = list_remove_at(e->l, u->idx);
++            free(x.s);
++        } else if (u->kind == U_LREM) {
++            if (!e || e->type != T_LIST) continue;
++            List *l = e->l;
++            size_t cur = l->count, total = cur + u->npos;
++            list_reserve_n(l, total);
++            l->count = total;
++            /* fill from the tail so that no element is overwritten before it has moved */
++            size_t k = u->npos, r = cur;
++            for (size_t i = total; i > 0; i--) {
++                LElem *x = list_at(l, i - 1);
++                if (k > 0 && (u->pos[k - 1] == i - 1 || r == 0)) {
++                    k--;
++                    x->s = xmemdup(u->val, u->vlen);
++                    x->n = u->vlen;
++                } else {
++                    *x = *list_at(l, --r);
++                }
++            }
+         } else {
+             if (!e || e->type != T_HASH) continue;
+             if (u->had) {
+@@ -2090,6 +2198,265 @@ static void run_command(void) {
+         x->s = xmemdup(TS(3), TL(3));
+         x->n = TL(3);
+         out_line("OK");
++    } else if (tok_is(0, "LTRIM")) {
++        if (n != 4) {
++            out_line(E_ARGS);
++            return;
++        }
++        int64_t start, stop;
++        if (!parse_int_arg(2, &start) || !parse_int_arg(3, &stop)) {
++            out_line(E_NOTINT);
++            return;
++        }
++        Entry *e = live_find(TS(1), TL(1));
++        if (e && e->type != T_LIST) {
++            out_line(E_TYPE);
++            return;
++        }
++        if (!e) {
++            out_line("OK");
++            return;
++        }
++        List *l = e->l;
++        int64_t len = (int64_t)l->count;
++        if (start < 0) start += len; /* negative plus non-negative: cannot overflow */
++        if (stop < 0) stop += len;
++        if (start < 0) start = 0;
++        if (stop > len - 1) stop = len - 1;
++        if (start > stop) {
++            /* nothing is kept: the key goes */
++            undo_take_key(e);
++            store_del(&g_store, TS(1), TL(1));
++            out_line("OK");
++            return;
++        }
++        size_t from_head = (size_t)start, from_tail = (size_t)(len - 1 - stop);
++        for (size_t i = 0; i < from_head + from_tail; i++) {
++            int at_head = i < from_head;
++            LElem x = at_head ? list_pop_head(l) : list_pop_tail(l);
++            if (g_depth > 0) {
++                Undo *u = undo_new(at_head ? U_LPOP : U_RPOP, TS(1), TL(1));
++                u->val = x.s;
++                u->vlen = x.n;
++            } else {
++                free(x.s);
++            }
++        }
++        out_line("OK");
++    } else if (tok_is(0, "LREM")) {
++        if (n != 4) {
++            out_line(E_ARGS);
++            return;
++        }
++        int64_t count;
++        if (!parse_int_arg(2, &count)) {
++            out_line(E_NOTINT);
++            return;
++        }
++        Entry *e = live_find(TS(1), TL(1));
++        if (e && e->type != T_LIST) {
++            out_line(E_TYPE);
++            return;
++        }
++        if (!e) {
++            out_int(0);
++            return;
++        }
++        List *l = e->l;
++        size_t len = l->count;
++        /* how many to remove at most; -count is taken unsigned so INT64_MIN is fine */
++        uint64_t limit = count == 0 ? UINT64_MAX
++                         : count > 0 ? (uint64_t)count : (uint64_t)0 - (uint64_t)count;
++        const char *el = TS(3);
++        size_t elen = TL(3);
++        size_t *pos = NULL;
++        size_t npos = 0, pcap = 0;
++        for (size_t i = 0; i < len && (uint64_t)npos < limit; i++) {
++            size_t at = count >= 0 ? i : len - 1 - i;
++            LElem *x = list_at(l, at);
++            if (x->n != elen || (elen && memcmp(x->s, el, elen) != 0)) continue;
++            if (npos == pcap) {
++                pcap = pcap ? pcap * 2 : 16;
++                pos = xrealloc(pos, pcap * sizeof(size_t));
++            }
++            pos[npos++] = at;
++        }
++        if (npos == 0) {
++            free(pos);
++            out_int(0);
++            return;
++        }
++        if (npos == len) {
++            /* every element goes, and the key with it */
++            free(pos);
++            undo_take_key(e);
++            store_del(&g_store, TS(1), TL(1));
++            out_int((int64_t)npos);
++            return;
++        }
++        if (count < 0) {
++            /* found from the tail: put the positions in increasing order */
++            for (size_t a = 0, b = npos - 1; a < b; a++, b--) {
++                size_t t = pos[a];
++                pos[a] = pos[b];
++                pos[b] = t;
++            }
++        }
++        size_t w = 0, k = 0;
++        for (size_t i = 0; i < len; i++) {
++            LElem *x = list_at(l, i);
++            if (k < npos && pos[k] == i) {
++                free(x->s);
++                k++;
++            } else {
++                *list_at(l, w++) = *x;
++            }
++        }
++        l->count = w;
++        if (g_depth > 0) {
++            Undo *u = undo_new(U_LREM, TS(1), TL(1));
++            u->val = xmemdup(el, elen);
++            u->vlen = elen;
++            u->pos = pos;
++            u->npos = npos;
++        } else {
++            free(pos);
++        }
++        out_int((int64_t)npos);
++    } else if (tok_is(0, "LINSERT")) {
++        if (n != 5) {
++            out_line(E_ARGS);
++            return;
++        }
++        int after = tok_is(2, "AFTER");
++        if (!after && !tok_is(2, "BEFORE")) {
++            out_line("ERR syntax error");
++            return;
++        }
++        Entry *e = live_find(TS(1), TL(1));
++        if (e && e->type != T_LIST) {
++            out_line(E_TYPE);
++            return;
++        }
++        if (!e) {
++            out_int(0);
++            return;
++        }
++        List *l = e->l;
++        size_t at = l->count;
++        for (size_t i = 0; i < l->count; i++) {
++            LElem *x = list_at(l, i);
++            if (x->n == TL(3) && (x->n == 0 || memcmp(x->s, TS(3), x->n) == 0)) {
++                at = i;
++                break;
++            }
++        }
++        if (at == l->count) {
++            out_int(-1);
++            return;
++        }
++        if (after) at++;
++        list_insert_at(l, at, xmemdup(TS(4), TL(4)), TL(4));
++        if (g_depth > 0) undo_new(U_LINS, TS(1), TL(1))->idx = at;
++        out_int((int64_t)l->count);
++    } else if (tok_is(0, "TYPE")) {
++        if (n != 2) {
++            out_line(E_ARGS);
++            return;
++        }
++        Entry *e = live_find(TS(1), TL(1));
++        if (!e)
++            out_line("none");
++        else
++            out_line(e->type == T_HASH ? "hash" : e->type == T_LIST ? "list" : "string");
++    } else if (tok_is(0, "RENAME") || tok_is(0, "RENAMENX")) {
++        if (n != 3) {
++            out_line(E_ARGS);
++            return;
++        }
++        int nx = tok_is(0, "RENAMENX");
++        Entry *e = live_find(TS(1), TL(1));
++        if (!e) {
++            out_line("ERR no such key");
++            return;
++        }
++        if (TL(1) == TL(2) && memcmp(TS(1), TS(2), TL(1)) == 0) {
++            /* its own name: nothing changes */
++            out_line(nx ? "(integer) 0" : "OK");
++            return;
++        }
++        Entry *d = live_find(TS(2), TL(2));
++        if (d) {
++            if (nx) {
++                out_int(0);
++                return;
++            }
++            undo_take_key(d);
++            store_del(&g_store, TS(2), TL(2));
++        }
++        if (g_depth > 0) {
++            Undo *u = undo_new(U_RENAME, TS(1), TL(1));
++            u->field = xmemdup(TS(2), TL(2));
++            u->flen = TL(2);
++        }
++        e = store_unlink(&g_store, TS(1), TL(1));
++        free(e->key);
++        e->key = xmemdup(TS(2), TL(2));
++        e->klen = TL(2);
++        e->hash = hash_bytes(e->key, e->klen);
++        store_link(&g_store, e);
++        out_line(nx ? "(integer) 1" : "OK");
++    } else if (tok_is(0, "COPY")) {
++        if (n < 3 || n > 6) {
++            out_line(E_ARGS);
++            return;
++        }
++        int db = -1, replace = 0;
++        for (size_t i = 3; i < n;) {
++            if (tok_is(i, "REPLACE") && !replace) {
++                replace = 1;
++                i++;
++            } else if (tok_is(i, "DB") && db < 0 && i + 1 < n) {
++                if (!parse_db(i + 1, &db)) return;
++                i += 2;
++            } else {
++                out_line("ERR syntax error");
++                return;
++            }
++        }
++        if (db < 0) db = g_sel;
++        if (db == g_sel && TL(1) == TL(2) && memcmp(TS(1), TS(2), TL(1)) == 0) {
++            out_line("ERR same key");
++            return;
++        }
++        Entry *src = live_find(TS(1), TL(1));
++        if (!src) {
++            out_int(0);
++            return;
++        }
++        Entry *dst = live_find_db(db, TS(2), TL(2));
++        if (dst && !replace) {
++            out_int(0);
++            return;
++        }
++        if (dst) {
++            undo_take_key_db(db, dst);
++        } else {
++            undo_absent_key_db(db, TS(2), TL(2));
++            dst = store_insert(&g_dbs[db], TS(2), TL(2));
++        }
++        dst->type = src->type;
++        if (src->type == T_HASH) {
++            dst->h = hmap_clone(src->h);
++        } else if (src->type == T_LIST) {
++            dst->l = list_clone(src->l);
++        } else {
++            dst->val = xmemdup(src->val, src->vlen);
++            dst->vlen = src->vlen;
++        }
++        dst->has_exp = src->has_exp;
++        dst->exp = src->exp;
++        out_int(1);
+     } else if (tok_is(0, "SELECT")) {
+         if (n != 2) {
+             out_line(E_ARGS);
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 478303f..90ea6a2 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -572,6 +572,8 @@ LISTS = os.environ.get("FUZZ_LISTS", "1") != "0"
+ IDX = ["0", "1", "2", "3", "5", "-1", "-2", "-3", "-7", "100", "-100", "abc", "+1", "01", "", "-0",
+        str(MAX), str(MIN), "9223372036854775808", "-9223372036854775809", "4", "1.0", "+0", "+2", "+-1",
+        "+" + str(MAX), "++1", "+", "+03"]
++if os.environ.get("FUZZ_FEWVALS"):
++    VALS = ["a", "b", "", "1"]
+ if os.environ.get("FUZZ_FEWKEYS"):
+     KEYS = KEYS[:4]
+     FIELDS = FIELDS[:4]
+diff --git a/tests/fuzz_matrix.sh b/tests/fuzz_matrix.sh
+new file mode 100644
+index 0000000..cc0b08c
+--- /dev/null
++++ b/tests/fuzz_matrix.sh
+@@ -0,0 +1,21 @@
++#!/bin/sh
++# Run the differential fuzz in several configurations.
++# usage: fuzz_matrix.sh [exe] [iterations] [first seed]
++cd "$(dirname "$0")/.." || exit 1
++exe=${1:-build/stash}
++it=${2:-300}
++seed=${3:-100}
++rc=0
++run() {
++    echo "== $*"
++    env "$@" python3 tests/fuzz.py "$exe" "$it" "$seed" | tail -4 || rc=1
++    seed=$((seed + 1))
++}
++run FUZZ_X=1
++run FUZZ_FEWKEYS=1 FUZZ_FEWVALS=1 FUZZ_NEWFRAC=0.45
++run FUZZ_FEWKEYS=1 FUZZ_FEWVALS=1 FUZZ_NEWFRAC=0.5 FUZZ_HASHES=0 FUZZ_DBFRAC=0.08
++run FUZZ_FEWKEYS=1 FUZZ_NEWFRAC=0.4
++run FUZZ_FEWVALS=1 FUZZ_NEWFRAC=0.6 FUZZ_DBS=0 FUZZ_HASHES=0
++run FUZZ_FEWKEYS=1 FUZZ_NEW=0
++run FUZZ_NEWFRAC=0.1 FUZZ_DBFRAC=0.4 FUZZ_FEWKEYS=1
++exit $rc
+diff --git a/tests/keymgmt_runs.py b/tests/keymgmt_runs.py
+new file mode 100644
+index 0000000..fd68304
+--- /dev/null
++++ b/tests/keymgmt_runs.py
+@@ -0,0 +1,246 @@
++#!/usr/bin/env python3
++"""Hand-written cases for TYPE, RENAME, RENAMENX, COPY, LTRIM, LREM and LINSERT.
++
++usage: keymgmt_runs.py [exe]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++
++root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++exe = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(root, "build", "stash")
++MAX = 2**63 - 1
++MIN = -2**63
++fails = 0
++
++
++def run(stdin):
++    with tempfile.TemporaryDirectory() as tmp:
++        r = subprocess.run([exe], input=stdin.encode(), capture_output=True, cwd=tmp)
++    assert r.returncode == 0 and not r.stderr, (r.returncode, r.stderr)
++    return r.stdout.decode()
++
++
++def check(name, stdin, want):
++    global fails
++    got = run(stdin)
++    if got != want:
++        fails += 1
++        print(f"FAIL {name}\n want {want!r}\n got  {got!r}")
++
++
++def I(n):
++    return f"(integer) {n}\n"
++
++
++def L(*xs):
++    return f"(list) {len(xs)}\n" + "".join(f'"{x}"\n' for x in xs)
++
++
++OK = "OK\n"
++A = "ERR wrong number of arguments\n"
++NI = "ERR not an integer\n"
++SY = "ERR syntax error\n"
++W = "ERR wrong type\n"
++
++check("type", "SET s 1\nHSET h f v\nRPUSH l a\nTYPE s\ntype h\nTyPe l\nTYPE nope\nTYPE\nTYPE a b\n"
++      "EXPIRE s 2\nTICK 2\nTYPE s\n",
++      OK + I(1) + I(1) + "string\nhash\nlist\nnone\n" + A + A + I(1) + I(2) + "none\n")
++
++check("rename basics",
++      "SET a 1 EX 10\nSET b 2\nRENAME a b\nGET a\nGET b\nTTL b\nRENAME b b\nTTL b\nRENAME nope nope\n"
++      "RENAME nope b\nRENAME\nRENAME a\nRENAME a b c\nSET c 3 EX 5\nRENAME b c\nTTL c\nSET d 4\n"
++      "RENAME d c\nTTL c\nGET c\nDBSIZE\n",
++      OK + OK + OK + "(nil)\n" + '"1"\n' + I(10) + OK + I(10) + "ERR no such key\n" * 2 + A * 3
++      + OK + OK + I(10) + OK + OK + I(-1) + '"4"\n' + I(1))
++
++check("rename types",
++      "HSET h f v\nRPUSH l a b\nRENAME h l\nTYPE l\nHGETALL l\nTYPE h\nRPUSH q 1 2\nRENAME q l\nLRANGE l 0 -1\n"
++      "SET s x\nRENAME l s\nGET s\nLRANGE s 0 -1\n",
++      I(1) + I(2) + OK + "hash\n(hash) 1\n\"f\" \"v\"\nnone\n" + I(2) + OK + L("1", "2") + OK + OK + W
++      + L("1", "2"))
++
++check("renamenx",
++      "SET a 1\nSET b 2\nRENAMENX a b\nRENAMENX a a\nRENAMENX nope a\nRENAMENX nope nope\nRENAMENX a c\n"
++      "GET a\nGET c\nGET b\nEXPIRE b 1\nTICK 1\nRENAMENX c b\nGET b\nTTL b\nRENAMENX\nRENAMENX a b c\n",
++      OK + OK + I(0) + I(0) + "ERR no such key\n" * 2 + I(1) + "(nil)\n" + '"1"\n' + '"2"\n' + I(1) + I(1)
++      + I(1) + '"1"\n' + I(-1) + A + A)
++
++check("rename expired source",
++      "SET a 1 EX 1\nSET b 2\nTICK 1\nRENAME a b\nRENAMENX a b\nGET b\n",
++      OK + OK + I(1) + "ERR no such key\n" * 2 + '"2"\n')
++
++check("rename rollback",
++      "SET a 1 EX 9\nHSET b f v\nEXPIRE b 4\nBEGIN\nRENAME a b\nRPUSH a x\nRENAME b c\nRENAME a b\nKEYS *\n"
++      "ROLLBACK\nKEYS *\nGET a\nTTL a\nHGETALL b\nTTL b\nTYPE c\n",
++      OK + I(1) + I(1) + OK + OK + I(1) + OK + OK + L("b", "c") + OK + L("a", "b") + '"1"\n' + I(9)
++      + '(hash) 1\n"f" "v"\n' + I(4) + "none\n")
++
++check("rename nested txn",
++      "SET a 1\nBEGIN\nRENAME a b\nBEGIN\nRENAME b c\nSET b 9\nROLLBACK\nKEYS *\nGET b\nCOMMIT\nKEYS *\n"
++      "BEGIN\nBEGIN\nRENAME b z\nCOMMIT\nROLLBACK\nKEYS *\n",
++      OK + OK + OK + OK + OK + OK + OK + L("b") + '"1"\n' + OK + L("b") + OK + OK + OK + OK + OK + L("b"))
++
++check("copy options",
++      "SET a 1\nSET b 2\nCOPY a b\nCOPY a b replace\nGET b\nCOPY a b REPLACE REPLACE\nCOPY a b DB\n"
++      "COPY a b REPLACE DB\nCOPY a b DB 1 DB\nCOPY a b FOO\nCOPY a b DB x\nCOPY a b DB 16\nCOPY a b DB -1\n"
++      "COPY a b db +1 RePlAcE\nCOPY a b replace Db 2\nCOPY a b DB 1\nCOPY a b DB 1 REPLACE\nSELECT 1\nGET b\n"
++      "SELECT 2\nGET b\nCOPY\nCOPY a\nCOPY a b c d e f\nCOPY a b REPLACE x\nCOPY a b \"\"\n"
++      "COPY a b DB 1 REPLACE\n",
++      OK + OK + I(0) + I(1) + '"1"\n' + SY * 5 + NI + "ERR invalid database\n" * 2 + I(1) + I(1) + I(0) + I(1)
++      + OK + '"1"\n' + OK + '"1"\n' + A * 3 + SY * 2 + I(0))
++
++check("copy same key",
++      "COPY a a\nCOPY a a REPLACE\nCOPY a a DB 0\nCOPY a a DB 1\nCOPY a a DB x\nCOPY a a DB 99\nCOPY a a FOO\n"
++      "COPY a a DB\nSELECT 3\nCOPY a a DB 3\nCOPY a a DB +3 REPLACE\nCOPY a a DB 0\nCOPY \"\" \"\"\n",
++      "ERR same key\n" * 3 + I(0) + NI + "ERR invalid database\n" + SY * 2 + OK + "ERR same key\n" * 2 + I(0)
++      + "ERR same key\n")
++
++check("copy independent",
++      "RPUSH l a b\nCOPY l m\nRPUSH l c\nLPOP m\nLRANGE l 0 -1\nLRANGE m 0 -1\nHSET h f 1\nCOPY h g\n"
++      "HINCR g f 5\nHSET h x y\nHGETALL h\nHGETALL g\nSET s v EX 7\nCOPY s t\nTTL t\nPERSIST s\nTTL t\nTTL s\n"
++      "COPY h s REPLACE\nTYPE s\nTTL s\nCOPY t l REPLACE\nTYPE l\nTTL l\n",
++      I(2) + I(1) + I(3) + '"a"\n' + L("a", "b", "c") + L("b") + I(1) + I(1) + I(6) + I(1)
++      + '(hash) 2\n"f" "1"\n"x" "y"\n' + '(hash) 1\n"f" "6"\n' + OK + I(1) + I(7) + I(1) + I(7) + I(-1)
++      + I(1) + "hash\n" + I(-1) + I(1) + "string\n" + I(7))
++
++check("copy rollback other db",
++      "SET a 1\nSELECT 1\nSET a old EX 5\nSELECT 0\nBEGIN\nCOPY a a DB 1 REPLACE\nCOPY a z DB 2\nCOPY a b\n"
++      "KEYSPACE\nSWAPDB 1 2\nROLLBACK\nKEYSPACE\nSELECT 1\nGET a\nTTL a\nSELECT 2\nDBSIZE\n",
++      OK * 5 + I(1) * 3 + "(list) 3\ndb0 keys=2 expires=0\ndb1 keys=1 expires=0\ndb2 keys=1 expires=0\n" + OK + OK
++      + "(list) 2\ndb0 keys=1 expires=0\ndb1 keys=1 expires=1\n" + OK + '"old"\n' + I(5) + OK + I(0))
++
++check("copy expired",
++      "SET a 1 EX 2\nSET b 2 EX 1\nTICK 1\nCOPY a b\nTTL b\nTICK 1\nCOPY a c\nCOPY b c\n",
++      OK + OK + I(1) + I(1) + I(1) + I(2) + I(0) + I(0))
++
++check("ltrim",
++      "RPUSH l a b c d e\nLTRIM l 1 -2\nLRANGE l 0 -1\nLTRIM l 0 100\nLLEN l\nLTRIM l -100 0\nLRANGE l 0 -1\n"
++      "LTRIM l 1 0\nEXISTS l\nLTRIM l 0 0\nLTRIM nope x 0\nLTRIM l 0\nLTRIM l 0 1 2\nSET s v\nLTRIM s 0 1\n"
++      "LTRIM s x 1\nLTRIM s 0 y\nRPUSH m 1 2 3\nEXPIRE m 9\nLTRIM m +1 +1\nTTL m\nLRANGE m 0 -1\n"
++      f"LTRIM m {MIN} {MAX}\nLLEN m\nLTRIM m {MAX} {MIN}\nTYPE m\n",
++      I(5) + OK + L("b", "c", "d") + OK + I(3) + OK + L("b") + OK + I(0) + OK + NI + A + A + OK + W + NI + NI
++      + I(3) + I(1) + OK + I(9) + L("2") + OK + I(1) + OK + "none\n")
++
++check("lrem",
++      "RPUSH l a b a c a d a\nLREM l 2 a\nLRANGE l 0 -1\nLREM l -1 a\nLRANGE l 0 -1\nLREM l 0 zz\nLREM l 0 a\n"
++      "LRANGE l 0 -1\nLREM nope 0 a\nLREM l x a\nLREM l 0\nLREM l 0 a b\nSET s v\nLREM s 0 a\nLREM s x a\n"
++      f"RPUSH m x x x\nLREM m {MIN} x\nEXISTS m\nRPUSH m x y x\nLREM m {MAX} x\nLRANGE m 0 -1\n"
++      "RPUSH n \"\" a \"\"\nLREM n -5 \"\"\nLRANGE n 0 -1\nLREM n +1 a\nTYPE n\n",
++      I(7) + I(2) + L("b", "c", "a", "d", "a") + I(1) + L("b", "c", "a", "d") + I(0) + I(1) + L("b", "c", "d")
++      + I(0) + NI + A + A + OK + W + NI + I(3) + I(3) + I(0) + I(3) + I(2) + L("y") + I(3) + I(2) + L("a")
++      + I(1) + "none\n")
++
++check("linsert",
++      "RPUSH l a b a\nLINSERT l BEFORE a x\nLINSERT l after a y\nLRANGE l 0 -1\nLINSERT l AfTeR a z\n"
++      "LINSERT l BEFORE nope q\nLINSERT nope BEFORE a b\nLINSERT nope MIDDLE a b\nLINSERT l MIDDLE a b\n"
++      "LINSERT l BEFORE a\nLINSERT l BEFORE a b c\nSET s v\nLINSERT s BEFORE a b\nLINSERT s X a b\n"
++      "LRANGE l 0 -1\nEXPIRE l 5\nLINSERT l AFTER z end\nTTL l\nLINSERT l AFTER a \"\"\nLINSERT l BEFORE \"\" e\n"
++      "LRANGE l 0 -1\n",
++      I(3) + I(4) + I(5) + L("x", "a", "y", "b", "a") + I(6) + I(-1) + I(0) + SY + SY + A + A + OK + W + SY
++      + L("x", "a", "z", "y", "b", "a") + I(1) + I(7) + I(5) + I(8) + I(9)
++      + L("x", "a", "e", "", "z", "end", "y", "b", "a"))
++
++check("list edit rollback",
++      "RPUSH l a b a c a d\nEXPIRE l 9\nBEGIN\nLREM l 2 a\nLINSERT l AFTER c x\nLTRIM l 1 -2\nLRANGE l 0 -1\n"
++      "LREM l -1 a\nLINSERT l BEFORE c y\nLSET l 0 q\nRPUSH l t\nLPOP l\nLRANGE l 0 -1\nBEGIN\nLTRIM l 5 1\n"
++      "TYPE l\nROLLBACK\nLRANGE l 0 -1\nTTL l\nROLLBACK\nLRANGE l 0 -1\nTTL l\n",
++      I(6) + I(1) + OK + I(2) + I(5) + OK + L("c", "x", "a") + I(1) + I(3) + OK + I(4) + '"q"\n'
++      + L("c", "x", "t") + OK + OK + "none\n" + OK + L("c", "x", "t") + I(9) + OK
++      + L("a", "b", "a", "c", "a", "d") + I(9))
++
++check("lrem to empty rollback",
++      "RPUSH l a a\nBEGIN\nLREM l 0 a\nEXISTS l\nRPUSH l z\nROLLBACK\nLRANGE l 0 -1\n",
++      I(2) + OK + I(2) + I(0) + I(1) + OK + L("a", "a"))
++
++
++# A randomised model check with long lists (ring-buffer wraparound, growth) and transactions.
++def model_round(seed):
++    rng = random.Random(seed)
++    lines, want = [], []
++    cur = []
++    stack = []
++    vals = ["a", "b", "c", "dd", ""]
++
++    def q(s):
++        return '"' + s + '"'
++
++    for _ in range(rng.randint(50, 400)):
++        r = rng.random()
++        if r < 0.22:
++            xs = [rng.choice(vals) for _ in range(rng.randint(1, 9))]
++            if rng.random() < 0.5:
++                lines.append("RPUSH l " + " ".join(q(x) for x in xs))
++                cur = cur + xs
++            else:
++                lines.append("LPUSH l " + " ".join(q(x) for x in xs))
++                cur = xs[::-1] + cur
++            want.append(f"(integer) {len(cur)}")
++        elif r < 0.4:
++            c = rng.choice([0, 1, 2, 3, -1, -2, -3, 50, -50, MIN, MAX])
++            x = rng.choice(vals)
++            idx = [i for i, y in enumerate(cur) if y == x]
++            if c > 0:
++                idx = idx[:c]
++            elif c < 0:
++                idx = idx[max(0, len(idx) + c):]
++            lines.append(f"LREM l {c} {q(x)}")
++            cur = [y for i, y in enumerate(cur) if i not in set(idx)]
++            want.append(f"(integer) {len(idx)}")
++        elif r < 0.58:
++            w = rng.choice(["BEFORE", "AFTER"])
++            p, x = rng.choice(vals + ["zz"]), rng.choice(vals)
++            lines.append(f"LINSERT l {w} {q(p)} {q(x)}")
++            if not cur:
++                want.append("(integer) 0")
++            elif p not in cur:
++                want.append("(integer) -1")
++            else:
++                cur = list(cur)
++                cur.insert(cur.index(p) + (w == "AFTER"), x)
++                want.append(f"(integer) {len(cur)}")
++        elif r < 0.68:
++            a, b = rng.randint(-12, 12), rng.randint(-12, 40)
++            if rng.random() < 0.6:
++                a, b = rng.randint(0, 3), -rng.randint(1, 3)
++            lines.append(f"LTRIM l {a} {b}")
++            n = len(cur)
++            aa = max(a + n if a < 0 else a, 0)
++            bb = min(b + n if b < 0 else b, n - 1)
++            cur = cur[aa:bb + 1] if aa <= bb else []
++            want.append("OK")
++        elif r < 0.76:
++            lines.append("LRANGE l 0 -1")
++            want.append(f"(list) {len(cur)}")
++            want += [q(x) for x in cur]
++        elif r < 0.82:
++            lines.append("COPY l m REPLACE")
++            want.append(f"(integer) {1 if cur else 0}")
++            lines.append("RENAME m l")
++            want.append("OK" if cur else "ERR no such key")
++        elif r < 0.9:
++            lines.append("BEGIN")
++            want.append("OK")
++            stack.append(list(cur))
++        elif r < 0.95 and stack:
++            lines.append("ROLLBACK")
++            want.append("OK")
++            cur = stack.pop()
++        elif stack:
++            lines.append("COMMIT")
++            want.append("OK")
++            stack.pop()
++    lines.append("LRANGE l 0 -1")
++    want.append(f"(list) {len(cur)}")
++    want += [q(x) for x in cur]
++    return "\n".join(lines) + "\n", "".join(w + "\n" for w in want)
++
++
++for seed in range(300):
++    stdin, want = model_round(seed)
++    check(f"model {seed}", stdin, want)
++
++print("FAILED" if fails else "ok", fails)
++sys.exit(1 if fails else 0)
+diff --git a/tests/keymgmt_stress.py b/tests/keymgmt_stress.py
+new file mode 100644
+index 0000000..4658229
+--- /dev/null
++++ b/tests/keymgmt_stress.py
+@@ -0,0 +1,34 @@
++#!/usr/bin/env python3
++"""Timing of the list editing and key management commands on big values (prints for inspection)."""
++import os
++import subprocess
++import sys
++import tempfile
++import time
++
++root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++exe = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(root, "build", "stash")
++
++
++def run(name, lines):
++    data = ("\n".join(lines) + "\n").encode()
++    with tempfile.TemporaryDirectory() as tmp:
++        t = time.time()
++        r = subprocess.run([exe], input=data, capture_output=True, cwd=tmp)
++        dt = time.time() - t
++    out = r.stdout.decode().split("\n")
++    print(f"{name}: {dt:.2f}s exit {r.returncode} lines {len(out)} tail {out[-8:]}")
++
++
++N = 300000
++push = ["RPUSH l " + " ".join(str((i + j) % 7) for j in range(100)) for i in range(N // 100)]
++run("trim/rem/copy in txn", push + [
++    "BEGIN", "COPY l m", "LTRIM l 1000 -1000", "LLEN l", "LREM l 0 3", "LLEN l", f"LREM l -{N} 5", "LLEN l",
++    "RENAME l k", "COPY k l DB 3", "LINSERT k AFTER 6 x", "ROLLBACK", "LLEN l", "LLEN m", "TYPE k",
++    "LINDEX l 0", "LINDEX l -1", "SAVE f", "FLUSHALL", "LOAD f", "LLEN l", "KEYSPACE"])
++run("many small lrem/linsert in txn", push[:300] + ["BEGIN"]
++    + [x for i in range(3000) for x in (f"LREM l 1 {i % 7}", f"LINSERT l BEFORE {(i + 1) % 7} z{i}")]
++    + ["LLEN l", "ROLLBACK", "LLEN l"])
++run("many renames/copies", [f"SET k{i} v{i}" for i in range(100000)] + ["BEGIN"]
++    + [f"RENAME k{i} r{i}" for i in range(100000)] + [f"COPY r{i} c{i} DB 1" for i in range(100000)]
++    + ["KEYSPACE", "ROLLBACK", "KEYSPACE", "GET k99999", "TYPE r5"])
+diff --git a/tests/list_runs.py b/tests/list_runs.py
+index 7022c58..9f130ff 100644
+--- a/tests/list_runs.py
++++ b/tests/list_runs.py
+@@ -122,7 +122,7 @@ CASES = [
+     ("in transaction", "RPUSH l a\nBEGIN\nSAVE f\nLOAD f\nCOMMIT\n",
+      "(integer) 1\nOK\nERR in transaction\nERR in transaction\nOK\n"),
+     ("syntax first", 'LPUSH l "a\nLPUSH l a"b\nLRANGE l 0 "1"x\nLLEN l\n', "ERR syntax error\n" * 3 + "(integer) 0\n"),
+-    ("unknown", "LPUSHX l a\nLREM l 0 a\nLTRIM l 0 1\nLINSERT l\nPUSH l a\nLPOPP l\n", "ERR unknown command\n" * 6),
++    ("unknown", "LPUSHX l a\nLREM l 0 a\nLTRIM l 0 1\nLINSERT l\nPUSH l a\nLPOPP l\n", "ERR unknown command\n(integer) 0\nOK\nERR wrong number of arguments\n" + "ERR unknown command\n" * 2),
+     ("quoted command and index", '"RPUSH" l a b\n"lindex" l "-1"\nLRANGE l "0" "-1"\n',
+      '(integer) 2\n"b"\n(list) 2\n"a"\n"b"\n'),
+     ("non-ascii and many keys", 'RPUSH é 😀 ключ\nRPUSH "a b" "c d"\nSET z 1\nHSET h f v\nKEYS *\nLRANGE é 0 -1\n',

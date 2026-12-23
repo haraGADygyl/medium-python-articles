@@ -1,0 +1,2560 @@
+ build/ember   | Bin 0 -> 47920 bytes
+ src/main.c    | 935 +++++++++++++++++++++++++++++++++++++++++++++-------------
+ tests/edge.py | 433 ++++++++++++++++++++++++++-
+ tests/fuzz.py | 139 ++++++++-
+ tests/ref.py  | 310 ++++++++++++-------
+ 5 files changed, 1478 insertions(+), 339 deletions(-)
+
+diff --git a/build/ember b/build/ember
+new file mode 100755
+index 0000000..477aacb
+Binary files /dev/null and b/build/ember differ
+diff --git a/src/main.c b/src/main.c
+index 6bf451e..c957081 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -5,8 +5,16 @@
+  * emits bytecode directly -> stack VM with heap-allocated value and frame
+  * stacks.  Nothing here recurses on the C stack, so nesting depth in the
+  * source and call depth at run time are bounded only by memory and by the
+- * language's own recursion limit.  Strings and lists are reference counted;
+- * freeing, comparing and printing nested lists is iterative as well.
++ * language's own recursion limit.  Strings, lists and functions are
++ * reference counted; freeing, comparing and printing nested values is
++ * iterative as well.
++ *
++ * Functions are values.  Local names (parameters and `let ... in` names)
++ * live in slots of the running function's stack frame; an anonymous
++ * function copies the locals it uses into itself when it is created.  The
++ * built-ins that call functions (map, filter, fold, sort) do not re-enter
++ * the VM: each is an activation of its own on the frame stack, resumed
++ * whenever the function it called returns.
+  */
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -36,15 +44,20 @@ static void syntax_error(int line, int col, const char *msg) {
+ 
+ /* --------------------------------------------------------------- symbols */
+ 
+-enum { G_UNBOUND, G_VAL, G_FUNC, G_BUILTIN };
+-enum { B_ABS, B_MIN, B_MAX, B_GCD, B_LEN, B_STR, B_INT, B_PUSH, B_SLICE, B_RANGE, B_COUNT };
++/* Built-ins; the ones from B_MAP on call functions and run inside the VM. */
++enum {
++    B_ABS, B_MIN, B_MAX, B_GCD, B_LEN, B_STR, B_INT, B_PUSH, B_SLICE, B_RANGE,
++    B_MAP, B_FILTER, B_FOLD, B_SORT, B_COUNT
++};
+ 
+ /* ---------------------------------------------------------------- values */
+ 
+-/* An immutable, reference-counted UTF-8 string. */
++/* A reference-counted UTF-8 string.  The language never changes a string,
++   so one is only ever extended in place while a single reference to it
++   exists. */
+ typedef struct {
+     size_t refs;
+-    size_t nbytes;
++    size_t nbytes, cap;
+     int64_t ncp;   /* length in code points */
+     uint32_t *idx; /* lazily built: byte offset of every IDX_STEP-th code point */
+     unsigned char data[];
+@@ -52,16 +65,18 @@ typedef struct {
+ 
+ #define IDX_STEP 64
+ 
+-enum { V_INT, V_STR, V_LIST };
++enum { V_INT, V_STR, V_LIST, V_FUNC, V_NONE /* an unbound global */ };
+ 
+ typedef struct List List;
++typedef struct Func Func;
+ 
+ typedef struct {
+-    int t; /* V_INT, V_STR or V_LIST */
++    int t; /* V_INT, V_STR, V_LIST or V_FUNC */
+     union {
+         int64_t i;
+         Str *s;
+         List *l;
++        Func *f;
+     };
+ } Value;
+ 
+@@ -70,13 +85,26 @@ typedef struct {
+ struct List {
+     size_t refs;
+     int64_t n, cap;
++    int hasfn; /* 0: holds no function at any depth; 1: it may */
+     Value items[];
+ };
+ 
++/* A reference-counted function: a built-in, a named function or an
++   anonymous one together with the values it captured.  Captured values
++   cannot refer back to the function, so there are no cycles. */
++struct Func {
++    size_t refs;
++    int builtin; /* built-in id, or -1 for a user-defined function */
++    int chunk;   /* user-defined: its code */
++    int name;    /* symbol, or -1 when anonymous */
++    int ncaps;
++    Value caps[];
++};
++
+ static Str *str_alloc(size_t nbytes, int64_t ncp) {
+     Str *s = xrealloc(NULL, sizeof *s + nbytes);
+     s->refs = 1;
+-    s->nbytes = nbytes;
++    s->nbytes = s->cap = nbytes;
+     s->ncp = ncp;
+     s->idx = NULL;
+     return s;
+@@ -91,9 +119,20 @@ static List *list_alloc(int64_t n) {
+     List *l = xrealloc(NULL, sizeof *l + (size_t)n * sizeof(Value));
+     l->refs = 1;
+     l->n = l->cap = n;
++    l->hasfn = 0;
+     return l;
+ }
+ 
++static Func *func_alloc(int ncaps) {
++    Func *f = xrealloc(NULL, sizeof *f + (size_t)ncaps * sizeof(Value));
++    f->refs = 1;
++    f->builtin = -1;
++    f->chunk = -1;
++    f->name = -1;
++    f->ncaps = ncaps;
++    return f;
++}
++
+ /* Makes room for `need` elements in a list the caller holds the only
+    reference to.  Grows geometrically, so repeated appends are linear. */
+ static List *list_reserve(List *l, int64_t need) {
+@@ -105,28 +144,31 @@ static List *list_reserve(List *l, int64_t need) {
+     return l;
+ }
+ 
+-/* Frees a list whose count reached zero, and everything that dies with it.
+-   Iterative, so arbitrarily deep nesting is fine. */
+-static void list_free(List *l) {
+-    static List **work;
++/* Frees a list or function whose count reached zero, and everything that
++   dies with it.  Iterative, so arbitrarily deep nesting is fine. */
++static void obj_free(Value v) {
++    static Value *work;
+     static size_t cap;
+     size_t n = 0;
+     for (;;) {
+-        for (int64_t k = 0; k < l->n; k++) {
+-            Value v = l->items[k];
+-            if (v.t == V_STR) {
+-                if (--v.s->refs == 0) str_free(v.s);
+-            } else if (v.t == V_LIST && --v.l->refs == 0) {
++        const Value *items = v.t == V_LIST ? v.l->items : v.f->caps;
++        int64_t count = v.t == V_LIST ? v.l->n : v.f->ncaps;
++        for (int64_t k = 0; k < count; k++) {
++            Value e = items[k];
++            if (e.t == V_STR) {
++                if (--e.s->refs == 0) str_free(e.s);
++            } else if ((e.t == V_LIST && --e.l->refs == 0) || (e.t == V_FUNC && --e.f->refs == 0)) {
+                 if (n == cap) {
+                     cap = cap ? cap * 2 : 64;
+                     work = xrealloc(work, cap * sizeof *work);
+                 }
+-                work[n++] = v.l;
++                work[n++] = e;
+             }
+         }
+-        free(l);
++        if (v.t == V_LIST) free(v.l);
++        else free(v.f);
+         if (n == 0) return;
+-        l = work[--n];
++        v = work[--n];
+     }
+ }
+ 
+@@ -134,13 +176,21 @@ static inline void val_release(Value v) {
+     if (v.t == V_STR) {
+         if (--v.s->refs == 0) str_free(v.s);
+     } else if (v.t == V_LIST) {
+-        if (--v.l->refs == 0) list_free(v.l);
++        if (--v.l->refs == 0) obj_free(v);
++    } else if (v.t == V_FUNC) {
++        if (--v.f->refs == 0) obj_free(v);
+     }
+ }
+ 
+ static inline void val_retain(Value v) {
+     if (v.t == V_STR) v.s->refs++;
+     else if (v.t == V_LIST) v.l->refs++;
++    else if (v.t == V_FUNC) v.f->refs++;
++}
++
++/* Whether v is, or may hold, a function. */
++static inline int has_fn(Value v) {
++    return v.t == V_FUNC || (v.t == V_LIST && v.l->hasfn);
+ }
+ 
+ static inline Value int_val(int64_t i) {
+@@ -164,6 +214,13 @@ static inline Value list_val(List *l) {
+     return v;
+ }
+ 
++static inline Value func_val(Func *f) {
++    Value v;
++    v.t = V_FUNC;
++    v.f = f;
++    return v;
++}
++
+ /* String literals of the program; each holds one reference forever. */
+ static Str **consts;
+ static int nconsts, capconsts;
+@@ -222,10 +279,10 @@ static int intern(const char *s, size_t n) {
+ 
+ typedef enum {
+     T_INT, T_STR, T_NAME,
+-    T_LET, T_FN, T_PRINT, T_IF, T_THEN, T_ELSE, T_AND, T_OR, T_NOT,
++    T_LET, T_FN, T_PRINT, T_IF, T_THEN, T_ELSE, T_AND, T_OR, T_NOT, T_IN,
+     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_POW,
+     T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
+-    T_ASSIGN, T_LPAREN, T_RPAREN, T_COMMA, T_LBRACKET, T_RBRACKET,
++    T_ASSIGN, T_ARROW, T_LPAREN, T_RPAREN, T_COMMA, T_LBRACKET, T_RBRACKET,
+     T_END, T_ERR
+ } TokType;
+ 
+@@ -247,7 +304,7 @@ static const struct {
+     TokType type;
+ } keywords[] = {
+     {"let", T_LET}, {"fn", T_FN}, {"print", T_PRINT}, {"if", T_IF}, {"then", T_THEN},
+-    {"else", T_ELSE}, {"and", T_AND}, {"or", T_OR}, {"not", T_NOT},
++    {"else", T_ELSE}, {"and", T_AND}, {"or", T_OR}, {"not", T_NOT}, {"in", T_IN},
+ };
+ 
+ static int is_digit(unsigned c) { return c >= '0' && c <= '9'; }
+@@ -388,7 +445,11 @@ static void advance(void) {
+     case '*': if (c2 == '*') { t = T_POW; n = 2; } else t = T_STAR; break;
+     case '/': t = T_SLASH; break;
+     case '%': t = T_PERCENT; break;
+-    case '=': if (c2 == '=') { t = T_EQ; n = 2; } else t = T_ASSIGN; break;
++    case '=':
++        if (c2 == '=') { t = T_EQ; n = 2; }
++        else if (c2 == '>') { t = T_ARROW; n = 2; }
++        else t = T_ASSIGN;
++        break;
+     case '!': if (c2 == '=') { t = T_NE; n = 2; } break;
+     case '<': if (c2 == '=') { t = T_LE; n = 2; } else t = T_LT; break;
+     case '>': if (c2 == '=') { t = T_GE; n = 2; } else t = T_GT; break;
+@@ -412,8 +473,13 @@ static void advance(void) {
+ enum {
+     OP_PUSH,    /* v */
+     OP_PUSHS,   /* a = index into consts */
++    OP_PUSHF,   /* a = index into protos: a function that captures nothing */
+     OP_LOADG,   /* a = sym */
+-    OP_LOADL,   /* a = parameter index */
++    OP_LOADL,   /* a = local slot */
++    OP_MOVEL,   /* a = local slot, which is not read again: take its value */
++    OP_LOADC,   /* a = index into the running function's captured values */
++    OP_STOREL,  /* a = local slot: pop into it */
++    OP_CLOSURE, /* a = index into protos, b = count: pop the captured values */
+     OP_NEG, OP_NOT, OP_TOBOOL,
+     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW,
+     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+@@ -421,11 +487,10 @@ enum {
+     OP_ORJ,     /* a = target: top != 0 ? top = 1, jump : pop */
+     OP_JZ,      /* a = target: pop, jump when zero */
+     OP_JMP,     /* a = target */
+-    OP_CALLCHK, /* a = sym: the callee must be bound to a function */
+-    OP_NOTFUNC, /* callee is a parameter: always fails */
+-    OP_CALL,    /* a = sym, b = argc */
++    OP_CHKFN,   /* the callee on top must be a function */
++    OP_CALL,    /* a = argc: callee, then the arguments, are on the stack */
+     OP_STOREG,  /* a = sym */
+-    OP_DEFFN,   /* a = sym, b = chunk */
++    OP_DEFFN,   /* a = sym, b = index into protos */
+     OP_PRINT,   /* a = count */
+     OP_MKLIST,  /* a = element count */
+     OP_INDEX,   /* x i -> x[i] */
+@@ -440,16 +505,25 @@ typedef struct {
+     int64_t v;
+ } Ins;
+ 
++/* The code of the top level (chunk 0) or of one function.  While it runs,
++   its locals are the first `nslots` values of its stack frame: the
++   parameters, then the `let ... in` names. */
+ typedef struct {
+     Ins *code;
+     int n, cap;
+     int nparams;
++    int nslots;
+ } Chunk;
+ 
+ static Chunk *chunks; /* chunk 0 is the top level */
+ static int nchunks, capchunks;
+ static int cur_chunk;
+ 
++/* One function value per `fn` in the source, holding a reference forever:
++   used as is when it captures nothing, as a template otherwise. */
++static Func **protos;
++static int nprotos, capprotos;
++
+ static int new_chunk(void) {
+     if (nchunks == capchunks) {
+         capchunks = capchunks ? capchunks * 2 : 16;
+@@ -459,6 +533,18 @@ static int new_chunk(void) {
+     return nchunks++;
+ }
+ 
++static int new_proto(int chunk, int name) {
++    if (nprotos == capprotos) {
++        capprotos = capprotos ? capprotos * 2 : 16;
++        protos = xrealloc(protos, (size_t)capprotos * sizeof *protos);
++    }
++    Func *f = func_alloc(0);
++    f->chunk = chunk;
++    f->name = name;
++    protos[nprotos] = f;
++    return nprotos++;
++}
++
+ static int emit(int op, int a, int b, int64_t v, int line, int col) {
+     Chunk *c = &chunks[cur_chunk];
+     if (c->n == c->cap) {
+@@ -481,29 +567,143 @@ static void patch_here(int idx) {
+     c->code[idx].a = c->n;
+ }
+ 
++/* Called once a chunk is complete.  A chunk only ever jumps forward, so a
++   read of a local slot with no later read of the same variable is its last
++   use: it may take the value out of the slot instead of sharing it, which
++   lets lists that are built up step by step be extended in place. */
++static void finish_chunk(int ci, int nslots) {
++    Chunk *c = &chunks[ci];
++    c->nslots = nslots;
++    if (nslots == 0) return;
++    unsigned char *seen = xrealloc(NULL, (size_t)nslots);
++    memset(seen, 0, (size_t)nslots);
++    for (int i = c->n - 1; i >= 0; i--) {
++        Ins *in = &c->code[i];
++        if (in->op == OP_LOADL) {
++            if (!seen[in->a]) in->op = OP_MOVEL;
++            seen[in->a] = 1;
++        } else if (in->op == OP_STOREL) {
++            seen[in->a] = 0; /* later reads are of the variable bound here */
++        }
++    }
++    free(seen);
++}
++
+ /* ---------------------------------------------------------------- parser */
+ 
+-/* Parameters of the function being compiled (empty at top level). */
+-static int *params;
+-static int nparams, capparams;
++/* How a name resolves where it is written. */
++enum { R_GLOBAL, R_LOCAL, R_CAP };
+ 
+-static int find_param(int sym) {
+-    for (int i = 0; i < nparams; i++)
+-        if (params[i] == sym) return i;
+-    return -1;
++typedef struct {
++    int sym, slot;
++} Local;
++
++/* A value an anonymous function captures: where the enclosing function
++   finds it when the `fn` expression is evaluated. */
++typedef struct {
++    int sym, kind, idx;
++} Cap;
++
++/* A function being compiled; contexts nest as anonymous functions do. */
++typedef struct {
++    int chunk, proto;
++    int is_lambda;      /* anonymous: sees the locals of the context below */
++    int lbase;          /* its first entry in `locals` */
++    int nslot, maxslot; /* local slots in use now, and the most ever */
++    Cap *caps;
++    int ncaps, capcaps;
++} Ctx;
++
++static Local *locals; /* the visible local names of every context, innermost last */
++static int nlocals, caplocals;
++static Ctx *ctxs; /* context 0 is the top level */
++static int nctx, capctx;
++
++static void ctx_push(int chunk, int proto, int is_lambda) {
++    if (nctx == capctx) {
++        capctx = capctx ? capctx * 2 : 16;
++        ctxs = xrealloc(ctxs, (size_t)capctx * sizeof *ctxs);
++    }
++    Ctx *c = &ctxs[nctx++];
++    memset(c, 0, sizeof *c);
++    c->chunk = chunk;
++    c->proto = proto;
++    c->is_lambda = is_lambda;
++    c->lbase = nlocals;
++    cur_chunk = chunk;
++}
++
++/* Binds a name in the innermost context; returns its slot. */
++static int declare_local(int sym) {
++    Ctx *c = &ctxs[nctx - 1];
++    if (nlocals == caplocals) {
++        caplocals = caplocals ? caplocals * 2 : 16;
++        locals = xrealloc(locals, (size_t)caplocals * sizeof *locals);
++    }
++    locals[nlocals].sym = sym;
++    locals[nlocals].slot = c->nslot++;
++    if (c->nslot > c->maxslot) c->maxslot = c->nslot;
++    return locals[nlocals++].slot;
++}
++
++/*
++ * Resolves a name used in the innermost context: a local slot, a captured
++ * value (recording the capture in every anonymous function between the use
++ * and the binding), or a global to be looked up at run time.
++ */
++static int resolve(int sym, int *idx) {
++    int j = nctx - 1, kind = R_GLOBAL;
++    for (;;) {
++        const Ctx *c = &ctxs[j];
++        int end = j + 1 < nctx ? ctxs[j + 1].lbase : nlocals;
++        for (int k = end - 1; k >= c->lbase; k--) {
++            if (locals[k].sym == sym) {
++                kind = R_LOCAL;
++                *idx = locals[k].slot;
++                break;
++            }
++        }
++        if (kind != R_GLOBAL) break;
++        for (int k = 0; k < c->ncaps; k++) {
++            if (c->caps[k].sym == sym) {
++                kind = R_CAP;
++                *idx = k;
++                break;
++            }
++        }
++        if (kind != R_GLOBAL || !c->is_lambda) break;
++        j--;
++    }
++    if (kind == R_GLOBAL) return kind;
++    for (j++; j < nctx; j++) {
++        Ctx *c = &ctxs[j];
++        if (c->ncaps == c->capcaps) {
++            c->capcaps = c->capcaps ? c->capcaps * 2 : 4;
++            c->caps = xrealloc(c->caps, (size_t)c->capcaps * sizeof *c->caps);
++        }
++        c->caps[c->ncaps].sym = sym;
++        c->caps[c->ncaps].kind = kind;
++        c->caps[c->ncaps].idx = *idx;
++        kind = R_CAP;
++        *idx = c->ncaps++;
++    }
++    return kind;
+ }
+ 
+ enum {
+-    K_BASE,   /* bottom of a statement's expression */
+-    K_LPAREN, /* "(" expr ")" */
+-    K_CALL,   /* NAME "(" args: a = sym, b = argc so far */
+-    K_LIST,   /* "[" elements: b = elements completed so far */
+-    K_INDEX,  /* postfix "[" expr "]" */
+-    K_IF,     /* "if" seen, parsing the condition */
+-    K_THEN,   /* parsing the then-branch: a = JZ to patch */
+-    K_ELSE,   /* parsing the else-branch: a = JMP to patch */
+-    K_BIN,    /* pending binary operator: op, prec; a = jump to patch (and/or) */
+-    K_PRE     /* pending prefix operator: op, prec */
++    K_BASE,    /* bottom of a statement's expression */
++    K_LPAREN,  /* "(" expr ")" */
++    K_CALL,    /* callee "(" args: b = argc so far */
++    K_LIST,    /* "[" elements: b = elements completed so far */
++    K_INDEX,   /* postfix "[" expr "]" */
++    K_IF,      /* "if" seen, parsing the condition */
++    K_THEN,    /* parsing the then-branch: a = JZ to patch */
++    K_ELSE,    /* parsing the else-branch: a = JMP to patch */
++    K_LET,     /* "let" NAME "=" seen, parsing the bound value: a = sym */
++    K_LETBODY, /* parsing the body of a let, its name in scope */
++    K_FN,      /* parsing the body of an anonymous function */
++    K_BIN,     /* pending binary operator: op, prec; a = jump to patch (and/or) */
++    K_PRE      /* pending prefix operator: op, prec */
+ };
+ 
+ enum { P_OR = 1, P_AND, P_NOT, P_CMP, P_SUM, P_PROD, P_NEG, P_POW };
+@@ -536,6 +736,67 @@ static void tok_error(const char *msg) {
+     syntax_error(tok.line, tok.col, msg);
+ }
+ 
++static void expect(TokType t, const char *msg) {
++    if (tok.type != t) tok_error(msg);
++    advance();
++}
++
++static int is_builtin_sym(int sym) { return sym < B_COUNT; }
++
++/* Expect a NAME that may be bound by the user; returns its symbol. */
++static int expect_binding_name(void) {
++    if (tok.type != T_NAME) tok_error("expected name");
++    if (is_builtin_sym(tok.sym)) tok_error("cannot redefine built-in function");
++    int sym = tok.sym;
++    advance();
++    return sym;
++}
++
++/* After "(": `[ NAME { "," NAME } ] ")"`, binding the parameters in the
++   innermost context, which must have no locals yet. */
++static void parse_params(void) {
++    int lbase = ctxs[nctx - 1].lbase;
++    if (tok.type != T_RPAREN) {
++        for (;;) {
++            if (tok.type != T_NAME) tok_error("expected parameter name");
++            if (is_builtin_sym(tok.sym)) tok_error("cannot redefine built-in function");
++            for (int k = lbase; k < nlocals; k++)
++                if (locals[k].sym == tok.sym) tok_error("duplicate parameter name");
++            declare_local(tok.sym);
++            advance();
++            if (tok.type != T_COMMA) break;
++            advance();
++        }
++    }
++    expect(T_RPAREN, "expected ')'");
++    chunks[ctxs[nctx - 1].chunk].nparams = ctxs[nctx - 1].nslot;
++}
++
++/* Ends the innermost context: its chunk is complete. */
++static void ctx_pop(void) {
++    Ctx *c = &ctxs[nctx - 1];
++    emit(OP_RET, 0, 0, 0, tok.line, tok.col);
++    finish_chunk(c->chunk, c->maxslot);
++    nlocals = c->lbase;
++    nctx--;
++    cur_chunk = ctxs[nctx - 1].chunk;
++}
++
++/* The body of an anonymous function is complete: emit, in the enclosing
++   function, the code that makes the function value. */
++static void end_lambda(void) {
++    Ctx c = ctxs[nctx - 1];
++    ctx_pop();
++    if (c.ncaps == 0) {
++        emit(OP_PUSHF, c.proto, 0, 0, tok.line, tok.col);
++    } else {
++        for (int k = 0; k < c.ncaps; k++)
++            emit(c.caps[k].kind == R_LOCAL ? OP_LOADL : OP_LOADC, c.caps[k].idx, 0, 0, tok.line, tok.col);
++        emit(OP_CLOSURE, c.proto, c.ncaps, 0, tok.line, tok.col);
++    }
++    free(c.caps);
++}
++
+ /* Emit the code for the operator on top of the parser stack and pop it. */
+ static void reduce_top(void) {
+     PEnt *e = &ps[--psn];
+@@ -578,6 +839,9 @@ static int binary_info(TokType t, int *op, int *prec) {
+ static int parse_exprs(int is_print) {
+     int count = 1;
+     int want_operand = 1;
++    /* The operand just completed is a name written on its own: a call of
++       it reports its errors at the name. */
++    int bare_name = 0, name_line = 0, name_col = 0;
+     psn = 0;
+     ps_push(K_BASE);
+ 
+@@ -596,28 +860,15 @@ static int parse_exprs(int is_print) {
+                 want_operand = 0;
+                 break;
+             case T_NAME: {
+-                Token name = tok;
+-                int p = find_param(name.sym);
++                int idx = tok.sym;
++                int kind = resolve(tok.sym, &idx);
++                emit(kind == R_LOCAL ? OP_LOADL : kind == R_CAP ? OP_LOADC : OP_LOADG, idx, 0, 0,
++                     tok.line, tok.col);
++                bare_name = 1;
++                name_line = tok.line;
++                name_col = tok.col;
+                 advance();
+-                if (tok.type == T_LPAREN) {
+-                    if (p >= 0) emit(OP_NOTFUNC, 0, 0, 0, name.line, name.col);
+-                    else emit(OP_CALLCHK, name.sym, 0, 0, name.line, name.col);
+-                    PEnt *e = ps_push(K_CALL);
+-                    e->a = name.sym;
+-                    e->line = name.line;
+-                    e->col = name.col;
+-                    advance();
+-                    if (tok.type == T_RPAREN) {
+-                        emit(OP_CALL, name.sym, 0, 0, name.line, name.col);
+-                        psn--;
+-                        advance();
+-                        want_operand = 0;
+-                    }
+-                } else {
+-                    if (p >= 0) emit(OP_LOADL, p, 0, 0, name.line, name.col);
+-                    else emit(OP_LOADG, name.sym, 0, 0, name.line, name.col);
+-                    want_operand = 0;
+-                }
++                want_operand = 0;
+                 break;
+             }
+             case T_LPAREN:
+@@ -658,6 +909,26 @@ static int parse_exprs(int is_print) {
+                 ps_push(K_IF);
+                 advance();
+                 break;
++            case T_LET: {
++                /* so are `let ... in` and `fn(...) =>` */
++                if (is_operator(top)) tok_error("unexpected 'let'");
++                advance();
++                int sym = expect_binding_name();
++                expect(T_ASSIGN, "expected '='");
++                ps_push(K_LET)->a = sym;
++                break;
++            }
++            case T_FN: {
++                if (is_operator(top)) tok_error("unexpected 'fn'");
++                advance();
++                expect(T_LPAREN, "expected '('");
++                int chunk = new_chunk();
++                ctx_push(chunk, new_proto(chunk, -1), 1);
++                parse_params();
++                expect(T_ARROW, "expected '=>'");
++                ps_push(K_FN);
++                break;
++            }
+             default:
+                 tok_error("expected expression");
+             }
+@@ -665,6 +936,8 @@ static int parse_exprs(int is_print) {
+         }
+ 
+         /* An operand has just been completed. */
++        int was_name = bare_name;
++        bare_name = 0;
+         int op, prec;
+         if (binary_info(tok.type, &op, &prec)) {
+             if (prec == P_POW) {
+@@ -700,26 +973,55 @@ static int parse_exprs(int is_print) {
+             continue;
+         }
+ 
++        if (tok.type == T_LPAREN) {
++            /* So does a call.  Its errors are reported at the callee when
++               that is a name on its own, else at this parenthesis. */
++            PEnt *e = ps_push(K_CALL);
++            if (was_name) {
++                e->line = name_line;
++                e->col = name_col;
++            }
++            int line = e->line, col = e->col;
++            emit(OP_CHKFN, 0, 0, 0, line, col);
++            advance();
++            if (tok.type == T_RPAREN) {
++                emit(OP_CALL, 0, 0, 0, line, col);
++                psn--;
++                advance();
++            } else {
++                want_operand = 1;
++            }
++            continue;
++        }
++
+         switch (tok.type) {
+         case T_RPAREN:
+         case T_RBRACKET:
+         case T_COMMA:
+         case T_THEN:
+         case T_ELSE:
++        case T_IN:
+         case T_END:
+             break;
+         default:
+             tok_error("unexpected token");
+         }
+ 
+-        /* A closing token: finish every pending operator and every `if`
+-           whose else-branch ends here. */
++        /* A closing token: finish every pending operator, and every `if`,
++           `let ... in` and anonymous function whose last part ends here. */
+         for (;;) {
+             if (is_operator(top)) {
+                 reduce_top();
+             } else if (top->kind == K_ELSE) {
+                 patch_here(top->a);
+                 psn--;
++            } else if (top->kind == K_LETBODY) {
++                nlocals--;
++                ctxs[nctx - 1].nslot--;
++                psn--;
++            } else if (top->kind == K_FN) {
++                end_lambda();
++                psn--;
+             } else {
+                 break;
+             }
+@@ -731,7 +1033,7 @@ static int parse_exprs(int is_print) {
+             if (top->kind == K_LPAREN) {
+                 psn--;
+             } else if (top->kind == K_CALL) {
+-                emit(OP_CALL, top->a, top->b + 1, 0, top->line, top->col);
++                emit(OP_CALL, top->b + 1, 0, 0, top->line, top->col);
+                 psn--;
+             } else {
+                 tok_error("unexpected ')'");
+@@ -779,6 +1081,14 @@ static int parse_exprs(int is_print) {
+             want_operand = 1;
+             break;
+         }
++        case T_IN:
++            if (top->kind != K_LET) tok_error("unexpected 'in'");
++            /* the name comes into scope only now, after its value */
++            emit(OP_STOREL, declare_local(top->a), 0, 0, tok.line, tok.col);
++            top->kind = K_LETBODY;
++            advance();
++            want_operand = 1;
++            break;
+         default: /* T_END */
+             switch (top->kind) {
+             case K_BASE: return count;
+@@ -787,31 +1097,15 @@ static int parse_exprs(int is_print) {
+             case K_LIST:
+             case K_INDEX: tok_error("expected ']'"); break;
+             case K_IF: tok_error("expected 'then'"); break;
++            case K_LET: tok_error("expected 'in'"); break;
+             default: tok_error("expected 'else'"); break;
+             }
+         }
+     }
+ }
+ 
+-static int is_builtin_sym(int sym) { return sym < B_COUNT; }
+-
+-/* Expect a NAME that may be bound by the user; returns its symbol. */
+-static int expect_binding_name(void) {
+-    if (tok.type != T_NAME) tok_error("expected name");
+-    if (is_builtin_sym(tok.sym)) tok_error("cannot redefine built-in function");
+-    int sym = tok.sym;
+-    advance();
+-    return sym;
+-}
+-
+-static void expect(TokType t, const char *msg) {
+-    if (tok.type != t) tok_error(msg);
+-    advance();
+-}
+-
+ static void parse_line(void) {
+     advance();
+-    nparams = 0;
+     switch (tok.type) {
+     case T_END:
+         return;
+@@ -827,31 +1121,14 @@ static void parse_line(void) {
+         advance();
+         int sym = expect_binding_name();
+         expect(T_LPAREN, "expected '('");
+-        if (tok.type != T_RPAREN) {
+-            for (;;) {
+-                if (tok.type != T_NAME) tok_error("expected parameter name");
+-                if (is_builtin_sym(tok.sym)) tok_error("cannot redefine built-in function");
+-                if (find_param(tok.sym) >= 0) tok_error("duplicate parameter name");
+-                if (nparams == capparams) {
+-                    capparams = capparams ? capparams * 2 : 16;
+-                    params = xrealloc(params, (size_t)capparams * sizeof *params);
+-                }
+-                params[nparams++] = tok.sym;
+-                advance();
+-                if (tok.type != T_COMMA) break;
+-                advance();
+-            }
+-        }
+-        expect(T_RPAREN, "expected ')'");
+-        expect(T_ASSIGN, "expected '='");
+         int chunk = new_chunk();
+-        chunks[chunk].nparams = nparams;
+-        cur_chunk = chunk;
++        int proto = new_proto(chunk, sym);
++        ctx_push(chunk, proto, 0);
++        parse_params();
++        expect(T_ASSIGN, "expected '='");
+         parse_exprs(0);
+-        emit(OP_RET, 0, 0, 0, tok.line, tok.col);
+-        cur_chunk = 0;
+-        emit(OP_DEFFN, sym, chunk, 0, tok.line, tok.col);
+-        nparams = 0;
++        ctx_pop();
++        emit(OP_DEFFN, sym, proto, 0, tok.line, tok.col);
+         return;
+     }
+     case T_PRINT: {
+@@ -866,17 +1143,14 @@ static void parse_line(void) {
+ }
+ 
+ static void compile(void) {
+-    intern("abs", 3);
+-    intern("min", 3);
+-    intern("max", 3);
+-    intern("gcd", 3);
+-    intern("len", 3);
+-    intern("str", 3);
+-    intern("int", 3);
+-    intern("push", 4);
+-    intern("slice", 5);
+-    intern("range", 5);
+-    cur_chunk = new_chunk();
++    static const char *const names[B_COUNT] = {
++        [B_ABS] = "abs", [B_MIN] = "min", [B_MAX] = "max", [B_GCD] = "gcd", [B_LEN] = "len",
++        [B_STR] = "str", [B_INT] = "int", [B_PUSH] = "push", [B_SLICE] = "slice",
++        [B_RANGE] = "range", [B_MAP] = "map", [B_FILTER] = "filter", [B_FOLD] = "fold",
++        [B_SORT] = "sort",
++    };
++    for (int i = 0; i < B_COUNT; i++) intern(names[i], strlen(names[i])); /* symbol i */
++    ctx_push(new_chunk(), -1, 0);
+     pos = 0;
+     line_no = 1;
+     for (;;) {
+@@ -889,20 +1163,23 @@ static void compile(void) {
+         line_no++;
+     }
+     emit(OP_HALT, 0, 0, 0, line_no, 1);
++    finish_chunk(0, ctxs[0].maxslot);
+ }
+ 
+ /* -------------------------------------------------------------------- vm */
+ 
+-typedef struct {
+-    int kind;
+-    int func;  /* G_FUNC: chunk index; G_BUILTIN: builtin id */
+-    Value val; /* G_VAL */
+-} Global;
++/* An activation: of a chunk (FR_CODE), or of one of the built-ins that call
++   functions (its id), which keeps its arguments and working values on the
++   value stack while the function it called runs. */
++enum { FR_CODE = -1 };
+ 
+ typedef struct {
+-    const Ins *code;
++    int kind;
++    const Ins *code; /* FR_CODE, while it is not the running one: where to resume */
+     int pc;
+-    size_t base;
++    size_t base;     /* FR_CODE: its first local; built-in: its first argument */
++    const Ins *site; /* built-in: the call that started it, for error positions */
++    int64_t i;       /* built-in: elements handed to the function so far */
+ } Frame;
+ 
+ static void runtime_error(const Ins *in, const char *msg) {
+@@ -970,7 +1247,9 @@ static Str *str_repeat(Str *s, int64_t count, const Ins *in) {
+     return r;
+ }
+ 
+-/* Deep equality; values of different kinds are never equal.  Iterative. */
++/* Deep equality: 1 or 0, or -1 when a function would have to be compared.
++   Values of different kinds are never equal; lists are compared element by
++   element from the first, stopping at the first unequal pair.  Iterative. */
+ static int val_eq(Value a, Value b) {
+     static struct {
+         const List *a, *b;
+@@ -979,12 +1258,13 @@ static int val_eq(Value a, Value b) {
+     static size_t cap;
+     size_t n = 0;
+     for (;;) {
++        if (a.t == V_FUNC || b.t == V_FUNC) return -1;
+         if (a.t != b.t) return 0;
+         if (a.t == V_INT) {
+             if (a.i != b.i) return 0;
+         } else if (a.t == V_STR) {
+             if (!str_eq(a.s, b.s)) return 0;
+-        } else if (a.l != b.l) {
++        } else if (a.l != b.l || a.l->hasfn) {
+             if (a.l->n != b.l->n) return 0;
+             if (a.l->n > 0) {
+                 if (n == cap) {
+@@ -1035,10 +1315,12 @@ static List *list_repeat(List *l, int64_t count, const Ins *in) {
+     if (count > MAX_LISTLEN / l->n) runtime_error(in, "list too long");
+     int64_t n = l->n;
+     List *r = list_alloc(n * count);
++    r->hasfn = l->hasfn;
+     for (int64_t k = 0; k < n; k++) {
+         Value v = l->items[k];
+         if (v.t == V_STR) v.s->refs += (size_t)count;
+         else if (v.t == V_LIST) v.l->refs += (size_t)count;
++        else if (v.t == V_FUNC) v.f->refs += (size_t)count;
+         r->items[k] = v;
+     }
+     size_t done = (size_t)n, total = (size_t)(n * count);
+@@ -1070,6 +1352,7 @@ static Value binary_slow(int op, Value a, Value b, const Ins *in) {
+                 return b;
+             }
+             int64_t na = a.l->n, nb = b.l->n;
++            int hasfn = a.l->hasfn | b.l->hasfn;
+             List *l;
+             if (a.l->refs == 1) { /* a temporary: extend it in place */
+                 l = list_reserve(a.l, na + nb);
+@@ -1079,6 +1362,7 @@ static Value binary_slow(int op, Value a, Value b, const Ins *in) {
+             }
+             list_move(l->items + na, b.l);
+             l->n = na + nb;
++            l->hasfn = hasfn;
+             return list_val(l);
+         }
+         if (a.t != V_STR || b.t != V_STR) runtime_error(in, "type error");
+@@ -1091,6 +1375,22 @@ static Value binary_slow(int op, Value a, Value b, const Ins *in) {
+             val_release(a);
+             return b;
+         }
++        if (a.s->refs == 1) { /* a temporary: extend it in place */
++            Str *s = a.s;
++            size_t need = s->nbytes + b.s->nbytes;
++            if (need > s->cap) {
++                size_t cap = s->cap * 2 > need ? s->cap * 2 : need;
++                s = xrealloc(s, sizeof *s + cap);
++                s->cap = cap;
++            }
++            memcpy(s->data + s->nbytes, b.s->data, b.s->nbytes);
++            s->nbytes = need;
++            s->ncp += b.s->ncp;
++            free(s->idx); /* the code point index no longer covers it */
++            s->idx = NULL;
++            val_release(b);
++            return str_val(s);
++        }
+         Str *s = str_alloc(a.s->nbytes + b.s->nbytes, a.s->ncp + b.s->ncp);
+         memcpy(s->data, a.s->data, a.s->nbytes);
+         memcpy(s->data + a.s->nbytes, b.s->data, b.s->nbytes);
+@@ -1105,15 +1405,17 @@ static Value binary_slow(int op, Value a, Value b, const Ins *in) {
+         }
+         if (b.t != V_INT) runtime_error(in, "type error");
+         if (a.t == V_LIST) return list_val(list_repeat(a.l, b.i, in));
++        if (a.t != V_STR) runtime_error(in, "type error");
+         r = str_val(str_repeat(a.s, b.i, in));
+         break;
+     }
+     case OP_EQ:
+-        r = int_val(val_eq(a, b));
+-        break;
+-    case OP_NE:
+-        r = int_val(!val_eq(a, b));
++    case OP_NE: {
++        int eq = val_eq(a, b);
++        if (eq < 0) runtime_error(in, "type error");
++        r = int_val(op == OP_EQ ? eq : !eq);
+         break;
++    }
+     case OP_LT:
+     case OP_LE:
+     case OP_GT:
+@@ -1181,6 +1483,15 @@ static int format_value(Value v, Sink *sk) {
+             sink_put(sk, tmp + sizeof tmp - len, (size_t)len, len);
+         } else if (v.t == V_STR) {
+             sink_put(sk, v.s->data, v.s->nbytes, v.s->ncp);
++        } else if (v.t == V_FUNC) {
++            if (v.f->name < 0) {
++                sink_put(sk, "<fn>", 4, 4);
++            } else {
++                const Sym *name = &syms[v.f->name];
++                sink_put(sk, "<fn ", 4, 4);
++                sink_put(sk, name->name, name->len, (int64_t)name->len);
++                sink_put(sk, ">", 1, 1);
++            }
+         } else {
+             /* n elements take at least 2n code points */
+             if (sk->limit >= 0 && v.l->n > sk->limit - sk->ncp) return 0;
+@@ -1207,7 +1518,7 @@ static int format_value(Value v, Sink *sk) {
+     }
+ }
+ 
+-/* str(v) for a list or an integer; returns a new reference. */
++/* str(v) for anything but a string; returns a new reference. */
+ static Str *value_to_str(Value v, const Ins *in) {
+     Sink sk = {NULL, NULL, 0, 0, MAX_STRLEN};
+     if (!format_value(v, &sk) || sk.ncp > MAX_STRLEN) runtime_error(in, "string too long");
+@@ -1275,6 +1586,7 @@ static List *list_sub(List *l, int64_t a, int64_t b) {
+         return l;
+     }
+     List *r = list_alloc(b - a);
++    r->hasfn = l->hasfn;
+     for (int64_t k = a; k < b; k++) {
+         r->items[k - a] = l->items[k];
+         val_retain(l->items[k]);
+@@ -1305,6 +1617,48 @@ static int64_t parse_int(const Str *s, const Ins *in) {
+ 
+ /* The result holds its own reference; the caller still owns the arguments
+    (one that the result took over is replaced by an integer). */
++/* The elements of xs in ascending order of the matching keys, which must be
++   all integers or all strings; equal keys keep their order.  Returns a new
++   reference. */
++static List *sort_list(const List *xs, const Value *keys, const Ins *in) {
++    int64_t n = xs->n;
++    List *r = list_alloc(n);
++    r->hasfn = xs->hasfn;
++    if (n == 0) return r;
++    int t = keys[0].t;
++    if (t != V_INT && t != V_STR) runtime_error(in, "type error");
++    for (int64_t k = 1; k < n; k++)
++        if (keys[k].t != t) runtime_error(in, "type error");
++    /* bottom-up merge sort of the element numbers */
++    int32_t *idx = xrealloc(NULL, 2 * (size_t)n * sizeof *idx), *tmp = idx + n, *from = idx;
++    for (int64_t k = 0; k < n; k++) idx[k] = (int32_t)k;
++    for (int64_t width = 1; width < n; width *= 2) {
++        for (int64_t lo = 0; lo < n; lo += 2 * width) {
++            int64_t mid = lo + width < n ? lo + width : n;
++            int64_t hi = lo + 2 * width < n ? lo + 2 * width : n;
++            int64_t i = lo, j = mid, o = lo;
++            while (i < mid && j < hi) {
++                const Value *x = &keys[from[i]], *y = &keys[from[j]];
++                /* take from the right run only when it is strictly smaller */
++                int right = t == V_INT ? y->i < x->i : str_cmp(y->s, x->s) < 0;
++                tmp[o++] = right ? from[j++] : from[i++];
++            }
++            while (i < mid) tmp[o++] = from[i++];
++            while (j < hi) tmp[o++] = from[j++];
++        }
++        int32_t *swap = from;
++        from = tmp;
++        tmp = swap;
++    }
++    for (int64_t k = 0; k < n; k++) {
++        r->items[k] = xs->items[from[k]];
++        val_retain(r->items[k]);
++    }
++    free(idx);
++    return r;
++}
++
++/* Every built-in but the ones that call functions (those run in the VM). */
+ static Value call_builtin(int id, Value *args, int argc, const Ins *in) {
+     static const int arity[B_COUNT] = {
+         [B_ABS] = 1, [B_GCD] = 2, [B_LEN] = 1, [B_STR] = 1, [B_INT] = 1,
+@@ -1365,6 +1719,7 @@ static Value call_builtin(int id, Value *args, int argc, const Ins *in) {
+             args[0] = int_val(0); /* the reference moved to the result */
+         } else {
+             r = list_alloc(n + 1);
++            r->hasfn = l->hasfn;
+             for (int64_t k = 0; k < n; k++) {
+                 r->items[k] = l->items[k];
+                 val_retain(l->items[k]);
+@@ -1372,6 +1727,7 @@ static Value call_builtin(int id, Value *args, int argc, const Ins *in) {
+         }
+         r->items[n] = args[1];
+         r->n = n + 1;
++        r->hasfn |= has_fn(args[1]);
+         val_retain(args[1]);
+         return list_val(r);
+     }
+@@ -1403,25 +1759,39 @@ static Value call_builtin(int id, Value *args, int argc, const Ins *in) {
+ }
+ 
+ static void run(void) {
+-    Global *globals = xrealloc(NULL, (size_t)nsyms * sizeof *globals);
++    Value *globals = xrealloc(NULL, (size_t)nsyms * sizeof *globals);
+     for (int i = 0; i < nsyms; i++) {
+-        globals[i].kind = i < B_COUNT ? G_BUILTIN : G_UNBOUND;
+-        globals[i].func = i;
+-        globals[i].val = int_val(0);
++        if (i < B_COUNT) { /* built-in names cannot be rebound */
++            Func *f = func_alloc(0);
++            f->builtin = i;
++            f->name = i;
++            globals[i] = func_val(f);
++        } else {
++            globals[i].t = V_NONE;
++            globals[i].i = 0;
++        }
+     }
+-    Frame *frames = xrealloc(NULL, (size_t)MAX_DEPTH * sizeof *frames);
+-    int depth = 0;
++    size_t nfr = 1, capfr = 64;
++    Frame *frames = xrealloc(NULL, capfr * sizeof *frames);
++    memset(&frames[0], 0, sizeof frames[0]);
++    frames[0].kind = FR_CODE;
++    int depth = 0; /* user-defined functions running */
+ 
+     /* A chunk has no backward jumps, so it can never hold more values on
+-       the stack than it has instructions. */
++       the stack than it has local slots and instructions. */
+     const Ins *code = chunks[0].code;
+-    size_t cap = (size_t)chunks[0].n + 64;
++    size_t cap = (size_t)chunks[0].n + (size_t)chunks[0].nslots + 64;
+     Value *stack = xrealloc(NULL, cap * sizeof *stack);
+     size_t sp = 0, base = 0;
++    for (int k = 0; k < chunks[0].nslots; k++) stack[sp++] = int_val(0);
+     int pc = 0;
+ 
++    /* set before jumping to do_call */
++    int argc = 0;
++    const Ins *site = NULL;
++
+ /* A binary operator: INT_CASE handles two integers a and b (result in a->i);
+-   anything involving a string goes through binary_str. */
++   anything else goes through binary_slow. */
+ #define BINARY(OP, INT_CASE)                                                  \
+     case OP: {                                                                \
+         sp--;                                                                 \
+@@ -1434,6 +1804,31 @@ static void run(void) {
+         break;                                                                \
+     }
+ 
++/* Room for `EXTRA` more values on the stack. */
++#define RESERVE(EXTRA)                                                        \
++    do {                                                                      \
++        if (sp + (size_t)(EXTRA) > cap) {                                     \
++            while (sp + (size_t)(EXTRA) > cap) cap *= 2;                      \
++            stack = xrealloc(stack, cap * sizeof *stack);                     \
++        }                                                                     \
++    } while (0)
++
++/* A new activation on top of the running one, whose state is saved. */
++#define PUSH_FRAME(KIND)                                                      \
++    do {                                                                      \
++        if (frames[nfr - 1].kind == FR_CODE) {                                \
++            frames[nfr - 1].code = code;                                      \
++            frames[nfr - 1].pc = pc;                                          \
++            frames[nfr - 1].base = base;                                      \
++        }                                                                     \
++        if (nfr == capfr) {                                                   \
++            capfr *= 2;                                                       \
++            frames = xrealloc(frames, capfr * sizeof *frames);                \
++        }                                                                     \
++        memset(&frames[nfr], 0, sizeof frames[nfr]);                          \
++        frames[nfr++].kind = (KIND);                                          \
++    } while (0)
++
+     for (;;) {
+         const Ins *in = &code[pc++];
+         switch (in->op) {
+@@ -1446,12 +1841,17 @@ static void run(void) {
+             stack[sp++] = str_val(s);
+             break;
+         }
++        case OP_PUSHF: {
++            Func *f = protos[in->a];
++            f->refs++;
++            stack[sp++] = func_val(f);
++            break;
++        }
+         case OP_LOADG: {
+-            const Global *g = &globals[in->a];
+-            if (g->kind == G_UNBOUND) runtime_error(in, "undefined name");
+-            if (g->kind != G_VAL) runtime_error(in, "not a value");
+-            val_retain(g->val);
+-            stack[sp++] = g->val;
++            Value v = globals[in->a];
++            if (v.t == V_NONE) runtime_error(in, "undefined name");
++            val_retain(v);
++            stack[sp++] = v;
+             break;
+         }
+         case OP_LOADL: {
+@@ -1460,6 +1860,31 @@ static void run(void) {
+             stack[sp++] = v;
+             break;
+         }
++        case OP_MOVEL:
++            stack[sp++] = stack[base + (size_t)in->a];
++            stack[base + (size_t)in->a] = int_val(0);
++            break;
++        case OP_LOADC: {
++            Value v = stack[base - 1].f->caps[in->a]; /* the callee sits below its frame */
++            val_retain(v);
++            stack[sp++] = v;
++            break;
++        }
++        case OP_STOREL: {
++            Value old = stack[base + (size_t)in->a];
++            stack[base + (size_t)in->a] = stack[--sp];
++            val_release(old);
++            break;
++        }
++        case OP_CLOSURE: {
++            size_t n = (size_t)in->b;
++            Func *f = func_alloc(in->b);
++            f->chunk = protos[in->a]->chunk;
++            memcpy(f->caps, &stack[sp - n], n * sizeof(Value));
++            sp -= n;
++            stack[sp++] = func_val(f);
++            break;
++        }
+         case OP_NEG:
+             if (stack[sp - 1].t) runtime_error(in, "type error");
+             if (stack[sp - 1].i == INT64_MIN) runtime_error(in, "integer overflow");
+@@ -1519,68 +1944,34 @@ static void run(void) {
+         case OP_JMP:
+             pc = in->a;
+             break;
+-        case OP_CALLCHK: {
+-            const Global *g = &globals[in->a];
+-            if (g->kind == G_UNBOUND) runtime_error(in, "undefined name");
+-            if (g->kind == G_VAL) runtime_error(in, "not a function");
+-            break;
+-        }
+-        case OP_NOTFUNC:
+-            runtime_error(in, "not a function");
++        case OP_CHKFN:
++            if (stack[sp - 1].t != V_FUNC) runtime_error(in, "not a function");
+             break;
+-        case OP_CALL: {
+-            const Global *g = &globals[in->a];
+-            int argc = in->b;
+-            if (g->kind == G_BUILTIN) {
+-                Value *args = &stack[sp - (size_t)argc];
+-                Value r = call_builtin(g->func, args, argc, in);
+-                for (int i = 0; i < argc; i++) val_release(args[i]);
+-                sp -= (size_t)argc;
+-                stack[sp++] = r;
+-                break;
+-            }
+-            if (g->kind == G_UNBOUND) runtime_error(in, "undefined name");
+-            if (g->kind == G_VAL) runtime_error(in, "not a function");
+-            const Chunk *f = &chunks[g->func];
+-            if (argc != f->nparams) runtime_error(in, "wrong number of arguments");
+-            if (depth >= MAX_DEPTH) runtime_error(in, "recursion limit");
+-            frames[depth].code = code;
+-            frames[depth].pc = pc;
+-            frames[depth].base = base;
+-            depth++;
+-            base = sp - (size_t)argc;
+-            code = f->code;
+-            pc = 0;
+-            if (sp + (size_t)f->n + 1 > cap) {
+-                while (sp + (size_t)f->n + 1 > cap) cap *= 2;
+-                stack = xrealloc(stack, cap * sizeof *stack);
+-            }
+-            break;
+-        }
++        case OP_CALL:
++            argc = in->a;
++            site = in;
++            goto do_call;
+         case OP_RET: {
++            /* the frame is the callee, the locals, then the result */
+             Value r = stack[sp - 1];
+-            for (size_t i = base; i + 1 < sp; i++) val_release(stack[i]);
+-            sp = base;
++            for (size_t i = base - 1; i + 1 < sp; i++) val_release(stack[i]);
++            sp = base - 1;
+             stack[sp++] = r;
+             depth--;
+-            code = frames[depth].code;
+-            pc = frames[depth].pc;
+-            base = frames[depth].base;
+-            break;
++            nfr--;
++            goto resume;
+         }
+         case OP_STOREG: {
+-            Global *g = &globals[in->a];
+-            if (g->kind == G_VAL) val_release(g->val);
+-            g->kind = G_VAL;
+-            g->val = stack[--sp];
++            Value old = globals[in->a];
++            globals[in->a] = stack[--sp];
++            val_release(old);
+             break;
+         }
+         case OP_DEFFN: {
+-            Global *g = &globals[in->a];
+-            if (g->kind == G_VAL) val_release(g->val);
+-            g->kind = G_FUNC;
+-            g->func = in->b;
+-            g->val = int_val(0);
++            Value old = globals[in->a];
++            protos[in->b]->refs++;
++            globals[in->a] = func_val(protos[in->b]);
++            val_release(old);
+             break;
+         }
+         case OP_PRINT: {
+@@ -1600,6 +1991,7 @@ static void run(void) {
+             size_t n = (size_t)in->a;
+             List *l = list_alloc((int64_t)n);
+             if (n) memcpy(l->items, &stack[sp - n], n * sizeof(Value));
++            for (size_t i = 0; i < n && !l->hasfn; i++) l->hasfn = has_fn(l->items[i]);
+             sp -= n;
+             stack[sp++] = list_val(l);
+             break;
+@@ -1624,15 +2016,148 @@ static void run(void) {
+             break;
+         }
+         default: /* OP_HALT */
+-            for (int i = 0; i < nsyms; i++)
+-                if (globals[i].kind == G_VAL) val_release(globals[i].val);
++            for (size_t i = 0; i < sp; i++) val_release(stack[i]); /* top-level locals */
++            for (int i = 0; i < nsyms; i++) val_release(globals[i]);
+             free(stack);
+             free(frames);
+             free(globals);
+             return;
+         }
++        continue;
++
++    /* Call the function at stack[sp - argc - 1] with the argc values above
++       it; errors of the call itself are reported at `site`. */
++    do_call: {
++        const Func *fn = stack[sp - (size_t)argc - 1].f;
++        if (fn->builtin < 0) {
++            const Chunk *f = &chunks[fn->chunk];
++            if (argc != f->nparams) runtime_error(site, "wrong number of arguments");
++            if (depth >= MAX_DEPTH) runtime_error(site, "recursion limit");
++            PUSH_FRAME(FR_CODE);
++            depth++;
++            base = sp - (size_t)argc;
++            code = f->code;
++            pc = 0;
++            RESERVE(f->n + f->nslots + 8);
++            for (int k = f->nparams; k < f->nslots; k++) stack[sp++] = int_val(0);
++            continue;
++        }
++        int id = fn->builtin;
++        RESERVE(8);
++        Value *args = &stack[sp - (size_t)argc];
++        if (id < B_MAP) {
++            Value r = call_builtin(id, args, argc, site);
++            for (int i = 0; i < argc; i++) val_release(args[i]);
++            sp -= (size_t)argc + 1;
++            val_release(stack[sp]);
++            stack[sp++] = r;
++            goto returned;
++        }
++        /* map(f, xs), filter(f, xs), fold(f, init, xs), sort(xs [, key]) */
++        if (id == B_SORT ? argc != 1 && argc != 2 : argc != (id == B_FOLD ? 3 : 2))
++            runtime_error(site, "wrong number of arguments");
++        const Value *xs = id == B_SORT ? &args[0] : &args[argc - 1];
++        const Value *f = id == B_SORT ? (argc == 2 ? &args[1] : NULL) : &args[0];
++        if (xs->t != V_LIST || (f && f->t != V_FUNC)) runtime_error(site, "type error");
++        if (!f) {
++            Value r = list_val(sort_list(xs->l, xs->l->items, site));
++            val_release(args[0]);
++            sp -= 2;
++            val_release(stack[sp]);
++            stack[sp++] = r;
++            goto returned;
++        }
++        PUSH_FRAME(id);
++        frames[nfr - 1].base = sp - (size_t)argc;
++        frames[nfr - 1].site = site;
++        if (id != B_FOLD) { /* the results (for sort: the keys) collect here */
++            List *acc = list_alloc(xs->l->n);
++            acc->n = 0;
++            stack[sp++] = list_val(acc);
++        }
++        goto iterate;
++    }
++
++    /* An activation ended and left its result on the stack. */
++    resume:
++        if (frames[nfr - 1].kind == FR_CODE) {
++            code = frames[nfr - 1].code;
++            pc = frames[nfr - 1].pc;
++            base = frames[nfr - 1].base;
++            continue;
++        }
++        goto result;
++
++    /* A built-in that needed no activation left its result on the stack. */
++    returned:
++        if (frames[nfr - 1].kind == FR_CODE) continue;
++
++    /* The function called by the iterating built-in on top returned. */
++    result: {
++        Frame *fr = &frames[nfr - 1];
++        Value *a = &stack[fr->base]; /* its arguments, then its working list */
++        Value r = stack[--sp];
++        switch (fr->kind) {
++        case B_FILTER:
++            if (r.t != V_INT) runtime_error(fr->site, "type error");
++            if (r.i == 0) break;
++            r = a[1].l->items[fr->i - 1];
++            val_retain(r);
++            a[2].l->items[a[2].l->n++] = r;
++            break;
++        case B_FOLD:
++            a[1] = r;
++            break;
++        default: /* B_MAP, B_SORT */
++            a[2].l->hasfn |= has_fn(r);
++            a[2].l->items[a[2].l->n++] = r;
++            break;
++        }
++    }
++
++    /* The iterating built-in on top calls its function for the next
++       element, or finishes. */
++    iterate: {
++        Frame *fr = &frames[nfr - 1];
++        Value *a = &stack[fr->base];
++        int id = fr->kind;
++        const List *xs = id == B_FOLD ? a[2].l : id == B_SORT ? a[0].l : a[1].l;
++        if (fr->i < xs->n) {
++            Value f = id == B_SORT ? a[1] : a[0];
++            Value x = xs->items[fr->i++];
++            val_retain(f);
++            val_retain(x);
++            stack[sp++] = f;
++            if (id == B_FOLD) { /* the accumulator moves into the call */
++                stack[sp++] = a[1];
++                a[1] = int_val(0);
++            }
++            stack[sp++] = x;
++            argc = id == B_FOLD ? 2 : 1;
++            site = fr->site;
++            goto do_call;
++        }
++        Value r;
++        if (id == B_FOLD) {
++            r = a[1];
++            a[1] = int_val(0);
++        } else if (id == B_SORT) {
++            r = list_val(sort_list(xs, a[2].l->items, fr->site));
++        } else {
++            r = a[2];
++            a[2] = int_val(0);
++            if (id == B_FILTER) r.l->hasfn = xs->hasfn;
++        }
++        for (size_t i = fr->base - 1; i < sp; i++) val_release(stack[i]);
++        sp = fr->base - 1;
++        stack[sp++] = r;
++        nfr--;
++        goto resume;
++    }
+     }
+ #undef BINARY
++#undef RESERVE
++#undef PUSH_FRAME
+ }
+ 
+ /* ------------------------------------------------------------------ main */
+diff --git a/tests/edge.py b/tests/edge.py
+index b1dc5af..631ddc4 100644
+--- a/tests/edge.py
++++ b/tests/edge.py
+@@ -166,8 +166,8 @@ check("fn no parens", "fn f = 1\n", "", 1, "error: 1:6:")
+ check("fn no eq", "fn f() 1\n", "", 1, "error: 1:8:")
+ check("fn no body", "fn f()\n", "", 1, "error: 1:7:")
+ check("fn unclosed", "fn f(a\n", "", 1, "error: 1:7:")
+-check("nested fn", "fn f() = fn g() = 1\n", "", 1, "error: 1:10:")
+-check("let in expr", "print let\n", "", 1, "error: 1:7:")
++check("nested fn", "fn f() = fn g() = 1\n", "", 1, "error: 1:13:")
++check("let in expr", "print let\n", "", 1, "error: 1:10:")
+ check("two statements", "print 1 print 2\n", "", 1, "error: 1:9:")
+ check("assign in expr", "print a = 1\n", "", 1, "error: 1:9:")
+ check("syntax error in unused fn", "print 1\nfn f() = (\n", "", 1, "error: 2:11:")
+@@ -218,8 +218,8 @@ check("print negatives", "print -5, 0 - 0, -0, 3 - 10\n", "-5 0 0 -7\n")
+ 
+ # --- names and calls
+ check("undefined", "print 5\nprint y + 1\n", "5\n", 1, "error: 2:7: undefined name")
+-check("not a value fn", "fn f() = 1\nprint f\n", "", 1, "error: 2:7: not a value")
+-check("not a value builtin", "print 1 + abs\n", "", 1, "error: 1:11: not a value")
++check("fn name is a value", "fn f() = 1\nprint f\n", "<fn f>\n")
++check("builtin is a value", "print 1 + abs\n", "", 1, "error: 1:9: type error")
+ check("not a function", "let x = 1\nprint x(2)\n", "", 1, "error: 2:7: not a function")
+ check("undefined call", "print  nope(1/0)\n", "", 1, "error: 1:8: undefined name")
+ check("not a function before args", "let x = 1\nprint x(1/0)\n", "", 1, "error: 2:7: not a function")
+@@ -239,8 +239,7 @@ check("param called before args", "fn f(g) = g(1/0)\nprint f(5)\n", "", 1, "erro
+ check("params not visible to callee", "fn g() = a\nfn f(a) = g()\nprint f(5)\n", "", 1,
+       "error: 1:10: undefined name")
+ check("fn redefined", "fn f() = 1\nfn g() = f()\nfn f() = 2\nprint g()\n", "2\n")
+-check("let becomes fn inside", "fn g() = f\nlet f = 5\nprint g()\nfn f() = 1\nprint g()\n", "5\n", 1,
+-      "error: 1:10: not a value")
++check("let becomes fn inside", "fn g() = f\nlet f = 5\nprint g()\nfn f() = 1\nprint g()\n", "5\n<fn f>\n")
+ check("error position in body", "fn f(x) = 1 / x\nprint 1\nprint f(0)\n", "1\n", 1, "error: 1:13: division")
+ check("recursion", "fn fact(n) = if n <= 1 then 1 else n * fact(n - 1)\nprint fact(20)\nprint fact(21)\n",
+       "2432902008176640000\n", 1, "error: 1:38: integer overflow")
+@@ -489,8 +488,8 @@ check("builtin names reserved str", 'print 1\nlet str = "a"\n', "", 1, "error: 2
+ check("builtin names reserved int", 'fn int(x) = x\n', "", 1, "error: 1:4:")
+ check("builtin names as params", 'fn f(a, len) = a\n', "", 1, "error: 1:9:")
+ check("builtin names as params 2", 'fn f(str) = 1\n', "", 1, "error: 1:6:")
+-check("builtin not a value", 'print len\n', "", 1, "error: 1:7: not a value")
+-check("builtin not a value 2", 'print 1 + str\n', "", 1, "error: 1:11: not a value")
++check("builtin value", 'print len\n', "<fn len>\n")
++check("builtin value 2", 'print 1 + str\n', "", 1, "error: 1:9: type error")
+ check("builtin-like names fine", 'let length = 3\nlet strs = "a"\nlet int_ = 2\nprint length, strs, int_\n', "3 a 2\n")
+ 
+ # --- strings: names, functions, calls
+@@ -586,7 +585,7 @@ check("index int with string", 'print 5["a"]\n', "", 1, "error: 1:8: type error"
+ check("index evaluated before check", "print (5)[1/0]\n", "", 1, "error: 1:12: division by zero")
+ check("index base first", "print [1][2][1/0]\n", "", 1, "error: 1:10: index out of range")
+ check("index undefined base", "print xs[1/0]\n", "", 1, "error: 1:7: undefined name")
+-check("index function name", "print abs[0]\n", "", 1, "error: 1:7: not a value")
++check("index function name", "print abs[0]\n", "", 1, "error: 1:10: type error")
+ check("index in function", "fn at(xs, i) = xs[i]\nprint at([1, 2], 1), at(\"xy\", 0)\nprint at([1, 2], 2)\n", "2 x\n", 1,
+       "error: 1:18: index out of range")
+ check("index crlf", "let xs = [1, 2]\r\nprint xs[1]\r\nprint xs[2]\r\n", "2\n", 1, "error: 3:9: index out of range")
+@@ -641,8 +640,8 @@ check("list if cond", "print if [] then 1 else 2\n", "", 1, "error: 1:7: type er
+ check("list if branches", "print if 1 then [1] else 2, if 0 then 1 else [2]\n", "[1] [2]\n")
+ check("list not a function", "let xs = [1]\nprint xs(0)\n", "", 1, "error: 2:7: not a function")
+ check("list param not a function", "fn f(xs) = xs(0)\nprint f([1])\n", "", 1, "error: 1:12: not a function")
+-check("builtin not a value", "print push\n", "", 1, "error: 1:7: not a value")
+-check("builtin not a value 2", "print [range]\n", "", 1, "error: 1:8: not a value")
++check("builtin value 3", "print push\n", "<fn push>\n")
++check("builtin value 4", "print [range]\n", "[<fn range>]\n")
+ check("list globals", "fn g() = xs + [1]\nlet xs = [0]\nprint g()\nlet xs = [[9]]\nprint g()\nfn xs() = 1\nprint xs()\n",
+       "[0, 1]\n[[9], 1]\n1\n")
+ 
+@@ -734,5 +733,417 @@ check("many big list temporaries", "fn f(n) = if n == 0 then 0 else len([0] * 10
+ check("big list params", "fn f(xs, n) = if n == 0 then len(xs) else f(xs, n - 1)\nprint f(range(0, 1000000), 9999)\n", "1000000\n")
+ check("list of big strings", 'let s = "ab" * 500000\nlet l = [s] * 1000\nprint len(l), len(l[999]), l[0] == l[999]\n', "1000 1000000 1\n")
+ 
++# ====================================================================
++# functions as values, let ... in, map / filter / fold / sort
++# ====================================================================
++
++
++def at(src, sub, line=1, nth=0):
++    """'error: LINE:COL:' for the nth occurrence of sub in the given line of src."""
++    text = src.split("\n")[line - 1]
++    i = -1
++    for _ in range(nth + 1):
++        i = text.index(sub, i + 1)
++    return "error: %d:%d:" % (line, i + 1)
++
++
++def ok(name, src, out):
++    check(name, src, out)
++
++
++def bad(name, src, sub, msg, out="", line=1, nth=0):
++    check(name, src, out, 1, at(src, sub, line, nth) + " " + msg)
++
++
++def synt(name, src, col, line=1):
++    check(name, src, "", 1, "error: %d:%d:" % (line, col))
++
++
++# --- README example
++check("readme fn", "fn twice(f) = fn(x) => f(f(x))\nlet inc = fn(n) => n + 1\n"
++      "print twice(inc)(5), map(twice(abs), [-2, 3]), inc\n"
++      'print sort([3, -1, 2], abs), fold(fn(a, s) => a + len(s), 0, ["ab", "c"])\nprint inc(1, 2)\n',
++      "7 [2, 3] <fn>\n[-1, 2, 3] 3\n", 1, "error: 5:7: wrong number of arguments")
++
++# --- lexical
++synt("in is a keyword", "print in\n", 7)
++synt("in as let name", "let in = 1\n", 5)
++synt("in as param", "fn f(in) = 1\n", 6)
++synt("arrow alone", "print 1 => 2\n", 9)
++synt("arrow in let", "let x =>1\n", 7)
++synt("eq then gt", "print 1 ==> 2\n", 11)
++ok("ge still works", "print 2 >= 1, 1 >= 2, 2>=2\n", "1 0 1\n")
++ok("inx is a name", "let inx = 3\nlet int_ = 4\nprint inx + int_\n", "7\n")
++synt("fn=>", "print fn()=>\n", 13)
++ok("no spaces", "print(fn(x)=>x+1)(2)\n", "3\n")
++
++# --- grammar
++synt("let statement with in", "let x = 1 in x\n", 11)
++ok("print let in", "print let x = 1 in x\n", "1\n")
++ok("let in ends at comma", "print let x = 1 in x, 2\n", "1 2\n")
++ok("let in body extends", "print let x = 2 in x + 1 * 3 == 5 and 1\n", "1\n")
++ok("let in parens", "print 1 + (let x = 2 in x) * 3\n", "7\n")
++synt("let after operator", "print 1 + let x = 1 in x\n", 11)
++synt("fn after operator", "print 1 + fn(x) => x\n", 11)
++synt("fn after not", "print not fn(x) => x\n", 11)
++synt("let after minus", "print -let x = 1 in x\n", 8)
++synt("fn after pow", "print 2 ** fn(x) => x\n", 12)
++synt("let after and", "print 1 and let x = 1 in x\n", 13)
++ok("let in list", "print [let x = 1 in x, 2]\n", "[1, 2]\n")
++ok("let in arg", "print max(let x = 1 in x, let y = 5 in y)\n", "5\n")
++ok("let in index", "print [5, 6][let i = 1 in i]\n", "6\n")
++ok("let in if parts", "print if let c = 1 in c then let a = 2 in a else let b = 3 in b\n", "2\n")
++ok("if in let value", "print let x = if 1 then 2 else 3 in x\n", "2\n")
++ok("let value is let", "print let x = let y = 1 in y + 1 in x * 10\n", "20\n")
++ok("let body is let", "print let x = 1 in let y = x + 1 in [x, y]\n", "[1, 2]\n")
++ok("fn in let value", "print let f = fn(a) => a * 2 in f(4)\n", "8\n")
++ok("fn body is if", "print (fn(x) => if x then 1 else 2)(0)\n", "2\n")
++ok("fn in else", "print if 1 then fn(x) => x else 2\n", "<fn>\n")
++ok("fn body takes call", "print fn(x) => x (1)\n", "<fn>\n")
++ok("fn ends at comma", "print fn(x) => x, 5\n", "<fn> 5\n")
++ok("fn no params", "print (fn() => 1)(), fn() => 1\n", "1 <fn>\n")
++ok("fn fn", "print (fn(a) => fn(b) => a - b)(5)(3)\n", "2\n")
++synt("fn dup param", "print fn(x, x) => 1\n", 13)
++synt("fn dup param 2", "print fn(a, b, a) => 1\n", 16)
++synt("fn builtin param", "print fn(abs) => 1\n", 10)
++synt("fn builtin param map", "print fn(x, map) => 1\n", 13)
++synt("let in builtin name", "print let abs = 1 in 2\n", 11)
++synt("let in builtin sort", "print let sort = 1 in 2\n", 11)
++synt("fn stmt builtin map", "fn map(x) = 1\n", 4)
++synt("fn stmt param filter", "fn f(filter) = 1\n", 6)
++synt("let builtin fold", "let fold = 2\n", 5)
++synt("let builtin sort", "let sort = 2\n", 5)
++synt("fn expr with =", "print fn(x) = x\n", 13)
++synt("fn stmt without name", "fn (x) => x\n", 4)
++synt("fn stmt with arrow", "fn f(x) => x\n", 9)
++synt("fn expr with name", "print fn x => x\n", 10)
++synt("fn expr named", "print fn f(x) => x\n", 10)
++synt("let in missing in", "print let x = 1\n", 16)
++synt("let in missing in comment", "print let x = 1 # c\n", 17)
++synt("let in missing =", "print let x 1 in x\n", 13)
++synt("let in missing name", "print let = 1 in x\n", 11)
++synt("fn missing body", "print fn(x) =>\n", 15)
++synt("let in missing body", "print let x = 1 in\n", 19)
++synt("let closed early", "print (let x = 1) in x\n", 17)
++synt("in without let", "print 1 in 2\n", 9)
++synt("in after paren", "print (1) in 2\n", 11)
++synt("comma in let value", "print let x = 1, 2 in x\n", 16)
++synt("fn params unclosed", "print fn(x => x\n", 12)
++synt("fn params trailing comma", "print fn(x,) => x\n", 12)
++synt("fn params int", "print fn(1) => x\n", 10)
++synt("fn then", "print fn(x) => then\n", 16)
++synt("let let", "print let let\n", 11)
++synt("call unclosed", "print f(1)(2\n", 13)
++synt("call empty comma", "print f(1)(,)\n", 12)
++synt("else closes let value", "print if 1 then let x = 1 else 2\n", 27)
++synt("statement fn in let", "let f = fn g(x) = x\n", 12)
++ok("call chain", "fn f(x) = fn(y) => fn(z) => [x, y, z]\nprint f(1)(2)(3), f(1)(2)(3)[1]\n", "[1, 2, 3] 2\n")
++ok("call after index", "let fs = [abs, fn(x) => x * x]\nprint fs[0](-3), fs[1](-3), fs[-1](4)\n", "3 9 16\n")
++ok("call after paren", "print (abs)(-1), ((abs))(-2), (if 1 then abs else len)(-3)\n", "1 2 3\n")
++ok("call binds tighter", "let f = fn(x) => x + 1\nprint -f(1), 2 ** f(1), f(1) ** 2, not f(-1)\n", "-2 4 4 1\n")
++ok("deep fn nest", "print (" + "fn() => " * 1000 + "7)" + "()" * 1000 + "\n", "7\n")
++ok("deep fn nest capture", "print (fn(a) => " + "fn() => " * 1000 + "a)(7)" + "()" * 1000 + "\n", "7\n")
++for depth in (1000, 20000):
++    ok("deep let nest %d" % depth, "print " + "let x = 1 in " * depth + "x\n", "1\n")
++    ok("deep let value nest %d" % depth, "print " + "let x = " * depth + "1" + " in x" * depth + "\n", "1\n")
++    ok("long call chain %d" % depth, "fn f() = f\nprint f" + "()" * depth + "\n", "<fn f>\n")
++    ok("let chain sum %d" % depth, "print " + "".join("let x%d = %d in " % (i, i) for i in range(depth)) +
++       "x0 + x%d\n" % (depth - 1), "%d\n" % (depth - 1))
++ok("many lambdas on a line", "print len([" + ", ".join("fn(x) => x + %d" % i for i in range(5000)) + "])\n", "5000\n")
++ok("many lets in list", "print [" + ", ".join("let a = %d in a" % i for i in range(3000)) + "][2999]\n", "2999\n")
++
++# --- scoping
++ok("closure by value", "fn mk(n) = fn(x) => x + n\nlet a = mk(1)\nlet b = mk(10)\nprint a(1), b(1), mk(100)(1)\n", "2 11 101\n")
++ok("globals not captured", "let g = 1\nlet f = fn() => g\nlet g = 2\nprint f()\n", "2\n")
++ok("global defined later", "let f = fn() => later\nlet later = 5\nprint f()\n", "5\n")
++bad("global undefined in fn", "let f = fn() => later\nprint f()\n", "later", "undefined name")
++ok("let shadows", "print let x = 1 in let x = x + 1 in x\n", "2\n")
++ok("let value sees outer", "let x = 5\nprint let x = x + 1 in x\nprint x\n", "6\n5\n")
++ok("let local hides global fn", "fn f(x) = x\nprint (let f = 3 in f), f(4)\n", "3 4\n")
++ok("let scope ends", "let x = 9\nprint (let x = 1 in x) + x\n", "10\n")
++bad("let scope ends undefined", "print (let q = 1 in q) + q\n", "q", "undefined name", nth=2)
++bad("let name not in its value", "print let q = q in q\n", "q", "undefined name", nth=1)
++ok("param shadows capture", "print (fn(x) => (fn(x) => x)(x + 1))(1)\n", "2\n")
++ok("param shadows let", "print let x = 1 in (fn(x) => x * 2)(5) + x\n", "11\n")
++ok("let in fn shadows param", "print (fn(x) => (let x = x * 2 in x) + x)(5)\n", "15\n")
++ok("capture let", "let f = (let k = 3 in fn(x) => x * k)\nprint f(2)\n", "6\n")
++ok("capture after slot reuse", "print (let a = 1 in fn() => a)() + (let b = 2 in fn() => b)()\n", "3\n")
++ok("capture through levels", "fn f(a) = fn(b) => fn(c) => fn(d) => [a, b, c, d]\nprint f(1)(2)(3)(4)\n", "[1, 2, 3, 4]\n")
++ok("capture skips level", "fn f(a) = fn() => fn() => fn() => a\nprint f(7)()()()\n", "7\n")
++ok("capture param and let", "fn f(a) = let b = a * 2 in fn(c) => let d = c + 1 in fn() => [a, b, c, d]\nprint f(1)(5)()\n",
++   "[1, 2, 5, 6]\n")
++ok("capture shadowed", "fn f(a) = let a = a + 1 in fn() => a\nprint f(1)()\n", "2\n")
++ok("named fn captures nothing", "let a = 1\nfn g() = a\nprint (fn(a) => g())(5), (let a = 7 in g())\n", "1 1\n")
++bad("named fn no caller locals", "fn g() = zz\nprint (let zz = 7 in g())\n", "zz", "undefined name")
++ok("capture independent", "let fs = map(fn(i) => fn() => i * i, range(0, 4))\nprint map(fn(f) => f(), fs)\n", "[0, 1, 4, 9]\n")
++ok("fn rebinding keeps value", "fn f() = 1\nlet h = f\nfn f() = 2\nprint h(), f(), h, f\n", "1 2 <fn f> <fn f>\n")
++ok("alias builtin", "let g = abs\nprint g(-3), g, [g, len]\n", "3 <fn abs> [<fn abs>, <fn len>]\n")
++ok("let in alias builtin", "print let a2 = abs in a2(-3)\n", "3\n")
++ok("local used twice", "fn f(x) = [x, x, x]\nprint f([1]), (fn(y) => y + y)([2])\n", "[[1], [1], [1]] [2, 2]\n")
++ok("local in branches", "fn f(x) = if x then x else [x, x]\nprint f(1), f(0)\n", "1 [0, 0]\n")
++ok("let used after closure", "print let xs = [1, 2] in let f = fn() => xs in [f(), xs, f()]\n", "[[1, 2], [1, 2], [1, 2]]\n")
++ok("top level let slots", "print let a = [1] in a\nprint let b = [2] in push(b, 3)\nlet y = let a = [1, 2] in push(a, 3)\nprint y\n",
++   "[1]\n[2, 3]\n[1, 2, 3]\n")
++ok("push does not change shared", "let xs = [1]\nlet f = fn(a) => push(a, 2)\nprint f(xs), xs, (let b = xs in push(b, 3)), xs\n",
++   "[1, 2] [1] [1, 3] [1]\n")
++ok("fold push keeps init", "let e = [0]\nprint fold(fn(a, x) => push(a, x), e, [1, 2]), e\n", "[0, 1, 2] [0]\n")
++ok("closure push keeps capture", "fn mk(xs) = fn(v) => push(xs, v)\nlet p = mk([1])\nprint p(2), p(3)\n", "[1, 2] [1, 3]\n")
++ok("moved local in list", "fn f(a) = [push(a, 1), 5]\nlet l = [0]\nprint f(l), l\n", "[[0, 1], 5] [0]\n")
++ok("concat keeps arg", "fn f(a) = a + [1]\nlet l = [0]\nprint f(l), f(l), l\n", "[0, 1] [0, 1] [0]\n")
++
++# --- printing
++ok("print fns", "fn sq(x) = x * x\nprint sq, abs, [sq], fn(x) => x, [fn() => 1, map]\n",
++   "<fn sq> <fn abs> [<fn sq>] <fn> [<fn>, <fn map>]\n")
++ok("str of fn", 'fn sq(x) = x * x\nprint str(sq) + "!", len(str(fn(x) => x)), str([abs, fn(x) => x]), str(sort)[4]\n',
++   "<fn sq>! 4 [<fn abs>, <fn>] s\n")
++ok("named via let stays anonymous", "let inc = fn(n) => n + 1\nprint inc\n", "<fn>\n")
++ok("all builtins print", "print abs, min, max, gcd, len, str, int, push, slice, range, map, filter, fold, sort\n",
++   "<fn abs> <fn min> <fn max> <fn gcd> <fn len> <fn str> <fn int> <fn push> <fn slice> <fn range> "
++   "<fn map> <fn filter> <fn fold> <fn sort>\n")
++
++# --- calls
++bad("call int", "print 5(1)\n", "(", "not a function")
++bad("call int before args", "print 5(1/0)\n", "(", "not a function")
++bad("call int before undefined arg", "print 5(nope)\n", "(", "not a function")
++bad("call string", 'print "abs"(1)\n', "(", "not a function")
++bad("call list", "print [abs](1)\n", "(", "not a function")
++bad("call name not fn", "let x = 1\nprint x(2)\n", "x", "not a function", line=2)
++bad("call paren name not fn", "let x = 1\nprint (x)(2)\n", "(", "not a function", line=2, nth=1)
++bad("call undefined", "print nope(1)\n", "nope", "undefined name")
++bad("call undefined before args", "print nope(1/0)\n", "nope", "undefined name")
++bad("call paren undefined", "print (nope)(1)\n", "nope", "undefined name")
++bad("arg error before arity", "fn f(a) = a\nprint f(1/0, 2)\n", "/", "division by zero", line=2)
++bad("arity lambda literal", "print (fn(x) => x)(1, 2)\n", "(", "wrong number of arguments", nth=2)
++bad("arity lambda name", "let inc = fn(n) => n + 1\nprint inc()\n", "inc", "wrong number of arguments", line=2)
++bad("arity second call", "fn f(x) = fn(y) => y\nprint f(1)(2, 3)\n", "(", "wrong number of arguments", line=2, nth=1)
++bad("result not fn", "fn f(x) = x\nprint f(1)(2)\n", "(", "not a function", line=2, nth=1)
++bad("result not fn before args", "fn f(x) = x\nprint f(1)(1/0)\n", "(", "not a function", line=2, nth=1)
++bad("index then call arity", "let fs = [abs]\nprint fs[0](1, 2)\n", "(", "wrong number of arguments", line=2)
++bad("index then call type", 'let fs = [abs]\nprint fs[0]("x")\n', "(", "type error", line=2)
++bad("alias builtin type", 'let a = abs\nprint a("x")\n', "a", "type error", line=2)
++bad("alias builtin overflow", "let a = abs\nprint 1, a(-9223372036854775807 - 1)\n", "a", "integer overflow", line=2)
++bad("paren builtin type", 'print (abs)("x")\n', "(", "type error", nth=1)
++bad("paren builtin invalid int", 'print (int)("x")\n', "(", "invalid integer", nth=1)
++bad("local fn arity", "fn ap(f, x) = f(x, x)\nprint ap(abs, 1)\n", "f", "wrong number of arguments", nth=2)
++bad("local not fn", "fn ap(f, x) = f(x)\nprint ap(1, 1)\n", "f", "not a function", nth=2)
++bad("let local not fn", "print let f = 1 in f(2)\n", "f", "not a function", nth=1)
++bad("captured not fn", "fn mk(f) = fn(x) => f(x)\nprint mk(3)(1)\n", "f(x)", "not a function")
++bad("error in lambda body", "let f = fn(x) => 1 / x\nprint 1\nprint f(0)\n", "/", "division by zero", out="1\n")
++bad("call result of map", "print map(abs, [1])(0)\n", "(", "not a function", nth=1)
++ok("callee before args", "fn f(x) = x\nfn g() = f\nprint g()(1)\n", "1\n")
++ok("higher order user", "fn compose(f, g) = fn(x) => f(g(x))\nprint compose(abs, fn(x) => x - 10)(3), compose(str, len)(\"abc\") + \"!\"\n",
++   "7 3!\n")
++ok("min max as values", "let m = [min, max]\nprint m[0](3, 1, 2), m[1](3, 1, 2), fold(max, 0, [3, 9, 2])\n", "1 3 9\n")
++ok("recursive lambda via global", "let fact = fn(n) => if n <= 1 then 1 else n * fact(n - 1)\nprint fact(20)\n",
++   "2432902008176640000\n")
++ok("fn passes itself", "fn y(f, n) = f(f, n)\nprint y(fn(self, n) => if n == 0 then 0 else n + self(self, n - 1), 100)\n", "5050\n")
++
++# --- functions are not other things
++for expr, sub in [("abs + 1", "+"), ("1 + abs", "+"), ("abs + abs", "+"), ("abs * 2", "*"), ("2 * abs", "*"),
++                  ("abs - 1", "-"), ("abs / 1", "/"), ("abs % 1", "%"), ("abs ** 1", "**"), ("-abs", "-"),
++                  ("abs < abs", "<"), ("abs <= 1", "<="), ('"a" > abs', ">"), ("abs >= abs", ">="),
++                  ("not abs", "not"), ("abs and 1", "and"), ("1 and abs", "and"), ("abs or 1", "or"),
++                  ("0 or abs", "or"), ("if abs then 1 else 2", "if"), ("abs[0]", "["), ("[1][abs]", "[", ),
++                  ("len(abs)", "len"), ("int(abs)", "int"), ("min(abs)", "min"), ("max(1, abs)", "max"),
++                  ("gcd(abs, 1)", "gcd"), ("range(abs, 1)", "range"), ("slice(abs, 0, 1)", "slice"),
++                  ("push(abs, 1)", "push"), ('"a" + abs', "+"), ("[1] + abs", "+"), ("abs * [1]", "*"),
++                  ('abs * "a"', "*"), ("(fn(x) => x) + 1", "+"), ("(fn(x) => x)[0]", "["),
++                  ("len(fn(x) => x)", "len")]:
++    src = "print " + expr + "\n"
++    nth = 1 if expr in ("[1][abs]", "int(abs)") else 0
++    bad("fn type error: " + expr, src, sub, "type error", nth=nth)
++ok("fn not evaluated", "print 0 and abs, 1 or abs, if 1 then 2 else abs\n", "0 1 2\n")
++ok("push fn", "print push([1], abs), [abs] + [len], [abs] * 2, len([abs, abs]), [abs, len][1], slice([abs, 1], 0, 1)\n",
++   "[1, <fn abs>] [<fn abs>, <fn len>] [<fn abs>, <fn abs>] 2 <fn len> [<fn abs>]\n")
++
++# --- equality
++bad("eq fn fn", "print abs == abs\n", "==", "type error")
++bad("ne fn fn", "print abs != len\n", "!=", "type error")
++bad("eq fn int", "print abs == 1\n", "==", "type error")
++bad("ne int fn", "print 1 != abs\n", "!=", "type error")
++bad("eq str fn", 'print "a" == abs\n', "==", "type error")
++bad("eq fn list", "print abs == [abs]\n", "==", "type error")
++bad("eq list fn", "print [] == abs\n", "==", "type error")
++bad("eq lambda", "print (fn(x) => x) == 1\n", "==", "type error")
++ok("eq list stops early", "print [1, abs] == [2, abs], [1, abs] != [2, abs]\n", "0 1\n")
++bad("eq list reaches fn", "print [abs] == [abs]\n", "==", "type error")
++bad("ne list reaches fn", "print [abs] != [abs]\n", "!=", "type error")
++ok("eq list lengths differ", "print [abs] == [abs, 1], [abs] != [], [abs, abs] == [abs]\n", "0 1 0\n")
++ok("eq list and other", 'print [abs] == 1, 1 == [abs], [abs] != "a", [[abs]] == [1]\n', "0 0 1 0\n")
++bad("eq same list with fn", "let xs = [abs]\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq same nested list with fn", "let xs = [1, [2, [abs]]]\nprint xs == xs\n", "==", "type error", line=2)
++ok("eq nested stops early", "print [[1], abs] != [[2], abs], [[1, abs], abs] == [[1], abs]\n", "1 0\n")
++bad("eq nested reaches fn", "print [1, [abs]] == [1, [abs]]\n", "==", "type error")
++bad("eq fn against int in list", "print [1, abs] == [1, 2]\n", "==", "type error")
++bad("eq int against fn in list", "print [1, 2] == [1, abs]\n", "==", "type error")
++ok("eq before fn in list", "print [1, 2, abs] == [1, 3, abs]\n", "0\n")
++ok("eq list fn vs list", "print [1, [2], abs] == [1, 3, abs], [[], abs] == [[1], abs]\n", "0 0\n")
++bad("eq after slice", "let xs = [1, abs]\nprint slice(xs, 0, 1) == [1], slice(xs, 1, 2) == [abs]\n", "==", "type error",
++    line=2, nth=1)
++ok("eq same list without fn", "let xs = [1, [2]]\nprint xs == xs, xs != xs, map(abs, [1]) == [1], filter(abs, [0, 1]) == [1]\n",
++   "1 0 1 1\n")
++bad("eq map result with fn", "let xs = map(fn(x) => abs, [1])\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq pushed fn", "let xs = push([], abs)\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq concat fn", "let xs = [1] + [abs]\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq repeat fn", "let xs = [abs] * 3\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq sorted fn", "let xs = sort([[abs], [len]], fn(x) => 1)\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq filtered fn", "let xs = filter(fn(x) => 1, [abs])\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq folded fn", "let xs = fold(fn(a, x) => push(a, x), [], [abs])\nprint xs == xs\n", "==", "type error", line=2)
++bad("eq fn inside via extend", "fn f(a) = push(a, abs)\nlet xs = f([1])\nprint xs == xs\n", "==", "type error", line=3)
++bad("eq fn inside via concat extend", "fn f(a) = a + [[abs]]\nlet xs = f([1])\nprint xs == xs\n", "==", "type error", line=3)
++
++# --- map / filter / fold
++ok("map basics", 'print map(fn(x) => x * 2, [1, 2, 3]), map(str, [1, "a", [2]]), map(abs, []), map(len, ["ab", [1]])\n',
++   "[2, 4, 6] [1, a, [2]] [] [2, 1]\n")
++ok("map fns", "print map(fn(f) => f(-2), [abs, str, fn(x) => x * x])\n", "[2, -2, 4]\n")
++ok("map builtin variadic", "print map(min, [3, 1]), map(max, [[1]][0])\n", "[3, 1] [1]\n")
++ok("map nested", "print map(fn(r) => map(fn(x) => x + 1, r), [[1, 2], [], [3]])\n", "[[2, 3], [], [4]]\n")
++ok("map sort", "print map(sort, [[2, 1], [3], []])\n", "[[1, 2], [3], []]\n")
++ok("map empty skips arity", "print map(fn() => 1, []), filter(fn() => 1, []), fold(fn() => 1, 5, [])\n", "[] [] 5\n")
++bad("map arity 1", "print map(abs)\n", "map", "wrong number of arguments")
++bad("map arity 3", "print map(abs, [1], 2)\n", "map", "wrong number of arguments")
++bad("map arity before type", "print map(1, 2, 3)\n", "map", "wrong number of arguments")
++bad("map not fn", "print map(1, [1])\n", "map", "type error")
++bad("map not list", "print map(abs, 1)\n", "map", "type error")
++bad("map string not list", 'print map(abs, "abc")\n', "map", "type error")
++bad("map swapped", "print map([1], abs)\n", "map", "type error")
++bad("map fn arity", "print map(fn(a, b) => a, [1])\n", "map", "wrong number of arguments")
++bad("map fn arity 0", "print map(fn() => 1, [1])\n", "map", "wrong number of arguments")
++bad("map builtin arity", "print map(gcd, [1])\n", "map", "wrong number of arguments")
++bad("map map", "print map(map, [1])\n", "map", "wrong number of arguments")
++bad("map builtin type", 'print map(abs, [1, "a"])\n', "map", "type error")
++bad("map builtin overflow", "print map(abs, [-9223372036854775807 - 1])\n", "map", "integer overflow")
++bad("map builtin invalid", 'print map(int, ["1", "x"])\n', "map", "invalid integer")
++bad("map error in fn", "print map(fn(x) => 1 / x, [1, 0])\n", "/", "division by zero")
++bad("map error order", 'print map(fn(x) => 1 / x, [1, 0, "a"])\n', "/", "division by zero")
++bad("map args before check", "print map(1, [1 / 0])\n", "/", "division by zero")
++bad("map named fn error", "fn inv(x) = 10 / x\nprint 1\nprint 2, map(inv, [5, 0])\n", "/", "division by zero", out="1\n")
++bad("map alias position", "let m = map\nprint m(abs, 1)\n", "m", "type error", line=2)
++bad("map paren position", "print (map)(abs, 1)\n", "(", "type error", nth=1)
++bad("map through fold position", "print fold(map, abs, [1])\n", "fold", "type error")
++bad("map fn result called", "print map(fn(x) => x(1), [abs, 2])\n", "x", "not a function", nth=1)
++ok("filter basics", 'print filter(fn(x) => x % 2, range(0, 6)), filter(len, ["", "a", [], [0]]), filter(abs, [0, -1, 2])\n',
++   "[1, 3, 5] [a, [0]] [-1, 2]\n")
++ok("filter keeps elements", "print filter(fn(x) => len(x) > 1, [[1, 2], [3], [abs, len]])\n", "[[1, 2], [<fn abs>, <fn len>]]\n")
++bad("filter non int", 'print filter(fn(x) => "a", [1])\n', "filter", "type error")
++bad("filter non int builtin", "print filter(str, [1])\n", "filter", "type error")
++bad("filter non int later", "print filter(fn(x) => if x then 1 else [], [1, 0])\n", "filter", "type error")
++bad("filter non int before later error", "print filter(fn(x) => if x == 1 then [] else 1 / 0, [1, 2])\n", "filter", "type error")
++bad("filter not fn", "print filter(1, [])\n", "filter", "type error")
++bad("filter not list", "print filter(abs, abs)\n", "filter", "type error")
++bad("filter arity", "print filter(abs)\n", "filter", "wrong number of arguments")
++bad("filter fn arity", "print filter(fn(a, b) => 1, [1])\n", "filter", "wrong number of arguments")
++ok("fold basics", 'print fold(fn(a, x) => a + x, 0, [1, 2, 3]), fold(fn(a, x) => a + x, "", ["a", "b"]), fold(abs, 5, [])\n',
++   "6 ab 5\n")
++ok("fold order", 'print fold(fn(a, x) => "(" + a + x + ")", "0", ["1", "2", "3"])\n', "(((01)2)3)\n")
++ok("fold builtins", "print fold(min, 5, [7, 3, 9]), fold(push, [], [1, 2]), fold(gcd, 0, [12, 18])\n", "3 [1, 2] 6\n")
++ok("fold of hofs", "print fold(map, abs, [[-1, -2]]), fold(sort, [3, 1, 2], [fn(x) => -x]), fold(filter, fn(x) => x > 1, [[1, 2, 3]])\n",
++   "[1, 2] [3, 2, 1] [2, 3]\n")
++ok("fold init any", "print fold(fn(a, x) => x, abs, []), fold(fn(a, x) => [a, x], [], [1, 2])\n", "<fn abs> [[[], 1], 2]\n")
++bad("fold fn arity", "print fold(abs, 5, [1])\n", "fold", "wrong number of arguments")
++bad("fold fn arity 3", "print fold(fn(a, b, c) => a, 5, [1])\n", "fold", "wrong number of arguments")
++bad("fold not fn", "print fold(1, 5, [])\n", "fold", "type error")
++bad("fold not list", "print fold(abs, 5, 1)\n", "fold", "type error")
++bad("fold arity", "print fold(abs, [1])\n", "fold", "wrong number of arguments")
++bad("fold arity 4", "print fold(abs, 1, [1], 2)\n", "fold", "wrong number of arguments")
++bad("fold error in fn", "print fold(fn(a, x) => a / x, 10, [5, 0])\n", "/", "division by zero")
++bad("fold builtin error", 'print fold(max, 0, [1, "a"])\n', "fold", "type error")
++bad("fold overflow in fn", "print fold(fn(a, x) => a * x, 1, range(1, 30))\n", "*", "integer overflow")
++bad("statement prints nothing", "print 0\nprint 1, map(fn(x) => 1 / 0, [1])\n", "/", "division by zero", out="0\n", line=2)
++
++# --- sort
++ok("sort basics", 'print sort([3, 1, 2]), sort(["b", "a", "B", "ab", ""]), sort([]), sort([5]), sort(["x"])\n',
++   "[1, 2, 3] [, B, a, ab, b] [] [5] [x]\n")
++ok("sort ints", "print sort([3, -1, 2, -9223372036854775807 - 1, 9223372036854775807, 0, -1])\n",
++   "[-9223372036854775808, -1, -1, 0, 2, 3, 9223372036854775807]\n")
++ok("sort unicode", 'print sort(["é", "z", "😀", "a", "日本"])\n', "[a, z, é, 日本, 😀]\n")
++ok("sort key", "print sort([3, -1, 2], abs), sort([3, -1, 2, -3, 1], abs), sort([1, 2, 3], fn(x) => -x)\n",
++   "[-1, 2, 3] [-1, 1, 2, 3, -3] [3, 2, 1]\n")
++ok("sort stable", 'print sort(["bb", "a", "cc", "d", "", "ee"], len), sort([[2, "a"], [1, "b"], [2, "c"], [1, "d"]], fn(p) => p[0])\n',
++   "[, a, d, bb, cc, ee] [[1, b], [1, d], [2, a], [2, c]]\n")
++ok("sort key strings", 'print sort([10, 9, 100], str), sort(["b", "a"], str), sort([[2], [1, 1], []], len)\n',
++   "[10, 100, 9] [a, b] [[], [2], [1, 1]]\n")
++ok("sort keeps original", "let xs = [3, 1, 2]\nprint sort(xs), xs, sort(xs, fn(x) => -x), xs\n", "[1, 2, 3] [3, 1, 2] [3, 2, 1] [3, 1, 2]\n")
++ok("sort any elements with key", "print sort([abs, [1], \"s\"], fn(x) => 0), sort([], abs), sort([], fn() => 1)\n",
++   "[<fn abs>, [1], s] [] []\n")
++bad("sort mixed", 'print sort([1, "a"])\n', "sort", "type error")
++bad("sort lists", "print sort([[1], [2]])\n", "sort", "type error")
++bad("sort one list", "print sort([[1]])\n", "sort", "type error")
++bad("sort fns", "print sort([abs])\n", "sort", "type error")
++bad("sort not list", "print sort(1)\n", "sort", "type error")
++bad("sort string", 'print sort("cba")\n', "sort", "type error")
++bad("sort key not fn", "print sort([1], 1)\n", "sort", "type error")
++bad("sort key not fn empty", "print sort([], 1)\n", "sort", "type error")
++bad("sort arity 0", "print sort()\n", "sort", "wrong number of arguments")
++bad("sort arity 3", "print sort([1], abs, 1)\n", "sort", "wrong number of arguments")
++bad("sort key arity", "print sort([1], fn(a, b) => a)\n", "sort", "wrong number of arguments")
++bad("sort key builtin arity", "print sort([1], gcd)\n", "sort", "wrong number of arguments")
++bad("sort key error", "print sort([1, 0], fn(x) => 1 / x)\n", "/", "division by zero")
++bad("sort key builtin error", 'print sort([1, "a"], abs)\n', "sort", "type error")
++bad("sort key gives list", "print sort([1, 2], fn(x) => [x])\n", "sort", "type error")
++bad("sort key gives mixed", 'print sort([1, 2], fn(x) => if x == 1 then "a" else 2)\n', "sort", "type error")
++bad("sort key gives fn", "print sort([1], fn(x) => abs)\n", "sort", "type error")
++bad("sort key error before mixed", 'print sort([1, 2, 0], fn(x) => if x == 1 then "a" else 2 / x)\n', "/", "division by zero")
++bad("sort alias position", "let s = sort\nprint s(1)\n", "s", "type error", line=2)
++bad("sort via map position", "print map(sort, [[2, 1], 3])\n", "map", "type error")
++
++# --- call depth
++REC = "fn f(n) = if n == 0 then 0 else 1 + f(n - 1)\n"
++ok("depth 10000", REC + "print f(9999)\n", "9999\n")
++LREC = "let f = fn(n) => if n == 0 then 0 else 1 + f(n - 1)\n"
++ok("lambda depth 10000", LREC + "print f(9999)\n", "9999\n")
++bad("lambda depth 10001", LREC + "print 1\nprint f(10000)\n", "f(n - 1)", "recursion limit", out="1\n")
++MREC = "fn f(n) = if n == 0 then 0 else 1 + map(f, [n - 1])[0]\n"
++ok("map depth 10000", MREC + "print f(9999)\n", "9999\n")
++bad("map depth 10001", MREC + "print f(10000)\n", "map", "recursion limit")
++ok("map depth restored", MREC + "print f(9999)\nprint f(9999), map(f, [9999, 5])\n", "9999\n9999 [9999, 5]\n")
++FREC = "fn f(a, n) = if n == 0 then a else fold(f, a + 1, [n - 1])\n"
++ok("fold depth 10000", FREC + "print f(0, 9999)\n", "9999\n")
++bad("fold depth 10001", FREC + "print f(0, 10000)\n", "fold", "recursion limit")
++PREC = "fn f(n) = if n == 0 then 1 else len(filter(f, [n - 1]))\n"
++ok("filter depth 10000", PREC + "print f(9999)\n", "1\n")
++bad("filter depth 10001", PREC + "print f(10000)\n", "filter", "recursion limit")
++SREC = "fn f(n) = if n == 0 then 0 else 1 + sort([n - 1], f)[0] * 0 + f2(n)\nfn f2(n) = n - 1\n"
++ok("sort depth 10000", SREC + "print f(9999) > 0\n", "1\n")
++bad("sort depth 10001", SREC + "print f(10000)\n", "sort", "recursion limit")
++ok("builtins do not count", "fn f(n) = if n == 0 then 0 else 1 + abs(max(f(n - 1), 0))\nprint f(9999)\n", "9999\n")
++ok("anonymous counts", "fn f(n) = if n == 0 then 0 else (fn(k) => k)(1) + f(n - 1)\nprint f(9998)\n", "9998\n")
++bad("anonymous counts over", "fn f(n) = if n == 0 then (fn(k) => k)(0) else 1 + f(n - 1)\nprint f(9999)\n", "(0)", "recursion limit")
++bad("map at depth limit", "fn f(n) = if n == 0 then map(fn(k) => k, [1])[0] else 1 + f(n - 1)\nprint f(9999)\n", "map", "recursion limit")
++ok("map builtin at depth limit", "fn f(n) = if n == 0 then map(abs, [-1])[0] else 1 + f(n - 1)\nprint f(9999)\n", "10000\n")
++ok("compose chain 9999", "let f = fold(fn(g, x) => fn(y) => g(y) + 1, fn(y) => y, range(0, 9999))\nprint f(0)\n", "9999\n")
++bad("compose chain 10000", "let f = fold(fn(g, x) => fn(y) => g(y) + 1, fn(y) => y, range(0, 10000))\nprint f(0)\n",
++    "g", "recursion limit", nth=1)
++
++# --- size and speed
++M = 1000000
++ok("map million", "print len(map(fn(x) => x * 2, range(0, %d)))\n" % M, "%d\n" % M)
++ok("map builtin million", "let r = map(abs, range(-%d, 0))\nprint r[0], r[-1], len(r)\n" % M, "%d 1 %d\n" % (M, M))
++ok("fold million", "print fold(fn(a, x) => a + x, 0, range(0, %d))\n" % M, "%d\n" % (M * (M - 1) // 2))
++ok("fold push million", "let r = fold(fn(a, x) => push(a, x * 2), [], range(0, %d))\nprint len(r), r[-1]\n" % M,
++   "%d %d\n" % (M, 2 * M - 2))
++ok("fold push builtin million", "print len(fold(push, [], range(0, %d)))\n" % M, "%d\n" % M)
++ok("fold concat million", "let r = fold(fn(a, x) => a + [x], [], range(0, %d))\nprint len(r), r[-1]\n" % M,
++   "%d %d\n" % (M, M - 1))
++ok("filter million", "print len(filter(fn(x) => x %% 2, range(0, %d)))\n" % M, "%d\n" % (M // 2))
++ok("sort million reversed", "let s = sort(map(fn(x) => %d - x, range(0, %d)))\nprint s[0], s[-1], s[500000]\n" % (M, M),
++   "1 %d 500001\n" % M)
++ok("sort million key", "let s = sort(range(0, %d), fn(x) => x * 7919 %% 1000003)\nprint len(s), s[0]\n" % M, "%d 0\n" % M)
++ok("sort million equal keys", "let s = sort(range(0, %d), fn(x) => 0)\nprint s[0], s[-1], s == range(0, %d)\n" % (M, M),
++   "0 %d 1\n" % (M - 1))
++ok("sort strings 200k", "let s = sort(map(str, range(0, 200000)))\nprint s[0], s[1], s[2], s[-1]\n", "0 1 10 99999\n")
++ok("closure chain million", "let f = fold(fn(g, x) => fn(y) => g(y), abs, range(0, %d))\nprint f\nlet f = 0\nprint f\n" % M,
++   "<fn>\n0\n")
++ok("closure list million", "let fs = map(fn(i) => fn() => i, range(0, %d))\nprint fs[%d](), len(fs)\n" % (M, M - 1),
++   "%d %d\n" % (M - 1, M))
++ok("nested list chain by fold", "let d = fold(fn(a, x) => [a], [], range(0, 300000))\nprint len(str(d))\nlet d = 0\n", "600002\n")
++ok("many calls", "fn sq(x) = x * x\nprint fold(fn(a, x) => a + sq(x) % 7, 0, range(0, 2000000 / 2))\n",
++   "%d\n" % sum(x * x % 7 for x in range(M)))
++ok("map in map", "print fold(fn(a, r) => a + len(r), 0, map(fn(i) => map(fn(j) => i + j, range(0, 1000)), range(0, 1000)))\n",
++   "1000000\n")
++bad("str of fn list too long", "let xs = [abs] * 100000\nprint len(str(xs)) \nprint str(xs + [abs])\n", "str",
++    "string too long", out="%d\n" % (100000 * 10), line=3)
++ok("big shared equality", "let a = [1, 2]\n" + "let a = [a, a]\n" * 60 + "print a == a, a != a\n", "1 0\n")
++
+ print("%d/%d passed" % (count - fails, count))
+ sys.exit(1 if fails else 0)
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 91b49b8..768623f 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -19,19 +19,23 @@ INTS = ["0", "1", "2", "3", "5", "7", "10", "63", "64", "007", "100", "429496729
+         "9223372036854775807", "9223372036854775806", "4611686018427387904",
+         "3037000500", "9223372036854775808", "99999999999999999999999"]
+ NAMES = ["a", "b", "c", "x", "y", "n", "f", "g", "h", "k", "_t1", "abs", "min", "max", "gcd",
+-         "len", "str", "int", "push", "slice", "range"]
++         "len", "str", "int", "push", "slice", "range", "map", "filter", "fold", "sort"]
++FNS = ["abs", "len", "str", "int", "min", "gcd", "push", "sort", "map", "fn(x) => x", "fn(x) => x + 1",
++       "fn(a, b) => a + b", "fn() => 7", "fn(x) => [x]", "fn(x) => fn(y) => x + y", "fn(x) => x % 2",
++       "fn(a, x) => push(a, x)", "fn(x) => -x", "fn(x) => len(x)", "fn(x) => x[0]", "fn(a, b) => b"]
+ LISTS = ["[]", "[1]", "[1, 2, 3]", '["a", "b"]', "[[]]", "[[1], [2, [3]]]", '[1, "1", [1]]', "[0] * 3",
+          "range(0, 5)", "range(-2, 2)", '["é", "😀x", ""]', "[1, 2] + [3]", "[ ]", "[[], []]"]
+ STRS = [r'""', r'"a"', r'"ab"', r'"abc"', r'"b"', r'"Z"', r'"12"', r'"-7"', r'"+3"', r'"007"',
+         r'"é"', r'"😀x"', r'"a#b"', r'"x\ny"', r'"q\"q"', r'"t\t\\"', r'" 1"', r'"1 "', r'"-"', r'"+"',
+         r'"9223372036854775807"', r'"9223372036854775808"', r'"-9223372036854775808"',
+         r'"-9223372036854775809"', r'"0000000000000000000000012"', r'"1_0"', r'"١"', r'"日本語"']
+-TOKENS = (["let", "fn", "print", "if", "then", "else", "and", "or", "not"] +
++TOKENS = (["let", "fn", "print", "if", "then", "else", "and", "or", "not", "in", "in", "=>", "=>"] +
+           ["+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">=", "=", "(", ")", ",", "[", "]", "[", "]"])
+ JUNK = ["$", "!", "é", "\r", "#", "# c", ";", ".", "\t", "  ", "@", "\x00", "日本",
+         '"', "\\", '"abc', r'"a\q"', r'"é\'', r'"é" "😀"', r'"\"', r'"x\\"', r'"é😀" +']
+ 
+ R = random.Random()
++FNP = 0.0     # chance of a function construct: let-in, fn, calls of values, map/filter/fold/sort
+ SAFE = False  # when set, generate mostly well-defined arithmetic
+ STRP = 0.0    # chance that a leaf is a string literal
+ LISTP = 0.0   # chance that a leaf is a list, and weight of the list operations
+@@ -58,6 +62,35 @@ def gen_expr(d, names, funcs, top=True):
+     if r < 0.28 and top:
+         return "if %s then %s else %s" % (gen_expr(d - 1, names, funcs), gen_expr(d - 1, names, funcs),
+                                           gen_expr(d - 1, names, funcs))
++    if FNP and R.random() < FNP:
++        c = R.random()
++        if c < 0.2:
++            n = R.choice(NAMES[:8])
++            e = "let %s = %s in %s" % (n, gen_expr(d - 1, names, funcs), gen_expr(d - 1, names + [n], funcs))
++            return e if top and R.random() < 0.7 else "(" + e + ")"
++        if c < 0.4:
++            ps = R.sample(NAMES[:8], R.randint(0, 2))
++            e = "fn(%s) => %s" % (", ".join(ps), gen_expr(d - 1, names + ps, funcs))
++            if R.random() < 0.5:
++                return "(%s)(%s)" % (e, ", ".join(gen_expr(d - 1, names, funcs) for _ in ps))
++            return e if top and R.random() < 0.7 else "(" + e + ")"
++        if c < 0.5:
++            return R.choice(FNS) if top else "(" + R.choice(FNS) + ")"
++        if c < 0.65:
++            callee = gen_expr(d - 1, names, funcs, False)
++            if R.random() < 0.7:
++                callee = "(" + callee + ")"
++            return "%s(%s)" % (callee, ", ".join(gen_expr(d - 1, names, funcs) for _ in range(R.randint(0, 2))))
++        f = R.choice(["map", "filter", "fold", "sort", "sort"])
++        fn = R.choice(FNS + funcs) if R.random() < 0.7 else gen_expr(d - 1, names, funcs)
++        xs = R.choice(LISTS) if R.random() < 0.6 else gen_expr(d - 1, names, funcs)
++        if R.random() < 0.05:
++            return "%s(%s)" % (f, ", ".join(gen_expr(d - 1, names, funcs) for _ in range(R.randint(0, 4))))
++        if f == "fold":
++            return "fold(%s, %s, %s)" % (fn, gen_expr(d - 1, names, funcs), xs)
++        if f == "sort":
++            return "sort(%s)" % xs if R.random() < 0.5 else "sort(%s, %s)" % (xs, fn)
++        return "%s(%s, %s)" % (f, fn, xs)
+     if R.random() < LISTP * 0.6:
+         c = R.random()
+         if c < 0.35:
+@@ -179,10 +212,11 @@ def mutate(lines):
+ def gen_soup():
+     lines = []
+     for _ in range(R.randint(1, 3)):
+-        start = R.choice(["print ", "let a = ", "fn f(a, b) = ", "print ", ""])
++        start = R.choice(["print ", "let a = ", "fn f(a, b) = ", "print ", "", "print let a = ", "print fn(a) => "])
+         n = R.randint(0, 9)
+         lines.append(start + " ".join(R.choice(TOKENS + NAMES[:6] + INTS[:6] + STRS[:6] + LISTS[:4] +
+-                                               ["1", "a", "(", ")", "[", "]", "a[0]", "[1]"])
++                                               ["1", "a", "(", ")", "[", "]", "a[0]", "[1]", "fn(b) =>", "fn(",
++                                                "let b =", "in", "=>", "f(1)", "abs", "map("])
+                                       for _ in range(n)))
+     return lines
+ 
+@@ -221,9 +255,63 @@ def t_int(d, env):
+         return "%s(%s, %s)" % (R.choice(["min", "max", "gcd"]), t_int(d - 1, env), t_int(d - 1, env))
+     if c == 10 and env["f"]:
+         return "%s(%s, %s)" % (R.choice(env["f"]), t_int(d - 1, env), t_ilist(d - 1, env))
++    if c == 11 and R.random() < 0.8:
++        c = R.randrange(5)
++        if c == 0:
++            return "fold(%s, %s, %s)" % (t_fn2(d - 1, env), t_int(d - 1, env), t_ilist(d - 1, env))
++        if c == 1:
++            return "%s(%s)" % (t_fn1(d - 1, env), t_int(d - 1, env))
++        if c == 2:
++            v = fresh(env)
++            return "(let %s = %s in %s)" % (v, t_int(d - 1, env), t_int(d - 1, with_int(env, v)))
++        if c == 3:
++            v = fresh(env)
++            return "(fn(%s) => %s)(%s)" % (v, t_int(d - 1, with_int(env, v)), t_int(d - 1, env))
++        v = fresh(env)
++        return "(let %s = %s in %s(%s))" % (v, t_fn1(d - 1, env), v, t_int(d - 1, env))
+     return "-%s" % t_ilist(d - 1, env) + "[0]" if R.random() < 0.3 else "abs(%s)" % t_int(d - 1, env)
+ 
+ 
++def fresh(env):
++    env["n"][0] += 1
++    return "v%d" % env["n"][0]
++
++
++def with_int(env, v):
++    e = dict(env)
++    e["i"] = env["i"] + [v]
++    return e
++
++
++def t_fn1(d, env):
++    """A function from an integer to an integer."""
++    c = R.randrange(8)
++    if c == 0:
++        return R.choice(["abs", "int", "min", "max"])
++    if c == 1 and env["h"]:
++        return R.choice(env["h"])
++    if c == 2:
++        v, w = fresh(env), fresh(env)
++        return "(fn(%s) => fn(%s) => %s)(%s)" % (v, w, t_int(d - 1, with_int(with_int(env, v), w)),
++                                                   t_int(d - 1, env))
++    if c == 3:
++        v, w = fresh(env), fresh(env)
++        return "(let %s = %s in fn(%s) => %s)" % (v, t_int(d - 1, env), w,
++                                                  t_int(d - 1, with_int(with_int(env, v), w)))
++    if c == 4:
++        return "[%s, %s][%s]" % (t_fn1(d - 1, env), t_fn1(d - 1, env), R.choice(["0", "1", "-1"]))
++    v = fresh(env)
++    return "(fn(%s) => %s)" % (v, t_int(d - 1, with_int(env, v)))
++
++
++def t_fn2(d, env):
++    """A function from two integers to an integer."""
++    if R.random() < 0.25:
++        return R.choice(["min", "max", "gcd"])
++    v, w = fresh(env), fresh(env)
++    return "(fn(%s, %s) => %s)" % (v, w, t_int(d - 1, with_int(with_int(env, v), w)))
++
++
+ def t_str(d, env):
+     if d <= 0 or R.random() < 0.25:
+         if env["s"] and R.random() < 0.4:
+@@ -251,7 +339,17 @@ def t_ilist(d, env):
+         if env["l"] and R.random() < 0.5:
+             return R.choice(env["l"])
+         return "[" + ", ".join(R.choice(SMALL) for _ in range(R.randint(0, 4))) + "]"
+-    c = R.randrange(8)
++    c = R.randrange(11)
++    if c == 8:
++        return "%s(%s, %s)" % (R.choice(["map", "filter"]), t_fn1(d - 1, env), t_ilist(d - 1, env))
++    if c == 9:
++        if R.random() < 0.5:
++            return "sort(%s)" % t_ilist(d - 1, env)
++        return "sort(%s, %s)" % (t_ilist(d - 1, env), t_fn1(d - 1, env))
++    if c == 10:
++        v, w = fresh(env), fresh(env)
++        return "fold(fn(%s, %s) => push(%s, %s), [], %s)" % (v, w, v, t_int(d - 1, with_int(env, w)),
++                                                             t_ilist(d - 1, env))
+     if c == 0:
+         return "[" + ", ".join(t_int(d - 1, env) for _ in range(R.randint(0, 3))) + "]"
+     if c == 1:
+@@ -275,7 +373,16 @@ def t_glist(d, env):
+         if env["g"] and R.random() < 0.5:
+             return R.choice(env["g"])
+         return R.choice(LISTS)
+-    c = R.randrange(7)
++    c = R.randrange(10)
++    if c == 7:
++        v = fresh(env)
++        return "map(fn(%s) => %s, %s)" % (v, t_any(d - 1, with_int(env, v)), t_ilist(d - 1, env))
++    if c == 8:
++        v = fresh(env)
++        key = R.choice(["fn(%s) => len(%s)", "fn(%s) => str(%s)", "fn(%s) => len(str(%s))"]) % (v, v)
++        return "sort(%s, %s)" % (t_glist(d - 1, env), key)
++    if c == 9:
++        return "sort(map(str, %s))" % t_glist(d - 1, env)
+     if c == 0:
+         return "[" + ", ".join(t_any(d - 1, env) for _ in range(R.randint(0, 3))) + "]"
+     if c == 1:
+@@ -299,13 +406,21 @@ def t_any(d, env):
+ 
+ 
+ def gen_typed():
+-    env = {"i": [], "s": [], "l": [], "g": [], "f": []}
++    env = {"i": [], "s": [], "l": [], "g": [], "f": [], "h": [], "n": [0]}
+     gens = {"i": t_int, "s": t_str, "l": t_ilist, "g": t_glist}
+     lines = []
+     for n in range(R.randint(2, 10)):
+         r = R.random()
+         d = R.randint(1, 4)
+-        if r < 0.4:
++        if r < 0.08:
++            name = "h%d" % R.randint(0, 2)
++            if name not in env["h"] and R.random() < 0.5:
++                lines.append("fn %s(a) = %s" % (name, t_int(d, with_int(env, "a"))))
++            else:
++                lines.append("let %s = %s" % (name, t_fn1(d, env)))
++            if name not in env["h"]:
++                env["h"].append(name)
++        elif r < 0.4:
+             k = R.choice("islg")
+             name = "%s%d" % (k, R.randint(0, 2))
+             lines.append("let %s = %s" % (name, gens[k](d, env)))
+@@ -313,7 +428,8 @@ def gen_typed():
+                 env[k].append(name)
+         elif r < 0.5:
+             name = "f%d" % R.randint(0, 1)
+-            inner = {"i": env["i"] + ["a"], "s": env["s"], "l": env["l"] + ["xs"], "g": env["g"], "f": []}
++            inner = {"i": env["i"] + ["a"], "s": env["s"], "l": env["l"] + ["xs"], "g": env["g"], "f": [],
++                     "h": env["h"], "n": env["n"]}
+             if R.random() < 0.5:
+                 body = "if a <= 0 then %s else %s + %s(a - 1, %s)" % (
+                     t_int(1, inner), t_int(1, inner), name, R.choice(["xs", "push(xs, a)", "xs + [a]", "slice(xs, 1, 9)"]))
+@@ -328,7 +444,8 @@ def gen_typed():
+ 
+ 
+ def one_case():
+-    global SAFE, STRP, LISTP
++    global SAFE, STRP, LISTP, FNP
++    FNP = R.choice([0.0, 0.1, 0.3, 0.5])
+     r = R.random()
+     SAFE = R.random() < 0.5
+     STRP = R.choice([0.0, 0.1, 0.3, 0.6, 0.9])
+@@ -372,7 +489,7 @@ def main():
+         p = subprocess.run([exe, path], capture_output=True, timeout=20)
+         gout, gerr = p.stdout, p.stderr.decode()
+         is_syntax = code == 1 and out == b"" and err and not any(
+-            m in err for m in ("overflow", "division", "exponent", "undefined", "not a", "wrong", "recursion",
++            m in err for m in ("overflow", "division", "exponent", "undefined", "not a function", "wrong", "recursion",
+                                "type error", "negative repeat", "string too long", "invalid integer",
+                                "index out of range", "list too long"))
+         if code == 0:
+diff --git a/tests/ref.py b/tests/ref.py
+index 3fc58c3..2a67360 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -8,11 +8,12 @@ import sys, threading
+ 
+ MAXV = 2**63 - 1
+ MINV = -2**63
+-KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not"}
+-BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int", "push", "slice", "range"}
++KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not", "in"}
++BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int", "push", "slice", "range",
++            "map", "filter", "fold", "sort"}
+ MAXLEN = 1000000
+ ESC = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+-SYMS = ["**", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ",", "[", "]"]
++SYMS = ["**", "==", "!=", "<=", ">=", "=>", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ",", "[", "]"]
+ 
+ 
+ class SyntaxErr(Exception):
+@@ -136,17 +137,7 @@ class Parser:
+         if self.k == "fn":
+             self.take()
+             name = self.bindname()
+-            self.expect("(")
+-            params = []
+-            if self.k != ")":
+-                while True:
+-                    if self.k == "NAME" and self.toks[self.i][1] in params:
+-                        self.err("duplicate parameter")
+-                    params.append(self.bindname())
+-                    if self.k != ",":
+-                        break
+-                    self.take()
+-            self.expect(")")
++            params = self.params()
+             self.expect("=")
+             e = self.expr()
+             self.expect("END")
+@@ -161,7 +152,43 @@ class Parser:
+             return ("print", es)
+         self.err("expected statement")
+ 
++    def params(self):
++        self.expect("(")
++        params = []
++        if self.k != ")":
++            while True:
++                if self.k == "NAME" and self.toks[self.i][1] in params:
++                    self.err("duplicate parameter")
++                params.append(self.bindname())
++                if self.k != ",":
++                    break
++                self.take()
++        self.expect(")")
++        return params
++
++    def args(self):
++        args = []
++        if self.k != ")":
++            args.append(self.expr())
++            while self.k == ",":
++                self.take()
++                args.append(self.expr())
++        self.expect(")")
++        return args
++
+     def expr(self):
++        if self.k == "let":
++            self.take()
++            name = self.bindname()
++            self.expect("=")
++            a = self.expr()
++            self.expect("in")
++            return ("letin", name, a, self.expr())
++        if self.k == "fn":
++            self.take()
++            params = self.params()
++            self.expect("=>")
++            return ("lambda", params, self.expr())
+         if self.k == "if":
+             t = self.take()
+             c = self.expr()
+@@ -227,12 +254,17 @@ class Parser:
+         return a
+ 
+     def postfix(self):
++        bare = self.toks[self.i] if self.k == "NAME" else None
+         a = self.atom()
+-        while self.k == "[":
++        while self.k in ("[", "("):
+             t = self.take()
+-            i = self.expr()
+-            self.expect("]")
+-            a = ("index", self.pos(t), a, i)
++            if t[0] == "[":
++                i = self.expr()
++                self.expect("]")
++                a = ("index", self.pos(t), a, i)
++            else:
++                a = ("call", a, self.pos(bare or t), self.args())
++            bare = None
+         return a
+ 
+     def atom(self):
+@@ -250,16 +282,6 @@ class Parser:
+             return ("int", self.take()[1])
+         if self.k == "NAME":
+             t = self.take()
+-            if self.k == "(":
+-                self.take()
+-                args = []
+-                if self.k != ")":
+-                    args.append(self.expr())
+-                    while self.k == ",":
+-                        self.take()
+-                        args.append(self.expr())
+-                self.expect(")")
+-                return ("call", t[1], self.pos(t), args)
+             return ("name", t[1], self.pos(t))
+         if self.k == "(":
+             self.take()
+@@ -275,23 +297,47 @@ def chk(v, pos):
+     return v
+ 
+ 
++class Fn:
++    """A function value: built-in (params is None), named or anonymous (name is None)."""
++
++    def __init__(self, name, params, body, env):
++        self.name, self.params, self.body, self.env = name, params, body, env
++
++
+ def kind(v):
+-    return "s" if isinstance(v, str) else "l" if isinstance(v, list) else "i"
++    return ("s" if isinstance(v, str) else "l" if isinstance(v, list) else
++            "f" if isinstance(v, Fn) else "i")
+ 
+ 
+ def fmt(v):
+     if isinstance(v, list):
+         return "[" + ", ".join(fmt(x) for x in v) + "]"
++    if isinstance(v, Fn):
++        return "<fn %s>" % v.name if v.name is not None else "<fn>"
+     return str(v)
+ 
+ 
++class FnCompare(Exception):
++    pass
++
++
+ def equal(a, b):
+-    ka = kind(a)
+-    if ka != kind(b):
++    ka, kb = kind(a), kind(b)
++    if ka == "f" or kb == "f":
++        raise FnCompare()
++    if ka != kb:
+         return False
+     if ka != "l":
+         return a == b
+-    return len(a) == len(b) and all(equal(x, y) for x, y in zip(a, b))
++    if len(a) != len(b):
++        return False
++    for x, y in zip(a, b):
++        if not equal(x, y):
++            return False
++    return True
++
++
++BUILTIN_FNS = {name: Fn(name, None, None, None) for name in BUILTINS}
+ 
+ 
+ class Interp:
+@@ -320,14 +366,18 @@ class Interp:
+             name, pos = e[1], e[2]
+             if loc is not None and name in loc:
+                 return loc[name]
+-            if name in BUILTINS:
+-                raise RunErr(pos, "not a value")
+-            if name not in self.g:
+-                raise RunErr(pos, "undefined name")
+-            v = self.g[name]
+-            if isinstance(v, tuple):
+-                raise RunErr(pos, "not a value")
+-            return v
++            if name in self.g:
++                return self.g[name]
++            if name in BUILTIN_FNS:
++                return BUILTIN_FNS[name]
++            raise RunErr(pos, "undefined name")
++        if k == "letin":
++            v = self.ev(e[2], loc)
++            inner = dict(loc) if loc else {}
++            inner[e[1]] = v
++            return self.ev(e[3], inner)
++        if k == "lambda":
++            return Fn(None, e[1], e[2], dict(loc) if loc else {})
+         if k == "neg":
+             v = self.ev(e[2], loc)
+             if kind(v) != "i":
+@@ -338,7 +388,7 @@ class Interp:
+         if k == "index":
+             x = self.ev(e[2], loc)
+             i = self.ev(e[3], loc)
+-            if kind(x) == "i" or kind(i) != "i":
++            if kind(x) not in "sl" or kind(i) != "i":
+                 raise RunErr(e[1], "type error")
+             if i < 0:
+                 i += len(x)
+@@ -365,15 +415,17 @@ class Interp:
+             ka, kb = kind(a), kind(b)
+             sa, sb = ka == "s", kb == "s"
+             if ka != "i" or kb != "i":
+-                if op == "==":
+-                    return int(equal(a, b))
+-                if op == "!=":
+-                    return int(not equal(a, b))
+-                if op == "+" and ka == kb:
++                if op in ("==", "!="):
++                    try:
++                        r = equal(a, b)
++                    except FnCompare:
++                        raise RunErr(pos, "type error")
++                    return int(r if op == "==" else not r)
++                if op == "+" and ka == kb and ka in "sl":
+                     if len(a) + len(b) > MAXLEN:
+                         raise RunErr(pos, "string too long" if sa else "list too long")
+                     return a + b
+-                if op == "*" and (ka == "i" or kb == "i"):
++                if op == "*" and ((ka == "i" and kb in "sl") or (kb == "i" and ka in "sl")):
+                     t, c = (a, b) if kb == "i" else (b, a)
+                     if c < 0:
+                         raise RunErr(pos, "negative repeat count")
+@@ -405,77 +457,111 @@ class Interp:
+             return int({"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b,
+                         ">": a > b, ">=": a >= b}[op])
+         if k == "call":
+-            name, pos, args = e[1], e[2], e[3]
+-            if loc is not None and name in loc:
++            pos = e[2]
++            f = self.ev(e[1], loc)
++            if kind(f) != "f":
+                 raise RunErr(pos, "not a function")
+-            if name in BUILTINS:
+-                f = name
+-            elif name not in self.g:
+-                raise RunErr(pos, "undefined name")
+-            else:
+-                f = self.g[name]
+-                if not isinstance(f, tuple):
+-                    raise RunErr(pos, "not a function")
+-            vals = [self.ev(a, loc) for a in args]
+-            if isinstance(f, str):
+-                want = {"gcd": 2, "min": None, "max": None, "push": 2, "slice": 3, "range": 2}.get(f, 1)
+-                if (not vals) if want is None else len(vals) != want:
+-                    raise RunErr(pos, "wrong number of arguments")
+-                if f == "len":
+-                    if kind(vals[0]) == "i":
+-                        raise RunErr(pos, "type error")
+-                    return len(vals[0])
+-                if f == "str":
+-                    r = fmt(vals[0])
+-                    if len(r) > MAXLEN:
+-                        raise RunErr(pos, "string too long")
+-                    return r
+-                if f == "push":
+-                    if kind(vals[0]) != "l":
+-                        raise RunErr(pos, "type error")
+-                    if len(vals[0]) + 1 > MAXLEN:
+-                        raise RunErr(pos, "list too long")
+-                    return vals[0] + [vals[1]]
+-                if f == "slice":
+-                    x, a, b = vals
+-                    if kind(x) == "i" or kind(a) != "i" or kind(b) != "i":
+-                        raise RunErr(pos, "type error")
+-                    n = len(x)
+-                    a = min(max(a + n if a < 0 else a, 0), n)
+-                    b = min(max(b + n if b < 0 else b, 0), n)
+-                    return x[a:b] if a < b else x[:0]
+-                if f == "int":
+-                    v = vals[0]
+-                    if kind(v) == "l":
+-                        raise RunErr(pos, "type error")
+-                    if isinstance(v, str):
+-                        ok = v[1:] if v[:1] in ("+", "-") else v
+-                        if not ok or any(ch not in "0123456789" for ch in ok) or not MINV <= int(v) <= MAXV:
+-                            raise RunErr(pos, "invalid integer")
+-                        return int(v)
+-                    return v
+-                if any(kind(v) != "i" for v in vals):
+-                    raise RunErr(pos, "type error")
+-                if f == "range":
+-                    if vals[1] - vals[0] > MAXLEN:
+-                        raise RunErr(pos, "list too long")
+-                    return list(range(vals[0], vals[1]))
+-                if f == "abs":
+-                    return chk(abs(vals[0]), pos)
+-                if f in ("min", "max"):
+-                    return min(vals) if f == "min" else max(vals)
+-                import math
+-                return chk(math.gcd(vals[0], vals[1]), pos)
+-            params, body = f
+-            if len(vals) != len(params):
++            vals = [self.ev(a, loc) for a in e[3]]
++            return self.call(f, vals, pos)
++        raise AssertionError(k)
++
++    def call(self, f, vals, pos):
++        """Call function f; errors of the call itself are reported at pos."""
++        if f.params is not None:
++            if len(vals) != len(f.params):
+                 raise RunErr(pos, "wrong number of arguments")
+             if self.depth + 1 > 10000:
+                 raise RunErr(pos, "recursion limit")
++            env = dict(f.env) if f.env else {}
++            env.update(zip(f.params, vals))
+             self.depth += 1
+-            r = self.ev(body, dict(zip(params, vals)))
++            r = self.ev(f.body, env)
+             self.depth -= 1
+             return r
+-        raise AssertionError(k)
++        f = f.name
++        want = {"gcd": 2, "min": None, "max": None, "push": 2, "slice": 3, "range": 2,
++                "map": 2, "filter": 2, "fold": 3, "sort": (1, 2)}.get(f, 1)
++        if want is None:
++            bad = not vals
++        elif isinstance(want, tuple):
++            bad = len(vals) not in want
++        else:
++            bad = len(vals) != want
++        if bad:
++            raise RunErr(pos, "wrong number of arguments")
++        if f in ("map", "filter", "fold"):
++            fn, xs = vals[0], vals[-1]
++            if kind(fn) != "f" or kind(xs) != "l":
++                raise RunErr(pos, "type error")
++            if f == "map":
++                return [self.call(fn, [x], pos) for x in xs]
++            if f == "filter":
++                out = []
++                for x in xs:
++                    r = self.call(fn, [x], pos)
++                    if kind(r) != "i":
++                        raise RunErr(pos, "type error")
++                    if r != 0:
++                        out.append(x)
++                return out
++            acc = vals[1]
++            for x in xs:
++                acc = self.call(fn, [acc, x], pos)
++            return acc
++        if f == "sort":
++            xs = vals[0]
++            if kind(xs) != "l" or (len(vals) == 2 and kind(vals[1]) != "f"):
++                raise RunErr(pos, "type error")
++            keys = [self.call(vals[1], [x], pos) for x in xs] if len(vals) == 2 else xs
++            if not (all(kind(k) == "i" for k in keys) or all(kind(k) == "s" for k in keys)):
++                raise RunErr(pos, "type error")
++            order = sorted(range(len(xs)), key=lambda j: keys[j])
++            return [xs[j] for j in order]
++        if f == "len":
++            if kind(vals[0]) not in "sl":
++                raise RunErr(pos, "type error")
++            return len(vals[0])
++        if f == "str":
++            r = fmt(vals[0])
++            if len(r) > MAXLEN:
++                raise RunErr(pos, "string too long")
++            return r
++        if f == "push":
++            if kind(vals[0]) != "l":
++                raise RunErr(pos, "type error")
++            if len(vals[0]) + 1 > MAXLEN:
++                raise RunErr(pos, "list too long")
++            return vals[0] + [vals[1]]
++        if f == "slice":
++            x, a, b = vals
++            if kind(x) not in "sl" or kind(a) != "i" or kind(b) != "i":
++                raise RunErr(pos, "type error")
++            n = len(x)
++            a = min(max(a + n if a < 0 else a, 0), n)
++            b = min(max(b + n if b < 0 else b, 0), n)
++            return x[a:b] if a < b else x[:0]
++        if f == "int":
++            v = vals[0]
++            if kind(v) not in "is":
++                raise RunErr(pos, "type error")
++            if isinstance(v, str):
++                ok = v[1:] if v[:1] in ("+", "-") else v
++                if not ok or any(ch not in "0123456789" for ch in ok) or not MINV <= int(v) <= MAXV:
++                    raise RunErr(pos, "invalid integer")
++                return int(v)
++            return v
++        if any(kind(v) != "i" for v in vals):
++            raise RunErr(pos, "type error")
++        if f == "range":
++            if vals[1] - vals[0] > MAXLEN:
++                raise RunErr(pos, "list too long")
++            return list(range(vals[0], vals[1]))
++        if f == "abs":
++            return chk(abs(vals[0]), pos)
++        if f in ("min", "max"):
++            return min(vals) if f == "min" else max(vals)
++        import math
++        return chk(math.gcd(vals[0], vals[1]), pos)
+ 
+ 
+ def split_lines(text):
+@@ -506,7 +592,7 @@ def _run(data, result, budget=None):
+             if s[0] == "let":
+                 it.g[s[1]] = it.ev(s[2], None)
+             elif s[0] == "fn":
+-                it.g[s[1]] = (s[2], s[3])
++                it.g[s[1]] = Fn(s[1], s[2], s[3], None)
+             else:
+                 vals = [it.ev(e, None) for e in s[1]]
+                 it.out.append((" ".join(map(fmt, vals)) + "\n").encode("utf-8", errors="surrogateescape"))

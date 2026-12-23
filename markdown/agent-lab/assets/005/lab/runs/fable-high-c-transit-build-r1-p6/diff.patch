@@ -1,0 +1,1349 @@
+ src/main.c                                | 427 ++++++++++++++++++++++++++++--
+ tests/__pycache__/fuzz_tt.cpython-312.pyc | Bin 0 -> 39748 bytes
+ tests/edge_cases.py                       | 157 +++++++++++
+ tests/fuzz_tt.py                          | 110 ++++++--
+ tests/fuzz_via_alt.py                     |  13 +-
+ tests/garbage.py                          |  94 ++++++-
+ tests/gen_big_win.py                      |  62 +++++
+ tests/run_all.sh                          |  35 +++
+ 8 files changed, 839 insertions(+), 59 deletions(-)
+
+diff --git a/src/main.c b/src/main.c
+index 37bb200..a3601cd 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -135,6 +135,32 @@ static int parse_number(const char *s, size_t n, uint64_t max, uint64_t *out)
+     return 1;
+ }
+ 
++/*
++ * Parses a TIME: minutes written with digits only, or a clock time H:MM (one
++ * or more digits, a colon, exactly two digits from 00 to 59) meaning
++ * H * 60 + MM minutes.  Either way the value is from 0 to MAX_TIME.
++ */
++static int parse_time(const char *s, size_t n, uint64_t *out)
++{
++    const char *colon = n ? memchr(s, ':', n) : NULL;
++    if (!colon)
++        return parse_number(s, n, MAX_TIME, out);
++    size_t hl = (size_t)(colon - s);
++    if (n - hl - 1 != 2)
++        return 0;
++    unsigned char c1 = (unsigned char)colon[1], c2 = (unsigned char)colon[2];
++    if (c1 < '0' || c1 > '5' || c2 < '0' || c2 > '9')
++        return 0;
++    uint64_t h = 0;
++    if (!parse_number(s, hl, MAX_TIME / 60, &h))
++        return 0;
++    uint64_t v = h * 60 + (uint64_t)(c1 - '0') * 10 + (uint64_t)(c2 - '0');
++    if (v > MAX_TIME)
++        return 0;
++    *out = v;
++    return 1;
++}
++
+ static int valid_stop_id(const char *s, size_t n)
+ {
+     if (n == 0)
+@@ -425,6 +451,22 @@ static int32_t line_intern(const char *s, size_t n)
+     return (int32_t)nlines;
+ }
+ 
++/* Returns the label of the line with this name (1 + its index), or 0. */
++static int32_t line_lookup(const char *s, size_t n)
++{
++    if (line_htab_cap == 0)
++        return 0;
++    size_t slot = (size_t)hash_bytes(s, n) & (line_htab_cap - 1);
++    for (;;) {
++        int32_t i = line_htab[slot];
++        if (i < 0)
++            return 0;
++        if (line_names[i].n == n && memcmp(line_names[i].s, s, n) == 0)
++            return i + 1;
++        slot = (slot + 1) & (line_htab_cap - 1);
++    }
++}
++
+ static int line_name_cmp(const void *pa, const void *pb)
+ {
+     const LineName *a = pa, *b = pb;
+@@ -442,15 +484,32 @@ typedef struct {
+     int64_t minutes;
+ } Link;
+ 
+-/* A timetable: departures at off, off + per, off + 2 * per, ... */
++/* A closure window: no departure at a time D with a <= D < b. */
++typedef struct {
++    int64_t a, b;
++} Win;
++
++/*
++ * When a link may depart.  Its timetable: departures at off, off + per,
++ * off + 2 * per, ... (per == 0: at any time).  And its closure windows, those
++ * of its pair of stops (pw) and those of its line (lw): each list is sorted
++ * and its windows neither overlap nor touch.  A link departs only at a time
++ * of its timetable that is outside every window.
++ */
+ typedef struct {
+     int64_t per, off;
++    const Win *pw, *lw;
++    uint32_t npw, nlw;
+ } Sched;
+ 
+ static Sched *scheds; /* entry 0 is not used */
+ static size_t nscheds, scheds_cap;
+ 
+-/* Set when a link or both line of the network file has a timetable. */
++/*
++ * Set when the routes depend on the time: a link or both line of the network
++ * file has a timetable, or the file has a close line with a window or a
++ * suspend line.
++ */
+ static int has_timetable;
+ 
+ static int32_t add_sched(int64_t per, int64_t off)
+@@ -459,8 +518,7 @@ static int32_t add_sched(int64_t per, int64_t off)
+         scheds_cap = scheds_cap ? scheds_cap * 2 : 64;
+         scheds = xgrow_array(scheds, scheds_cap, sizeof *scheds);
+         if (nscheds == 0) {
+-            scheds[0].per = 0;
+-            scheds[0].off = 0;
++            memset(&scheds[0], 0, sizeof scheds[0]);
+             nscheds = 1;
+         }
+     }
+@@ -468,12 +526,14 @@ static int32_t add_sched(int64_t per, int64_t off)
+         die_oom();
+     scheds[nscheds].per = per;
+     scheds[nscheds].off = off;
++    scheds[nscheds].pw = scheds[nscheds].lw = NULL;
++    scheds[nscheds].npw = scheds[nscheds].nlw = 0;
+     return (int32_t)nscheds++;
+ }
+ 
+ /*
+- * Parses "@PERIOD" or "@PERIOD+OFFSET": PERIOD from 1 to 10^12, OFFSET from 0
+- * to 10^12, digits only.
++ * Parses "@PERIOD" or "@PERIOD+OFFSET": PERIOD from 1 to 10^12, digits only,
++ * and OFFSET a TIME.
+  */
+ static int parse_timetable(const char *s, size_t n, uint64_t *per, uint64_t *off)
+ {
+@@ -486,13 +546,13 @@ static int parse_timetable(const char *s, size_t n, uint64_t *per, uint64_t *off
+     if (!parse_number(s, pl, MAX_LINK_MINUTES, per) || *per < 1)
+         return 0;
+     *off = 0;
+-    if (plus && !parse_number(plus + 1, n - pl - 1, MAX_LINK_MINUTES, off))
++    if (plus && !parse_time(plus + 1, n - pl - 1, off))
+         return 0;
+     return 1;
+ }
+ 
+-/* The first departure of a timetable that is no earlier than `ready`. */
+-static inline int64_t sched_depart(const Sched *sc, int64_t ready)
++/* The first time of a timetable (per != 0) that is no earlier than `ready`. */
++static inline int64_t tt_next(const Sched *sc, int64_t ready)
+ {
+     if (ready <= sc->off)
+         return sc->off;
+@@ -500,14 +560,90 @@ static inline int64_t sched_depart(const Sched *sc, int64_t ready)
+     return rem ? ready + (sc->per - rem) : ready;
+ }
+ 
+-/* The last departure of a timetable that is no later than `t`, or TIME_NONE. */
+-static inline int64_t sched_last(const Sched *sc, int64_t t)
++/* The last time of a timetable (per != 0) that is no later than `t`, or TIME_NONE. */
++static inline int64_t tt_last(const Sched *sc, int64_t t)
+ {
+     if (t < sc->off)
+         return TIME_NONE;
+     return t - (t - sc->off) % sc->per;
+ }
+ 
++/* The window of the list ws[0..n) that the time t is in, or NULL. */
++static inline const Win *win_find(const Win *ws, uint32_t n, int64_t t)
++{
++    uint32_t lo = 0, hi = n; /* the first window that ends after t */
++    while (lo < hi) {
++        uint32_t mid = lo + (hi - lo) / 2;
++        if (ws[mid].b <= t)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return (lo < n && ws[lo].a <= t) ? &ws[lo] : NULL;
++}
++
++static inline const Win *sched_window(const Sched *sc, int64_t t)
++{
++    const Win *w = sc->npw ? win_find(sc->pw, sc->npw, t) : NULL;
++    if (!w && sc->nlw)
++        w = win_find(sc->lw, sc->nlw, t);
++    return w;
++}
++
++/* sched_depart() from a time `t` of the timetable, for a link with windows. */
++static int64_t sched_depart_windows(const Sched *sc, int64_t t)
++{
++    for (;;) {
++        const Win *w = sched_window(sc, t);
++        if (!w)
++            return t;
++        t = w->b;
++        if (sc->per)
++            t = tt_next(sc, t);
++    }
++}
++
++/* sched_last() from a time `t` of the timetable, for a link with windows. */
++static int64_t sched_last_windows(const Sched *sc, int64_t t)
++{
++    for (;;) {
++        const Win *w = sched_window(sc, t);
++        if (!w)
++            return t;
++        t = w->a - 1;
++        if (sc->per) {
++            t = tt_last(sc, t);
++            if (t == TIME_NONE)
++                return t;
++        }
++    }
++}
++
++/*
++ * The first departure that is no earlier than `ready`: the first time of
++ * the timetable from there on that is outside every window.  There always
++ * is one, because the windows end.
++ */
++static inline int64_t sched_depart(const Sched *sc, int64_t ready)
++{
++    int64_t t = sc->per ? tt_next(sc, ready) : ready;
++    return (sc->npw | sc->nlw) ? sched_depart_windows(sc, t) : t;
++}
++
++/*
++ * The last departure that is no later than `t`.  When there is none it is
++ * TIME_NONE or a negative time (no route is ready that early).
++ */
++static inline int64_t sched_last(const Sched *sc, int64_t t)
++{
++    if (sc->per) {
++        t = tt_last(sc, t);
++        if (t == TIME_NONE)
++            return t;
++    }
++    return (sc->npw | sc->nlw) ? sched_last_windows(sc, t) : t;
++}
++
+ /*
+  * Minutes added each time a route changes label, at the stops that have no
+  * interchange line of their own.  After parsing, stops[u].xfer is the value
+@@ -550,11 +686,203 @@ static void add_closure(int32_t from, int32_t to)
+     nclosures++;
+ }
+ 
++/*
++ * A closure window as the file gives it: of the pair of stops `from`, `to`
++ * (a close line), or of the line with the label `from` (a suspend line, with
++ * `to` 0).
++ */
++typedef struct {
++    int32_t from, to;
++    int64_t a, b;
++} RawWin;
++
++typedef struct {
++    RawWin *a;
++    size_t len, cap;
++} RawWinList;
++
++static RawWinList pair_wins, line_wins;
++
++static void add_window(RawWinList *l, int32_t from, int32_t to, int64_t a, int64_t b)
++{
++    if (l->len == l->cap) {
++        l->cap = l->cap ? l->cap * 2 : 64;
++        l->a = xgrow_array(l->a, l->cap, sizeof *l->a);
++    }
++    l->a[l->len].from = from;
++    l->a[l->len].to = to;
++    l->a[l->len].a = a;
++    l->a[l->len].b = b;
++    l->len++;
++}
++
++/* A suspend line: its line may be used only further down in the file. */
++typedef struct {
++    const char *s;
++    size_t n;
++    int64_t a, b;
++    uint64_t lineno;
++} Suspend;
++
++static Suspend *suspends;
++static size_t nsuspends, suspends_cap;
++
++static void add_suspend(const char *s, size_t n, int64_t a, int64_t b, uint64_t lineno)
++{
++    if (nsuspends == suspends_cap) {
++        suspends_cap = suspends_cap ? suspends_cap * 2 : 64;
++        suspends = xgrow_array(suspends, suspends_cap, sizeof *suspends);
++    }
++    suspends[nsuspends].s = s;
++    suspends[nsuspends].n = n;
++    suspends[nsuspends].a = a;
++    suspends[nsuspends].b = b;
++    suspends[nsuspends].lineno = lineno;
++    nsuspends++;
++}
++
++static int rawwin_cmp(const void *pa, const void *pb)
++{
++    const RawWin *x = pa, *y = pb;
++    if (x->from != y->from)
++        return x->from < y->from ? -1 : 1;
++    if (x->to != y->to)
++        return x->to < y->to ? -1 : 1;
++    if (x->a != y->a)
++        return x->a < y->a ? -1 : 1;
++    if (x->b != y->b)
++        return x->b < y->b ? -1 : 1;
++    return 0;
++}
++
++/* The windows of one pair of stops or of one line: wins[start .. start + count). */
++typedef struct {
++    int32_t from, to;
++    size_t start;
++    uint32_t count;
++} WinGroup;
++
++static int wingroup_cmp(const void *pa, const void *pb)
++{
++    const WinGroup *x = pa, *y = pb;
++    if (x->from != y->from)
++        return x->from < y->from ? -1 : 1;
++    if (x->to != y->to)
++        return x->to < y->to ? -1 : 1;
++    return 0;
++}
++
++/*
++ * Sorts the windows of a list by pair (or line) and merges those of the same
++ * one that overlap or touch.  Stores the merged windows and their groups,
++ * sorted by (from, to); returns the number of groups.  The windows stay
++ * alive for the whole run: the links point at them.
++ */
++static size_t merge_windows(RawWinList *l, Win **wins_out, WinGroup **groups_out)
++{
++    size_t n = l->len;
++    if (n > 1)
++        qsort(l->a, n, sizeof *l->a, rawwin_cmp);
++    Win *wins = xalloc_array(n, sizeof *wins);
++    WinGroup *groups = xalloc_array(n, sizeof *groups);
++    size_t nw = 0, ng = 0;
++    for (size_t i = 0; i < n; i++) {
++        const RawWin *r = &l->a[i];
++        if (i == 0 || r->from != r[-1].from || r->to != r[-1].to) {
++            groups[ng].from = r->from;
++            groups[ng].to = r->to;
++            groups[ng].start = nw;
++            groups[ng].count = 0;
++            ng++;
++        }
++        WinGroup *g = &groups[ng - 1];
++        if (g->count > 0 && r->a <= wins[nw - 1].b) {
++            if (r->b > wins[nw - 1].b)
++                wins[nw - 1].b = r->b;
++        } else {
++            if (g->count == UINT32_MAX)
++                die_oom();
++            wins[nw].a = r->a;
++            wins[nw].b = r->b;
++            nw++;
++            g->count++;
++        }
++    }
++    free(l->a);
++    l->a = NULL;
++    l->len = l->cap = 0;
++    *wins_out = wins;
++    *groups_out = groups;
++    return ng;
++}
++
++/*
++ * Gives every link that is under closure windows a Sched of its own with
++ * those windows and its timetable.  The links without a timetable that are
++ * only under the windows of their line share one per line.  The labels are
++ * still those of the parser (see rank_lines).
++ */
++static void apply_windows(void)
++{
++    if (pair_wins.len == 0 && line_wins.len == 0)
++        return;
++    Win *pw = NULL, *lw = NULL;
++    WinGroup *pg = NULL, *lg = NULL;
++    size_t npg = merge_windows(&pair_wins, &pw, &pg);
++    size_t nlg = merge_windows(&line_wins, &lw, &lg);
++    /* Per label: its group of windows, and the Sched shared by its links. */
++    const WinGroup **of_label = xalloc_array(nlines + 1, sizeof *of_label);
++    int32_t *shared = xalloc_array(nlines + 1, sizeof *shared);
++    for (size_t i = 0; i <= nlines; i++) {
++        of_label[i] = NULL;
++        shared[i] = 0;
++    }
++    for (size_t i = 0; i < nlg; i++)
++        of_label[lg[i].from] = &lg[i];
++
++    for (size_t i = 0; i < nlinks; i++) {
++        WinGroup key = {links[i].from, links[i].to, 0, 0};
++        const WinGroup *gp = npg ? bsearch(&key, pg, npg, sizeof *pg, wingroup_cmp) : NULL;
++        const WinGroup *gl = of_label[links[i].label];
++        if (!gp && !gl)
++            continue;
++        int32_t old = links[i].sched;
++        if (!gp && old == 0 && shared[links[i].label] != 0) {
++            links[i].sched = shared[links[i].label];
++            continue;
++        }
++        int64_t per = old ? scheds[old].per : 0, off = old ? scheds[old].off : 0;
++        int32_t idx = add_sched(per, off);
++        if (gp) {
++            scheds[idx].pw = pw + gp->start;
++            scheds[idx].npw = gp->count;
++        }
++        if (gl) {
++            scheds[idx].lw = lw + gl->start;
++            scheds[idx].nlw = gl->count;
++        }
++        if (!gp && old == 0)
++            shared[links[i].label] = idx;
++        links[i].sched = idx;
++    }
++    free(of_label);
++    free(shared);
++    free(pg);
++    free(lg);
++}
++
+ static int field_is(const char *s, size_t n, const char *word)
+ {
+     return strlen(word) == n && memcmp(s, word, n) == 0;
+ }
+ 
++/* Parses the four fields "from T1 to T2" of a closure window, T1 < T2. */
++static int parse_window(char *const *f, const size_t *fl, uint64_t *t1, uint64_t *t2)
++{
++    return field_is(f[0], fl[0], "from") && field_is(f[2], fl[2], "to") &&
++           parse_time(f[1], fl[1], t1) && parse_time(f[3], fl[3], t2) && *t1 < *t2;
++}
++
+ static int closure_cmp(const void *pa, const void *pb)
+ {
+     const Closure *a = pa, *b = pb;
+@@ -630,8 +958,8 @@ static void parse_network(char *buf, size_t len)
+             continue;
+ 
+         char *p = s;
+-        char *f[7];
+-        size_t fl[7];
++        char *f[8];
++        size_t fl[8];
+         next_field(&p, e, &f[0], &fl[0]);
+ 
+         if (field_is(f[0], fl[0], "stop")) {
+@@ -701,6 +1029,22 @@ static void parse_network(char *buf, size_t len)
+             continue;
+         }
+ 
++        if (field_is(f[0], fl[0], "suspend")) {
++            size_t tf = 1;
++            while (tf < 7 && next_field(&p, e, &f[tf], &fl[tf]))
++                tf++;
++            if (tf != 6)
++                LINE_ERROR("wrong number of fields");
++            if (!valid_stop_id(f[1], fl[1]))
++                LINE_ERROR("invalid line name");
++            uint64_t t1 = 0, t2 = 0;
++            if (!parse_window(f + 2, fl + 2, &t1, &t2))
++                LINE_ERROR("invalid time window");
++            has_timetable = 1;
++            add_suspend(f[1], fl[1], (int64_t)t1, (int64_t)t2, lr.lineno);
++            continue;
++        }
++
+         int is_link = field_is(f[0], fl[0], "link");
+         int is_both = field_is(f[0], fl[0], "both");
+         int is_close = field_is(f[0], fl[0], "close");
+@@ -708,9 +1052,9 @@ static void parse_network(char *buf, size_t len)
+             LINE_ERROR("unknown directive");
+ 
+         size_t nf = 1;
+-        while (nf < 7 && next_field(&p, e, &f[nf], &fl[nf]))
++        while (nf < 8 && next_field(&p, e, &f[nf], &fl[nf]))
+             nf++;
+-        if (is_close ? nf != 3 : (nf < 4 || nf > 6))
++        if (is_close ? (nf != 3 && nf != 7) : (nf < 4 || nf > 6))
+             LINE_ERROR("wrong number of fields");
+         /* After MINUTES: [LINE] [@PERIOD[+OFFSET]], the timetable last. */
+         size_t line_at = 0, tt_at = 0;
+@@ -735,6 +1079,9 @@ static void parse_network(char *buf, size_t len)
+         uint64_t tt_per = 0, tt_off = 0;
+         if (tt_at && !parse_timetable(f[tt_at], fl[tt_at], &tt_per, &tt_off))
+             LINE_ERROR("invalid timetable");
++        uint64_t win_a = 0, win_b = 0;
++        if (is_close && nf == 7 && !parse_window(f + 3, fl + 3, &win_a, &win_b))
++            LINE_ERROR("invalid time window");
+         if (fl[1] == fl[2] && memcmp(f[1], f[2], fl[1]) == 0)
+             LINE_ERROR("FROM and TO are the same stop");
+ 
+@@ -744,7 +1091,10 @@ static void parse_network(char *buf, size_t len)
+             stops[a].first_use = lr.lineno;
+         if (stops[b].first_use == 0)
+             stops[b].first_use = lr.lineno;
+-        if (is_close) {
++        if (is_close && nf == 7) {
++            has_timetable = 1;
++            add_window(&pair_wins, a, b, (int64_t)win_a, (int64_t)win_b);
++        } else if (is_close) {
+             add_closure(a, b);
+         } else {
+             int32_t label = line_at ? line_intern(f[line_at], fl[line_at]) : 0;
+@@ -770,6 +1120,21 @@ static void parse_network(char *buf, size_t len)
+         }
+     }
+ 
++    /* Lines that are suspended but that no link or both line uses. */
++    for (size_t i = 0; i < nsuspends; i++) {
++        const Suspend *su = &suspends[i];
++        int32_t label = line_lookup(su->s, su->n);
++        if (label != 0) {
++            add_window(&line_wins, label, 0, su->a, su->b);
++        } else if (err_line == 0 || su->lineno < err_line) {
++            err_line = su->lineno;
++            err_msg = "suspended line is not used by any link";
++        }
++    }
++    free(suspends);
++    suspends = NULL;
++    nsuspends = suspends_cap = 0;
++
+     if (err_line != 0) {
+         fprintf(stderr, "error: line %" PRIu64 ": %s\n", err_line, err_msg);
+         exit(EXIT_FILE_ERROR);
+@@ -780,6 +1145,7 @@ static void parse_network(char *buf, size_t len)
+             stops[i].xfer = transfer_penalty;
+ 
+     apply_closures();
++    apply_windows();
+     rank_lines();
+ }
+ 
+@@ -1057,8 +1423,8 @@ typedef struct {
+     int32_t *to;
+     int64_t *wh; /* minutes * 4 + W_XFER (the transfer edge) + W_LINK (a link) */
+     int32_t *lab; /* label of each link edge; NULL when not wanted */
+-    int32_t *sch; /* timetable of each link edge (0 = none); NULL when the
+-                     network has no timetables */
++    int32_t *sch; /* Sched of each link edge (0 = departs at any time); NULL
++                     when the routes do not depend on the time */
+ } Graph;
+ 
+ /*
+@@ -1502,12 +1868,14 @@ static void die_internal(void)
+ /* ------------------------------------------------------------------ */
+ 
+ /*
+- * With timetables a link is not a fixed number of minutes but a function
+- * of the time at which the route is ready to take it: wait for the first
+- * departure, then ride.  Every such function is non-decreasing (being ready
+- * earlier never makes the arrival later), which is all the searches below
+- * rely on.  They run on the same graph of nodes as the searches without
+- * timetables, and their labels are absolute times, not minutes.
++ * With timetables or closure windows (has_timetable) a link is not a fixed
++ * number of minutes but a function of the time at which the route is ready
++ * to take it: wait for the first departure that no window blocks, then ride.
++ * Every such function is non-decreasing (being ready earlier never makes the
++ * arrival later) and never takes less than the minutes of the link, which is
++ * all the searches below rely on.  They run on the same graph of nodes as
++ * the searches without timetables, and their labels are absolute times, not
++ * minutes.
+  */
+ 
+ /* Arrival at the end of edge k for a route that is ready for it at `t`. */
+@@ -1520,8 +1888,9 @@ static inline int64_t edge_arrive(const Graph *g, size_t k, int64_t t)
+ }
+ 
+ /*
+- * The latest ready time at which edge k still arrives no later than `by`,
+- * or TIME_NONE when even its first departure is too late.
++ * The latest ready time at which edge k still arrives no later than `by`.
++ * When even its first departure is too late, it is TIME_NONE or a negative
++ * time (earlier than any route can be ready).
+  */
+ static inline int64_t edge_latest(const Graph *g, size_t k, int64_t by)
+ {
+@@ -2466,7 +2835,7 @@ static void choose_labels(const Graph *fwd, const int32_t *seq, size_t nl, int64
+ 
+ /*
+  * Prints a route of nl links: its stops seq[0..nl], the labels labs[0..nl)
+- * of its links, its minutes and, when the network has timetables, the
++ * of its links, its minutes and, when the routes depend on the time, the
+  * minutes spent waiting.
+  */
+ static void print_route(const int32_t *seq, const int32_t *labs, size_t nl, int64_t total,
+@@ -3777,7 +4146,7 @@ static int cmd_batch(const char *queries_path, int64_t at, int32_t maxtr, unsign
+             b = stop_lookup(f[1], fl[1]);
+             if (a < 0 || b < 0)
+                 msg = "unknown stop";
+-            else if (nf == 3 && !parse_number(f[2], fl[2], MAX_TIME, &when))
++            else if (nf == 3 && !parse_time(f[2], fl[2], &when))
+                 msg = "invalid time";
+         }
+         if (msg) {
+@@ -3945,7 +4314,7 @@ int main(int argc, char **argv)
+             if (i + 1 >= argc || have_at)
+                 usage();
+             i++;
+-            if (!parse_number(argv[i], strlen(argv[i]), MAX_TIME, &at))
++            if (!parse_time(argv[i], strlen(argv[i]), &at))
+                 usage();
+             have_at = 1;
+         } else if (strcmp(a, "--max-transfers") == 0) {
+diff --git a/tests/__pycache__/fuzz_tt.cpython-312.pyc b/tests/__pycache__/fuzz_tt.cpython-312.pyc
+new file mode 100644
+index 0000000..7a88775
+Binary files /dev/null and b/tests/__pycache__/fuzz_tt.cpython-312.pyc differ
+diff --git a/tests/edge_cases.py b/tests/edge_cases.py
+index e5153d9..2bae416 100644
+--- a/tests/edge_cases.py
++++ b/tests/edge_cases.py
+@@ -712,6 +712,163 @@ ok_route("interchange misses a departure", "interchange M 5\nstop H\nstop M\nsto
+          "H", "U", "route: H -> M -> U\nminutes: 25\nlinks: 2\nwaiting: 9\ntransfers: 1\nride red: H -> M\nride blue: M -> U\n")
+ 
+ 
++# ---- clock times ---------------------------------------------------------
++W = "stop A\nstop B\n"
++WIN = W + "link A B 2\nclose A B from 5 to 10\n"
++
++
++def ab(minutes, waiting, tail=""):
++    return "route: A -> B\nminutes: %d\nlinks: 1\nwaiting: %d\n%s" % (minutes, waiting, tail)
++
++
++for good, m, w in [("0:07", 5, 3), ("00:09", 3, 1), ("0:10", 2, 0), ("0:00", 2, 0), ("7:30", 2, 0), ("25:00", 2, 0),
++                   ("16666666666:40", 2, 0), ("016666666666:39", 2, 0), ("0000:05", 7, 5)]:
++    ok_route("--at clock %s" % good, WIN, "A", "B", ab(m, w), ["--at", good])
++for bad in ["7:5", ":30", "7:60", "7:030", "16666666666:41", "16666666667:00", "1:00:00", "7:", ":", "+1:00",
++            "-1:00", "1 :00", "1: 00", "1:0a", "7.30", "7:3 ", "99999999999999999999:00", "7::30", "٧:30", "7:٣0"]:
++    case("--at clock %r" % bad, ["route", "n", "A", "B", "--at", bad], {"n": WIN}, 2, "", U)
++    case("--at clock %r reach" % bad, ["reach", "n", "A", "5", "--at", bad], {"n": WIN}, 2, "", U)
++    case("--at clock %r batch" % bad, ["batch", "n", "q", "--at", bad], {"n": WIN, "q": "A B\n"}, 2, "", U)
++case("reach budget is not a clock time", ["reach", "n", "A", "1:00"], {"n": WIN}, 2, "", U)
++case("max-transfers is not a clock time", ["route", "n", "A", "B", "--max-transfers", "0:01"], {"n": WIN}, 2, "", U)
++case("alternatives is not a clock time", ["route", "n", "A", "B", "--alternatives", "0:02"], {"n": WIN}, 2, "", U)
++case("--at clock twice", ["route", "n", "A", "B", "--at", "0:01", "--at", "0:01"], {"n": WIN}, 2, "", U)
++case("reach --at clock", ["reach", "n", "A", "6", "--at", "0:05"], {"n": WIN}, 0, "0 A\n")
++case("reach --at clock, budget inclusive", ["reach", "n", "A", "7", "--at", "0:05"], {"n": WIN}, 0, "0 A\n7 B\n")
++case("batch clock times", ["batch", "n", "q"],
++     {"n": WIN, "q": "A B 5\nA B 0:09\nA\tB  00:10\nB A 0:00\nA B\nA A 0:07\n"}, 0,
++     "A B 7 1 0\nA B 3 1 0\nA B 2 1 0\nB A -\nA B 2 1 0\nA A 0 0 0\n")
++case("batch --at clock", ["batch", "n", "q", "--at", "0:06"], {"n": WIN, "q": "A B\nA B 0\n"}, 0,
++     "A B 6 1 0\nA B 2 1 0\n")
++for bad in ["7:5", ":30", "1:60", "16666666666:41", "1:00:00", "1:", "x", "1000000000001"]:
++    case("batch query time %r" % bad, ["batch", "n", "q"], {"n": WIN, "q": "A B\nA B %s\n" % bad}, 1, "",
++         "error: queries line 2: ")
++case("batch query time at the limit", ["batch", "n", "q"], {"n": WIN, "q": "A B 16666666666:40\n"}, 0, "A B 2 1 0\n")
++
++TTC = W + "link A B 10 @15+7:05\n"
++ok_route("clock offset", TTC, "A", "B", ab(435, 425))
++ok_route("clock offset, later", TTC, "A", "B", ab(24, 14), ["--at", "7:06"])
++ok_route("clock offset, on time", TTC, "A", "B", ab(10, 0), ["--at", "425"])
++ok_route("clock offset at the limit", W + "link A B 1 @5+16666666666:40\n", "A", "B", ab(1000000000001, 10 ** 12))
++ok_route("clock offset 0:00", W + "link A B 1 @5+0:00\n", "A", "B", ab(4, 3), ["--at", "2"])
++for bad in ["@15+7:5", "@7:30", "@1:00+5", "@15+7:60", "@15+:05", "@5+16666666666:41", "@5+1:00:00", "@5+7:",
++            "@5+1:00+2", "@0:05+1", "@5+ 1:00"]:
++    net_err("timetable %r" % bad, W + "link A B 1 %s\n" % bad, 3)
++net_err("minutes are not a clock time", W + "link A B 0:05\n", 3)
++net_err("transfer is not a clock time", W + "transfer 0:05\n", 3)
++net_err("interchange is not a clock time", W + "interchange A 0:05\n", 3)
++net_err("period is not a clock time", W + "link A B 5 @0:05\n", 3)
++
++# ---- closure windows -----------------------------------------------------
++ok_route("window: before", WIN, "A", "B", ab(2, 0))
++ok_route("window: last departure before", WIN, "A", "B", ab(2, 0), ["--at", "4"])
++ok_route("window: at T1", WIN, "A", "B", ab(7, 5), ["--at", "5"])
++ok_route("window: inside", WIN, "A", "B", ab(3, 1), ["--at", "9"])
++ok_route("window: at T2", WIN, "A", "B", ab(2, 0), ["--at", "10"])
++ok_route("window: after", WIN, "A", "B", ab(2, 0), ["--at", "11"])
++ok_route("window: same stop has a waiting line", WIN, "A", "A", "route: A\nminutes: 0\nlinks: 0\nwaiting: 0\n")
++ok_route("window: no route", WIN, "B", "A", "no route\n", exit=3)
++ok_route("window: clock bounds", W + "link A B 2\nclose A B from 0:05 to 00:10\n", "A", "B", ab(7, 5), ["--at", "5"])
++ok_route("window: the other direction is open", W + "both A B 2\nclose A B from 5 to 10\n", "B", "A",
++         "route: B -> A\nminutes: 2\nlinks: 1\nwaiting: 0\n", ["--at", "6"])
++ok_route("window: one direction of both", W + "both A B 2\nclose B A from 0 to 5\n", "B", "A",
++         "route: B -> A\nminutes: 7\nlinks: 1\nwaiting: 5\n")
++ok_route("window: declared first", "close A B from 5 to 10\nlink A B 2\n" + W, "A", "B", ab(7, 5), ["--at", "5"])
++ok_route("window: overlapping", WIN + "close A B from 8 to 12\n", "A", "B", ab(8, 6), ["--at", "6"])
++ok_route("window: touching", WIN + "close A B from 10 to 12\n", "A", "B", ab(9, 7), ["--at", "5"])
++ok_route("window: nested", W + "link A B 2\nclose A B from 5 to 20\nclose A B from 8 to 12\n", "A", "B", ab(13, 11),
++         ["--at", "9"])
++ok_route("window: twice the same", WIN + "close A B from 5 to 10\n", "A", "B", ab(7, 5), ["--at", "5"])
++ok_route("window: gap between two", WIN + "close A B from 11 to 12\n", "A", "B", ab(3, 1), ["--at", "9"])
++ok_route("window: from 0", W + "link A B 2\nclose A B from 0 to 1\n", "A", "B", ab(3, 1))
++ok_route("window: to the limit", W + "link A B 2\nclose A B from 0 to 1000000000000\n", "A", "B",
++         ab(10 ** 12 + 2, 10 ** 12))
++ok_route("window: to the limit as a clock time", W + "link A B 2\nclose A B from 0:00 to 16666666666:40\n", "A", "B",
++         ab(10 ** 12 + 2, 10 ** 12), ["--at", "0"])
++ok_route("window: start after the last window", W + "link A B 2\nclose A B from 0 to 1000000000000\n", "A", "B",
++         ab(2, 0), ["--at", "1000000000000"])
++ok_route("window: timetable departures skipped", W + "link A B 2 @10+5\nclose A B from 5 to 16\n", "A", "B", ab(27, 25))
++ok_route("window: timetable departure at T2", W + "link A B 2 @10+5\nclose A B from 5 to 15\n", "A", "B", ab(17, 15))
++ok_route("window: timetable departure before T1", W + "link A B 2 @10+5\nclose A B from 6 to 15\n", "A", "B", ab(7, 5))
++ok_route("window: all links of the pair", W + "link A B 5 @10\nlink A B 1 @10+7\nclose A B from 0 to 8\n", "A", "B",
++         ab(15, 10))
++ok_route("window: lines and walking alike", W + "link A B 5 red\nlink A B 6\nclose A B from 0 to 8\n", "A", "B",
++         ab(13, 8, "transfers: 0\nride red: A -> B\n"))
++ok_route("window: on a pair without links", W + "stop C\nlink A B 2\nclose B C from 1 to 2\n", "A", "B", ab(2, 0))
++ok_route("window: plain close still removes", WIN + "close A B\n", "A", "B", "no route\n", exit=3)
++ok_route("window: plain close first", W + "close A B\nclose A B from 1 to 2\nlink A B 2\n", "A", "B", "no route\n", exit=3)
++DET = W + "stop C\nlink A B 2\nlink A C 3\nlink C B 3\nclose A B from 0 to 100\n"
++ok_route("window: detour", DET, "A", "B", "route: A -> C -> B\nminutes: 6\nlinks: 2\nwaiting: 0\n")
++ok_route("window: waiting is faster", DET, "A", "B", ab(5, 3), ["--at", "97"])
++ok_route("window: tie goes to fewer links", DET, "A", "B", ab(6, 4), ["--at", "96"])
++ok_route("window: alternatives", DET, "A", "B",
++         "route: A -> C -> B\nminutes: 6\nlinks: 2\nwaiting: 0\n\n" + ab(102, 100), ["--alternatives", "5"])
++ok_route("window: avoid the detour", DET, "A", "B", ab(102, 100), ["--avoid", "C"])
++ok_route("window: via", DET, "A", "B", "route: A -> C -> B\nminutes: 6\nlinks: 2\nwaiting: 0\n", ["--via", "C"])
++case("window: reach", ["reach", "n", "A", "101"], {"n": DET}, 0, "0 A\n3 C\n6 B\n")
++case("window: batch", ["batch", "n", "q"], {"n": DET, "q": "A B\nA B 97\nA B 1:36\nC B 5\nA B 100\n"}, 0,
++     "A B 6 2 0\nA B 5 1 0\nA B 6 1 0\nC B 3 1 0\nA B 2 1 0\n")
++ok_route("window: after a transfer",
++         "transfer 4\n" + W + "stop C\nlink A B 2 red\nlink B C 3 blue\nclose B C from 0 to 7\n", "A", "C",
++         "route: A -> B -> C\nminutes: 10\nlinks: 2\nwaiting: 1\ntransfers: 1\nride red: A -> B\nride blue: B -> C\n")
++for bad in ["close A B from 5 to 5", "close A B from 6 to 5", "close A B from 5", "close A B from 5 to",
++            "close A B From 5 to 6", "close A B from 5 To 6", "close A B to 5 from 6", "close A B 5 to 6",
++            "close A B from 5 6", "close A B from 5 to 6 7", "close A B from 5 to 6 red", "close A A from 1 to 2",
++            "close A Q from 1 to 2", "close A B from x to 6", "close A B from 1 to 1000000000001",
++            "close A B from 1 to 16666666666:41", "close A B from 1:60 to 2:00", "close A B from -1 to 2",
++            "close A B from 1 to 2:5", "close A B from 0:10 to 10", "close A B, from 1 to 2", "close A from 1 to 2",
++            "close A B until 5", "Close A B from 1 to 2", "close A B from 1 to 2 #x", "close A B from 1 to @2"]:
++    net_err("bad window %r" % bad, W + "link A B 2\n%s\n" % bad, 4)
++
++# ---- suspend ---------------------------------------------------------------
++RED = "transfers: 0\nride red: A -> B\n"
++SUS = W + "link A B 2 red\nsuspend red from 0 to 3\n"
++ok_route("suspend: inside", SUS, "A", "B", ab(5, 3, RED))
++ok_route("suspend: at T2", SUS, "A", "B", ab(2, 0, RED), ["--at", "3"])
++ok_route("suspend: tabs and clock times", W + "link A B 2 red\n \tsuspend\tred  from 0:00\tto 00:03 \r\n", "A", "B",
++         ab(5, 3, RED))
++ok_route("suspend: before its line is used", "suspend red from 0 to 3\nlink A B 2 red\n" + W, "A", "B", ab(5, 3, RED))
++ok_route("suspend: with pair windows",
++         W + "close A B from 0 to 3\nsuspend red from 3 to 6\nclose A B from 6 to 9\nlink A B 2 red\n", "A", "B",
++         ab(11, 9, RED))
++ok_route("suspend: several windows", SUS + "suspend red from 2 to 6\nsuspend red from 6 to 8\n", "A", "B",
++         ab(10, 8, RED))
++ok_route("suspend: with a timetable", W + "link A B 2 red @4+1\nsuspend red from 1 to 6\n", "A", "B", ab(11, 9, RED))
++ok_route("suspend: every link of the line",
++         W + "stop C\nlink A C 1 red\nlink C B 1 red\nsuspend red from 0 to 5\nlink A B 9\n", "A", "B",
++         "route: A -> C -> B\nminutes: 7\nlinks: 2\nwaiting: 5\ntransfers: 0\nride red: A -> C -> B\n")
++ok_route("suspend: walking is not the line walk", W + "link A B 5\nlink A B 9 walk\nsuspend walk from 0 to 100\n",
++         "A", "B", ab(5, 0))
++ok_route("suspend: another line runs", W + "link A B 5 red\nlink A B 9 blue\nsuspend red from 0 to 100\n", "A", "B",
++         ab(9, 0, "transfers: 0\nride blue: A -> B\n"))
++ok_route("suspend: walking instead", W + "link A B 5 red\nlink A B 9\nsuspend red from 0 to 100\n", "A", "B", ab(9, 0))
++ok_route("suspend: a line named like a stop", W + "link A B 2 A\nsuspend A from 0 to 3\n", "A", "B",
++         ab(5, 3, "transfers: 0\nride A: A -> B\n"))
++ok_route("suspend: waiting line without any wait", W + "stop C\nlink A B 2\nlink B C 3 red\nsuspend red from 1 to 2\n",
++         "A", "B", ab(2, 0))
++ok_route("suspend: line used only by a closed link", W + "link A B 2 red\nclose A B\nsuspend red from 1 to 2\n",
++         "A", "B", "no route\n", exit=3)
++ok_route("suspend: line used by both", W + "both A B 2 red\nsuspend red from 0 to 3\n", "B", "A",
++         "route: B -> A\nminutes: 5\nlinks: 1\nwaiting: 3\ntransfers: 0\nride red: B -> A\n")
++for bad in ["suspend blue from 1 to 2", "suspend Red from 1 to 2", "suspend re from 1 to 2", "suspend redd from 1 to 2",
++            "suspend red from 2 to 2", "suspend red from 3 to 2", "suspend red 1 2", "suspend red from 1 to 2 x",
++            "suspend from 1 to 2", "suspend red from 1", "suspend r.d from 1 to 2", "suspend red from 1:60 to 2:00",
++            "suspend red From 1 to 2", "suspend red from 1 TO 2", "suspend red from 1 to 1000000000001",
++            "suspend", "suspend red", "Suspend red from 1 to 2", "suspend A B from 1 to 2", "suspend @5 from 1 to 2",
++            "suspend red from 1 to x", "suspend red to 1 from 2"]:
++    net_err("bad suspend %r" % bad, W + "link A B 2 red\n%s\n" % bad, 4)
++net_err("suspend: walking has no name", "suspend red from 1 to 2\n" + W + "link A B 2\n", 1)
++net_err("suspend: a stop is not a line", W + "link A B 2\nsuspend A from 1 to 2\n", 4)
++net_err("suspend: earliest error wins", "suspend zz from 1 to 2\nstop A\nstop A\n", 1)
++net_err("suspend: earlier error wins", "stop A\nstop A\nsuspend zz from 1 to 2\n", 2)
++net_err("suspend: undeclared stop comes first", "link A Q 2 red\nsuspend blue from 1 to 2\nstop A\n", 1)
++net_err("suspend: before an undeclared stop", "suspend blue from 1 to 2\nlink A Q 2 red\nstop A\n", 1)
++net_err("window: undeclared stop", "stop A\nclose A Q from 1 to 2\nbogus\n", 2)
++case("window error beats unknown stop", ["route", "n", "A", "Q"], {"n": W + "close A B from 2 to 1\n"}, 1, "",
++     "error: line 3: ")
++case("usage beats window error", ["route", "n", "A"], {"n": W + "close A B from 2 to 1\n"}, 2, "", U)
++
++
+ def main():
+     failed = 0
+     for name, args, files, exp_exit, exp_out, err_prefix in CASES:
+diff --git a/tests/fuzz_tt.py b/tests/fuzz_tt.py
+index aab9927..b5c3733 100644
+--- a/tests/fuzz_tt.py
++++ b/tests/fuzz_tt.py
+@@ -29,6 +29,7 @@ usage: fuzz_tt.py [SEED] [ROUNDS] [small|trap|trapmid|mid|large|plain|plainmid|p
+ """
+ import os
+ import random
++import re
+ import subprocess
+ import sys
+ import tempfile
+@@ -40,6 +41,76 @@ ID_POOL = ["A", "B", "a", "b", "AB", "Ab", "S1", "S10", "S9", "S", "_", "-", "-a
+ LINE_POOL = ["red", "blue", "L10", "L9", "walk", "A", "a", "-", "_", "0", "B2", "Red", "re", "redd"]
+ WALK = (0, "")
+ PLAIN = False  # no timetables at all
++WINDOWS = False  # closure windows (close ... from/to, suspend) and clock times
++
++
++def clock_text(rng, t):
++    """A TIME written as minutes or as a clock time."""
++    if rng.random() < 0.5:
++        return "%s%d:%02d" % ("0" * rng.randint(0, 1), t // 60, t % 60)
++    return "%s%d" % ("0" * rng.randint(0, 1), t)
++
++
++def tm(rng, t, plain):
++    """How a TIME is written: `plain`, or with WINDOWS also as a clock time."""
++    return clock_text(rng, t) if WINDOWS else plain
++
++
++def add_windows(rng, text, ids, links, has_tt):
++    """Adds closure windows to a network: returns the new text, the links with
++    their windows as a 7th item, and whether routes now have a waiting line."""
++    eol = "\r\n" if "\r\n" in text else "\n"
++    lines = text.split(eol)[:-1]
++
++    def clock(m):
++        off = int(m.group(2))
++        if rng.random() < 0.4:
++            return "@%s+%d:%02d" % (m.group(1), off // 60, off % 60)
++        return m.group(0)
++
++    lines = [re.sub(r"@(\d+)\+(\d+)$", clock, ln) for ln in lines]
++    pairs = sorted(set((l[0], l[1]) for l in links))
++    names = sorted(set(l[3] for l in links if l[3] is not None))
++    style = rng.choice(["small", "small", "small", "long", "big", "many", "none"])
++
++    def window():
++        if style == "big":
++            a = rng.choice([0, 3, 59, 60, 10 ** 12 - 5, 10 ** 12 - 1])
++            b = rng.choice([x for x in (a + 1, a + 7, 10 ** 12) if a < x <= 10 ** 12])
++        elif style == "long":
++            a = rng.randint(0, 20)
++            b = a + rng.randint(10, 100)
++        else:
++            a = rng.randint(0, 14)
++            b = a + rng.randint(1, 8 if style == "small" else 3)
++        return a, b
++
++    pw, lw, new = {}, {}, []
++    count = {"none": 0, "many": rng.randint(5, 25)}.get(style, rng.randint(1, 6))
++    for _ in range(count):
++        a, b = window()
++        span = "from %s to %s" % (clock_text(rng, a), clock_text(rng, b))
++        if names and rng.random() < 0.4:
++            name = rng.choice(names)
++            lw.setdefault(name, []).append((a, b))
++            new.append("suspend %s %s" % (name, span))
++        else:
++            u, v = rng.choice(pairs) if pairs and rng.random() < 0.85 else rng.sample(ids, 2)
++            pw.setdefault((u, v), []).append((a, b))
++            new.append("close %s\t%s %s" % (u, v, span))
++    for ln in new:
++        lines.insert(rng.randint(0, len(lines)), ln)
++    links = [tuple(l[:6]) + (tuple(pw.get((l[0], l[1]), []) + lw.get(l[3], [])),) for l in links]
++    return eol.join(lines) + eol, links, has_tt or bool(new)
++
++
++def split_mode(name):
++    """Strips the prefix "win-" of a mode name, turning WINDOWS on."""
++    global WINDOWS
++    if name.startswith("win-"):
++        WINDOWS = True
++        return name[4:]
++    return name
+ 
+ 
+ def lkey(line):
+@@ -238,21 +309,27 @@ def gen_xfer(rng, n):
+ 
+ def build_adj(links):
+     adj = {}
+-    for u, v, w, line, per, off in links:
+-        adj.setdefault(u, {}).setdefault((v, lkey(line)), []).append((w, per, off))
++    for link in links:
++        u, v, w, line, per, off = link[:6]
++        wins = link[6] if len(link) > 6 else ()
++        adj.setdefault(u, {}).setdefault((v, lkey(line)), []).append((w, per, off, wins))
+     return adj
+ 
+ 
+ def ride(ready, group):
+     """(arrival, minutes) of the link the route takes among `group`."""
+     best = None
+-    for w, per, off in group:
+-        if per == 0:
+-            dep = ready
+-        elif ready <= off:
+-            dep = off
+-        else:
+-            dep = off + -(-(ready - off) // per) * per
++    for w, per, off, wins in group:
++        dep = ready
++        while True:
++            if per and dep <= off:
++                dep = off
++            elif per:
++                dep = off + -(-(dep - off) // per) * per
++            inside = [b for a, b in wins if a <= dep < b]
++            if not inside:
++                break
++            dep = max(inside)
+         cand = (dep + w, w)
+         if best is None or cand < best:
+             best = cand
+@@ -389,6 +466,8 @@ def one_round(rng, d, mode):
+         pool = sorted(pool)
+         rng.shuffle(pool)
+         text, ids, links, xf, has_tt = gen_network(rng, n, rng.randint(n, 3 * n if mode == "mid" else 2 * n), pool)
++    if WINDOWS:
++        text, links, has_tt = add_windows(rng, text, ids, links, has_tt)
+     with open(os.path.join(d, "net.txt"), "w", encoding="utf-8", newline="") as f:
+         f.write(text)
+     adj = build_adj(links)
+@@ -429,7 +508,7 @@ def one_round(rng, d, mode):
+         for a in avoid:
+             units.insert(rng.randint(0, len(units)), ["--avoid", a])
+         if at is not None:
+-            units.insert(rng.randint(0, len(units)), ["--at", "%s%d" % ("0" * rng.randint(0, 2), at)])
++            units.insert(rng.randint(0, len(units)), ["--at", tm(rng, at, "%s%d" % ("0" * rng.randint(0, 2), at))])
+         args = with_maxtr(["route"] + [x for u in units for x in u], maxtr)
+         rc, out, err = run(args, d)
+         if dst in best:
+@@ -450,7 +529,7 @@ def one_round(rng, d, mode):
+         args = ["reach", "net.txt", src, str(budget)]
+         if at is not None:
+             args.insert(rng.randint(1, len(args)), "--at")
+-            args.insert(args.index("--at") + 1, str(at))
++            args.insert(args.index("--at") + 1, tm(rng, at, str(at)))
+         args = with_maxtr(args, maxtr)
+         rc, out, err = run(args, d)
+         check((rc, out, err) == (0, exp, ""), "reach", text, args, out, exp, err)
+@@ -472,7 +551,7 @@ def one_round(rng, d, mode):
+             qs = qs[:4]
+         with open(os.path.join(d, "q.txt"), "w", encoding="utf-8", newline="") as f:
+             for s, t, w in qs:
+-                f.write("%s %s\n" % (s, t) if w is None else "%s\t%s  %d\n" % (s, t, w))
++                f.write("%s %s\n" % (s, t) if w is None else "%s\t%s  %s\n" % (s, t, tm(rng, w, str(w))))
+         exp = ""
+         for s, t, w in qs:
+             best = ref(s, w if w is not None else (at or 0), set(avoid), maxtr)
+@@ -484,7 +563,7 @@ def one_round(rng, d, mode):
+         for a in avoid:
+             args += ["--avoid", a]
+         if at is not None:
+-            args += ["--at", str(at)]
++            args += ["--at", tm(rng, at, str(at))]
+         args = with_maxtr(args, maxtr)
+         rc, out, err = run(args, d)
+         if (rc, out, err) != (0, exp, ""):
+@@ -496,14 +575,15 @@ def main():
+     global PLAIN
+     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 300
+-    name = sys.argv[3] if len(sys.argv) > 3 else "small"
++    full = sys.argv[3] if len(sys.argv) > 3 else "small"
++    name = split_mode(full)
+     mode = {"plain": "small", "plainmid": "mid", "plainlarge": "large"}.get(name, name)
+     PLAIN = name != mode
+     rng = random.Random(seed)
+     with tempfile.TemporaryDirectory() as d:
+         for _ in range(rounds):
+             one_round(rng, d, mode)
+-    print("fuzz_tt ok: %s, seed %d, %d rounds" % (name, seed, rounds))
++    print("fuzz_tt ok: %s, seed %d, %d rounds" % (full, seed, rounds))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/fuzz_via_alt.py b/tests/fuzz_via_alt.py
+index 1d6f763..8eb0162 100644
+--- a/tests/fuzz_via_alt.py
++++ b/tests/fuzz_via_alt.py
+@@ -21,7 +21,7 @@ import sys
+ import tempfile
+ 
+ import fuzz_tt
+-from fuzz_tt import build_adj, check, pick_maxtr, pick_time, ride, route_text, run
++from fuzz_tt import build_adj, check, pick_maxtr, pick_time, ride, route_text, run, tm
+ 
+ 
+ def via_pareto(adj, xf, src, dst, t0, avoid, maxtr, via):
+@@ -205,6 +205,8 @@ def one_round(rng, d, mode):
+         pool = sorted(pool)
+         rng.shuffle(pool)
+         text, ids, links, xf, has_tt = fuzz_tt.gen_network(rng, n, rng.randint(n, 3 * n), pool)
++    if fuzz_tt.WINDOWS:
++        text, links, has_tt = fuzz_tt.add_windows(rng, text, ids, links, has_tt)
+     with open(os.path.join(d, "net.txt"), "w", encoding="utf-8", newline="") as f:
+         f.write(text)
+     adj = build_adj(links)
+@@ -222,7 +224,7 @@ def one_round(rng, d, mode):
+         for a in avoid:
+             units.insert(rng.randint(0, len(units)), ["--avoid", a])
+         if at is not None:
+-            units.insert(rng.randint(0, len(units)), ["--at", "%s%d" % ("0" * rng.randint(0, 2), at)])
++            units.insert(rng.randint(0, len(units)), ["--at", tm(rng, at, "%s%d" % ("0" * rng.randint(0, 2), at))])
+         if maxtr is not None:
+             units.insert(rng.randint(0, len(units)), ["--max-transfers", str(maxtr)])
+         for e in extra:
+@@ -285,7 +287,7 @@ def one_round(rng, d, mode):
+             qs = qs[:4]
+         with open(os.path.join(d, "q.txt"), "w", encoding="utf-8", newline="") as f:
+             for s, t, w in qs:
+-                f.write("%s %s\n" % (s, t) if w is None else "%s\t%s  %d\n" % (s, t, w))
++                f.write("%s %s\n" % (s, t) if w is None else "%s\t%s  %s\n" % (s, t, tm(rng, w, str(w))))
+         exp = ""
+         for s, t, w in qs:
+             best = vref(s, t, w if w is not None else (at or 0), avoid, maxtr, via)
+@@ -323,14 +325,15 @@ def one_round(rng, d, mode):
+ def main():
+     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+     rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 300
+-    name = sys.argv[3] if len(sys.argv) > 3 else "small"
++    full = sys.argv[3] if len(sys.argv) > 3 else "small"
++    name = fuzz_tt.split_mode(full)
+     mode = {"plain": "small", "plainmid": "mid", "plaingrid": "grid"}.get(name, name)
+     fuzz_tt.PLAIN = name != mode
+     rng = random.Random(seed)
+     with tempfile.TemporaryDirectory() as d:
+         for _ in range(rounds):
+             one_round(rng, d, mode)
+-    print("fuzz_via_alt ok: %s, seed %d, %d rounds" % (name, seed, rounds))
++    print("fuzz_via_alt ok: %s, seed %d, %d rounds" % (full, seed, rounds))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/garbage.py b/tests/garbage.py
+index d6f6628..baa75d5 100644
+--- a/tests/garbage.py
++++ b/tests/garbage.py
+@@ -19,21 +19,51 @@ BIN = os.path.abspath(os.environ.get("TRANSIT_BIN") or os.path.join(ROOT, "build
+ TOKENS = [b"stop", b"link", b"both", b"close", b"transfer", b"transfer", b"interchange", b"interchange", b"red", b"L-1", b"A", b"B", b"C", b"a", b"X", b"A-1", b"_", b"1", b"0", b"007",
+           b"1000000000000", b"1000000000001", b"-3", b"2.5", b"#", b"#x", b"Stop", b"\xc2\xa0", b"\xc3\xa9", b"\x00",
+           b"\xff\xfe", b"A.B", b"99999999999999999999", b"\r", b"\x0b", b"\x0c", b"name", b"+1", b"1e2",
+-          b"@5", b"@5+3", b"@0", b"@", b"@5+", b"@+1", b"@1000000000001", b"@7+1000000000000", b"@1", b"5"]
++          b"@5", b"@5+3", b"@0", b"@", b"@5+", b"@+1", b"@1000000000001", b"@7+1000000000000", b"@1", b"5",
++          b"suspend", b"suspend", b"from", b"from", b"to", b"to", b"7:30", b"0:05", b"1:60", b"7:5", b":30",
++          b"16666666666:40", b"16666666666:41", b"@15+7:05", b"From", b"red", b"close"]
+ TT_TOKENS = [b"@5", b"@5", b"@1", b"@3+2", b"@007+0", b"@1000000000000+1000000000000", b"@0", b"@", b"@5+", b"@+1",
+-             b"@1000000000001", b"@2+1000000000001", b"@5+3+1", b"@x", b"@-1", b"5", b"@5@", b"@ 5"]
++             b"@1000000000001", b"@2+1000000000001", b"@5+3+1", b"@x", b"@-1", b"5", b"@5@", b"@ 5",
++             b"@15+7:05", b"@15+0:00", b"@3+7:5", b"@3+1:60", b"@3+:05", b"@3+16666666666:40",
++             b"@3+16666666666:41", b"@1:00", b"@3+1:00:00", b"@3+1:0a", b"@3+007:59", b"@3+7:"]
++TIME_TOKENS = [b"0", b"1", b"3", b"5", b"9", b"007", b"0:00", b"0:05", b"1:00", b"00:09", b"7:30", b"1000000000000",
++               b"16666666666:40", b"16666666666:41", b"1000000000001", b"1:60", b"7:5", b":30", b"1:", b"-1", b"x",
++               b"1:2:3", b"+1:00", b"1.5", b"0:059"]
+ SEPS = [b" ", b"\t", b"  ", b" \t"]
+ EOLS = [b"\n", b"\n", b"\n", b"\r\n", b"\r\r\n", b"\n\n"]
+ ID_RE = re.compile(rb"\A[A-Za-z0-9_-]+\Z")
+ NUM_RE = re.compile(rb"\A[0-9]+\Z")
+-TT_RE = re.compile(rb"\A@([0-9]+)(?:\+([0-9]+))?\Z")
++TT_RE = re.compile(rb"\A@([0-9]+)(?:\+(.*))?\Z", re.S)
++CLOCK_RE = re.compile(rb"\A([0-9]+):([0-9][0-9])\Z")
++
++
++def time_value(tok):
++    """The minutes of a TIME, or None when it is not valid."""
++    if NUM_RE.match(tok):
++        v = int(tok)
++    else:
++        m = CLOCK_RE.match(tok)
++        if not m or int(m.group(2)) > 59:
++            return None
++        v = int(m.group(1)) * 60 + int(m.group(2))
++    return v if v <= 10 ** 12 else None
+ 
+ 
+ def valid_timetable(tok):
+     m = TT_RE.match(tok)
+     if not m:
+         return False
+-    return 1 <= int(m.group(1)) <= 10 ** 12 and int(m.group(2) or b"0") <= 10 ** 12
++    if not 1 <= int(m.group(1)) <= 10 ** 12:
++        return False
++    return m.group(2) is None or time_value(m.group(2)) is not None
++
++
++def valid_window(f):
++    """f: the four fields from T1 to T2."""
++    if f[0] != b"from" or f[2] != b"to":
++        return False
++    t1, t2 = time_value(f[1]), time_value(f[3])
++    return t1 is not None and t2 is not None and t1 < t2
+ 
+ 
+ def gen_file(rng):
+@@ -43,7 +73,8 @@ def gen_file(rng):
+         if r < 0.45:
+             # mostly well-formed line
+             ids = [rng.choice([b"A", b"B", b"C", b"a"]) for _ in range(2)]
+-            kind = rng.choice([b"stop", b"stop", b"link", b"both", b"close", b"transfer", b"interchange"])
++            kind = rng.choice([b"stop", b"stop", b"link", b"both", b"close", b"transfer", b"interchange",
++                               b"link", b"both", b"close", b"suspend"])
+             if kind == b"transfer":
+                 parts = [kind, rng.choice([b"0", b"1", b"4", b"007", b"1000000000000", b"1000000000001", b"x"])]
+                 if rng.random() < 0.1:
+@@ -58,6 +89,23 @@ def gen_file(rng):
+                 parts = [kind, ids[0]] + [rng.choice(TOKENS) for _ in range(rng.randint(0, 2))]
+             elif kind == b"close":
+                 parts = [kind] + ids
++                if rng.random() < 0.6:
++                    parts += [b"from", rng.choice(TIME_TOKENS), b"to", rng.choice(TIME_TOKENS)]
++                    if rng.random() < 0.1:
++                        parts[rng.choice([3, 5])] = rng.choice([b"From", b"to", b"from", b"TO", b"until"])
++                    if rng.random() < 0.08:
++                        parts.append(b"x")
++                    if rng.random() < 0.08:
++                        parts.pop()
++            elif kind == b"suspend":
++                parts = [kind, rng.choice([b"red", b"red", b"blue", b"A", b"L-1", b"_", b"7", b"r\xc3\xa9d"]),
++                         b"from", rng.choice(TIME_TOKENS), b"to", rng.choice(TIME_TOKENS)]
++                if rng.random() < 0.1:
++                    parts[rng.choice([2, 4])] = rng.choice([b"From", b"to", b"from", b"TO", b"until"])
++                if rng.random() < 0.08:
++                    parts.append(b"x")
++                if rng.random() < 0.08:
++                    parts.pop()
+             else:
+                 parts = [kind] + ids + [rng.choice([b"1", b"2", b"3", b"007"])]
+                 if rng.random() < 0.4:
+@@ -105,6 +153,8 @@ def first_error_line(data):
+     uses = []
+     transfers = 0
+     interchanges = set()
++    used_lines = set()
++    suspended = []
+     for no, f in split_lines(data):
+         if f[0] == b"stop":
+             if len(f) < 2 or not ID_RE.match(f[1]):
+@@ -124,11 +174,20 @@ def first_error_line(data):
+                 bad.add(no)
+             else:
+                 uses.append((no, f[1], f[2]))
++                if len(f) >= 5 and ID_RE.match(f[4]):
++                    used_lines.add(f[4])
+         elif f[0] == b"close":
+-            if len(f) != 3 or not ID_RE.match(f[1]) or not ID_RE.match(f[2]) or f[1] == f[2]:
++            if len(f) not in (3, 7) or not ID_RE.match(f[1]) or not ID_RE.match(f[2]) or f[1] == f[2]:
++                bad.add(no)
++            elif len(f) == 7 and not valid_window(f[3:]):
+                 bad.add(no)
+             else:
+                 uses.append((no, f[1], f[2]))
++        elif f[0] == b"suspend":
++            if len(f) != 6 or not ID_RE.match(f[1]) or not valid_window(f[2:]):
++                bad.add(no)
++            else:
++                suspended.append((no, f[1]))
+         elif f[0] == b"transfer":
+             if len(f) != 2 or not NUM_RE.match(f[1]) or int(f[1]) > 10 ** 12:
+                 bad.add(no)
+@@ -149,6 +208,9 @@ def first_error_line(data):
+     for no, a, b in uses:
+         if a not in declared or b not in declared:
+             bad.add(no)
++    for no, name in suspended:
++        if name not in used_lines:
++            bad.add(no)
+     return (min(bad) if bad else None), declared
+ 
+ 
+@@ -168,7 +230,9 @@ def main():
+             net = gen_file(rng)
+             qry = gen_file(rng) if rng.random() < 0.5 else b"".join(
+ rng.choice([b"A B\n", b"B A\r\n", b"a C\n", b"# c\n", b"\n", b"A\n", b"A B C\n", b"X A\n", b"A B 5\n",
+-                            b"B\tA  007\r\n", b"A B 1000000000001\n", b"A B 5 5\n", b"a C -1\n", b"C A @5\n"])
++                            b"B\tA  007\r\n", b"A B 1000000000001\n", b"A B 5 5\n", b"a C -1\n", b"C A @5\n",
++                            b"A B 0:07\n", b"B A 7:30\r\n", b"A B 1:60\n", b"A B 16666666666:40\n",
++                            b"a C 16666666666:41\n", b"A B :30\n", b"B A 7:5\n"])
+                 for _ in range(rng.randint(0, 5)))
+             with open(os.path.join(d, "n"), "wb") as f:
+                 f.write(net)
+@@ -188,6 +252,11 @@ rng.choice([b"A B\n", b"B A\r\n", b"a C\n", b"# c\n", b"\n", b"A\n", b"A B C\n",
+                 ["route", "n", sid(), sid(), "--max-transfers", rng.choice(["0", "1", "1000000"])],
+                 ["reach", "n", sid(), rng.choice(["0", "3", "100"]), "--max-transfers", rng.choice(["0", "2"])],
+                 ["batch", "n", "q", "--max-transfers", rng.choice(["0", "1", "007"]), "--avoid", sid()],
++                ["route", "n", sid(), sid(), "--at", rng.choice(["0:00", "0:04", "7:30", "16666666666:40"])],
++                ["reach", "n", sid(), rng.choice(["0", "3", "100"]), "--at", rng.choice(["0:07", "1:00", "007:59"])],
++                ["batch", "n", "q", "--at", rng.choice(["0:03", "1:60", "7:5", ":30", "16666666666:41", "1:00:00"])],
++                ["route", "n", sid(), sid(), "--at", rng.choice(["1:60", "7:5", ":30", "7:", "1:0x", "-1:00"])],
++                ["reach", "n", sid(), "1:00"],
+             ]
+             for args in variants:
+                 p = subprocess.run([BIN] + args, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+@@ -204,8 +273,13 @@ rng.choice([b"A B\n", b"B A\r\n", b"a C\n", b"# c\n", b"\n", b"A\n", b"A B C\n",
+                 elif err:
+                     fail("stderr on success", *ctx)
+ 
+-                stop_args = [a for a in args[2:] if a not in ("q", "--avoid", "--at", "--max-transfers") and not a.isdigit()]
+-                if err_line is not None:
++                stop_args = [a for a in args[2:] if a not in ("q", "--avoid", "--at", "--max-transfers")
++                             and not a.isdigit() and ":" not in a]
++                bad_at = "--at" in args and time_value(args[args.index("--at") + 1].encode()) is None
++                if bad_at or (args[0] == "reach" and not args[3].isdigit()):
++                    if rc != 2 or not err.startswith(b"usage: "):
++                        fail("expected usage error", *ctx)
++                elif err_line is not None:
+                     if rc != 1 or not err.startswith(b"error: line %d: " % err_line):
+                         fail("expected network error on line %d" % err_line, *ctx)
+                 elif any(a.encode() not in declared for a in stop_args):
+@@ -217,7 +291,7 @@ rng.choice([b"A B\n", b"B A\r\n", b"a C\n", b"# c\n", b"\n", b"A\n", b"A B C\n",
+                         if len(f) not in (2, 3) or f[0] not in declared or f[1] not in declared:
+                             q_err = no
+                             break
+-                        if len(f) == 3 and not (NUM_RE.match(f[2]) and int(f[2]) <= 10 ** 12):
++                        if len(f) == 3 and time_value(f[2]) is None:
+                             q_err = no
+                             break
+                     if q_err is not None:
+diff --git a/tests/gen_big_win.py b/tests/gen_big_win.py
+new file mode 100644
+index 0000000..ebdcec3
+--- /dev/null
++++ b/tests/gen_big_win.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Adds closure windows to a large network, for timing runs.
++
++usage: gen_big_win.py IN OUT [PAIR_WINDOWS] [SUSPENDS] [DENSE] [BASE]
++
++Reads the network IN (as gen_big.py, gen_big_lines.py or gen_big_tt.py write
++it) and writes OUT: the same network followed by
++  PAIR_WINDOWS  `close FROM TO from T1 to T2` lines on random linked pairs,
++  SUSPENDS      `suspend LINE from T1 to T2` lines on random lines,
++and, when DENSE is not 0, DENSE one-minute windows in a row on the pair of
++the first link and on its line (the worst case for skipping departures).
++Times are spread over one day starting at the minute BASE (default 0), half
++of them written as clock times.
++"""
++import random
++import sys
++
++
++def main():
++    src, out = sys.argv[1], sys.argv[2]
++    npw = int(sys.argv[3]) if len(sys.argv) > 3 else 100000
++    nsus = int(sys.argv[4]) if len(sys.argv) > 4 else 20000
++    dense = int(sys.argv[5]) if len(sys.argv) > 5 else 0
++    base = int(sys.argv[6]) if len(sys.argv) > 6 else 0
++    rng = random.Random(21)
++    pairs, lines = [], []
++    seen = set()
++    with open(src) as f, open(out, "w") as g:
++        for ln in f:
++            g.write(ln)
++            p = ln.split()
++            if p and p[0] in ("link", "both"):
++                if len(pairs) < 2000000:
++                    pairs.append((p[1], p[2]))
++                if len(p) > 4 and not p[4].startswith("@") and p[4] not in seen:
++                    seen.add(p[4])
++                    lines.append(p[4])
++
++        def tm(t):
++            return "%d:%02d" % (t // 60, t % 60) if rng.random() < 0.5 else str(t)
++
++        def span():
++            a = base + rng.randrange(0, 1440)
++            return "from %s to %s" % (tm(a), tm(a + rng.choice([1, 5, 30, 120, 600])))
++
++        for _ in range(npw if pairs else 0):
++            u, v = rng.choice(pairs)
++            if rng.random() < 0.5:
++                u, v = v, u
++            g.write("close %s %s %s\n" % (u, v, span()))
++        for _ in range(nsus if lines else 0):
++            g.write("suspend %s %s\n" % (rng.choice(lines), span()))
++        if dense and pairs:
++            u, v = pairs[0]
++            for i in range(dense):
++                g.write("close %s %s from %d to %d\n" % (u, v, 2 * i, 2 * i + 1))
++                if lines:
++                    g.write("suspend %s from %d to %d\n" % (lines[0], 2 * i + 1, 2 * i + 2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_all.sh b/tests/run_all.sh
+index 4518bfd..eac32e8 100644
+--- a/tests/run_all.sh
++++ b/tests/run_all.sh
+@@ -44,6 +44,25 @@ python3 tests/fuzz_via_alt.py 1 150 mid
+ python3 tests/fuzz_via_alt.py 1 150 plainmid
+ python3 tests/fuzz_via_alt.py 1 150 grid
+ python3 tests/fuzz_via_alt.py 1 150 plaingrid
++# closure windows, suspended lines and clock times ("win-" modes)
++python3 tests/fuzz_tt.py 1 400 win-small
++python3 tests/fuzz_tt.py 2 400 win-small
++python3 tests/fuzz_tt.py 2 400 win-plain
++python3 tests/fuzz_tt.py 1 300 win-trap
++python3 tests/fuzz_tt.py 1 500 win-xfer
++python3 tests/fuzz_tt.py 1 100 win-mid
++python3 tests/fuzz_tt.py 1 100 win-plainmid
++python3 tests/fuzz_tt.py 1 100 win-trapmid
++python3 tests/fuzz_tt.py 1 150 win-xfermid
++python3 tests/fuzz_tt.py 1 40 win-large
++python3 tests/fuzz_tt.py 1 40 win-plainlarge
++python3 tests/fuzz_via_alt.py 1 200 win-small
++python3 tests/fuzz_via_alt.py 1 200 win-plain
++python3 tests/fuzz_via_alt.py 1 200 win-xfer
++python3 tests/fuzz_via_alt.py 1 200 win-trap
++python3 tests/fuzz_via_alt.py 1 100 win-mid
++python3 tests/fuzz_via_alt.py 1 100 win-grid
++python3 tests/fuzz_via_alt.py 1 100 win-plaingrid
+ 
+ echo "== early refinement build"
+ TRANSIT_BIN=build/transit_rekey
+@@ -54,6 +73,10 @@ python3 tests/fuzz_tt.py 5 40 large
+ python3 tests/fuzz_tt.py 5 300 xfer
+ python3 tests/fuzz_tt.py 5 100 xfermid
+ python3 tests/consistency_tt.py 5 5 2000
++python3 tests/fuzz_tt.py 5 200 win-small
++python3 tests/fuzz_tt.py 5 60 win-mid
++python3 tests/fuzz_tt.py 5 200 win-xfer
++python3 tests/fuzz_tt.py 5 30 win-large
+ 
+ echo "== shared via searches build"
+ TRANSIT_BIN=build/transit_cut
+@@ -66,6 +89,10 @@ python3 tests/fuzz_via_alt.py 6 100 mid
+ python3 tests/fuzz_via_alt.py 6 100 plainmid
+ python3 tests/fuzz_tt.py 6 100 small
+ python3 tests/fuzz.py 6 100
++python3 tests/fuzz_via_alt.py 6 200 win-small
++python3 tests/fuzz_via_alt.py 6 100 win-plain
++python3 tests/fuzz_via_alt.py 6 100 win-mid
++python3 tests/fuzz_tt.py 6 100 win-small
+ 
+ echo "== sanitizer build"
+ ASAN_OPTIONS=detect_leaks=0
+@@ -90,3 +117,11 @@ python3 tests/fuzz_via_alt.py 3 100 small
+ python3 tests/fuzz_via_alt.py 3 100 xfer
+ python3 tests/fuzz_via_alt.py 3 40 mid
+ python3 tests/fuzz_via_alt.py 3 60 grid
++python3 tests/fuzz_tt.py 3 200 win-small
++python3 tests/fuzz_tt.py 3 100 win-plain
++python3 tests/fuzz_tt.py 3 40 win-mid
++python3 tests/fuzz_tt.py 3 200 win-trap
++python3 tests/fuzz_tt.py 3 200 win-xfer
++python3 tests/fuzz_via_alt.py 3 100 win-small
++python3 tests/fuzz_via_alt.py 3 40 win-mid
++python3 tests/fuzz_via_alt.py 3 60 win-grid

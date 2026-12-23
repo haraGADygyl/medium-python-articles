@@ -1,0 +1,1077 @@
+ build/stash      | Bin 0 -> 52376 bytes
+ src/main.c       | 448 ++++++++++++++++++++++++++++++++++++++++++-------------
+ tests/db_runs.py | 249 +++++++++++++++++++++++++++++++
+ tests/fuzz.py    | 107 ++++++++++++-
+ 4 files changed, 696 insertions(+), 108 deletions(-)
+
+diff --git a/build/stash b/build/stash
+new file mode 100755
+index 0000000..e6a72af
+Binary files /dev/null and b/build/stash differ
+diff --git a/src/main.c b/src/main.c
+index 1f3fc8f..2fdb168 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -82,6 +82,8 @@ typedef struct {
+     Entry **buckets;
+     size_t nb; /* power of two */
+     size_t count;
++    int clean;        /* no expired key is physically present ... */
++    int64_t clean_at; /* ... as long as the clock still has this value */
+ } Store;
+ 
+ static uint64_t hash_bytes(const char *s, size_t n) {
+@@ -97,6 +99,8 @@ static uint64_t hash_bytes(const char *s, size_t n) {
+ static void store_init(Store *st) {
+     st->nb = 64;
+     st->count = 0;
++    st->clean = 0;
++    st->clean_at = 0;
+     st->buckets = xmalloc(st->nb * sizeof(Entry *));
+     for (size_t i = 0; i < st->nb; i++) st->buckets[i] = NULL;
+ }
+@@ -309,49 +313,66 @@ static Entry *store_find(Store *st, const char *key, size_t klen) {
+     return NULL;
+ }
+ 
+-/* Insert a key known to be absent, with no value yet and no expiry. */
+-static Entry *store_insert(Store *st, const char *key, size_t klen) {
++/* Link an entry whose key is known to be absent from the store. */
++static void store_link(Store *st, Entry *e) {
+     if (st->count >= st->nb) store_grow(st);
+-    Entry *e = xmalloc(sizeof *e);
+-    e->hash = hash_bytes(key, klen);
+-    e->key = xmemdup(key, klen);
+-    e->klen = klen;
+-    e->type = T_STR;
+-    e->val = NULL;
+-    e->vlen = 0;
+-    e->h = NULL;
+-    e->l = NULL;
+-    e->has_exp = 0;
+-    e->exp = 0;
+     size_t b = (size_t)(e->hash & (st->nb - 1));
+     e->next = st->buckets[b];
+     st->buckets[b] = e;
+     st->count++;
+-    return e;
+ }
+ 
+-static void store_del(Store *st, const char *key, size_t klen) {
++/* Unlink a key's entry and hand it to the caller, or NULL if the key is absent. */
++static Entry *store_unlink(Store *st, const char *key, size_t klen) {
+     uint64_t h = hash_bytes(key, klen);
+     Entry **pp = &st->buckets[h & (st->nb - 1)];
+     while (*pp) {
+         Entry *e = *pp;
+         if (e->hash == h && e->klen == klen && memcmp(e->key, key, klen) == 0) {
+             *pp = e->next;
+-            entry_free(e);
++            e->next = NULL;
+             st->count--;
+-            return;
++            return e;
+         }
+         pp = &e->next;
+     }
++    return NULL;
++}
++
++/* Insert a key known to be absent, with no value yet and no expiry. */
++static Entry *store_insert(Store *st, const char *key, size_t klen) {
++    Entry *e = xmalloc(sizeof *e);
++    e->hash = hash_bytes(key, klen);
++    e->key = xmemdup(key, klen);
++    e->klen = klen;
++    e->type = T_STR;
++    e->val = NULL;
++    e->vlen = 0;
++    e->h = NULL;
++    e->l = NULL;
++    e->has_exp = 0;
++    e->exp = 0;
++    store_link(st, e);
++    return e;
++}
++
++static void store_del(Store *st, const char *key, size_t klen) {
++    Entry *e = store_unlink(st, key, klen);
++    if (e) entry_free(e);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+ /* Global state                                                        */
+ /* ------------------------------------------------------------------ */
+ 
+-static Store g_store;
++#define NDB 16
++
++static Store g_dbs[NDB];
++static int g_sel = 0; /* the selected database */
+ static int64_t g_clock = 0;
+ 
++#define g_store (g_dbs[g_sel])
++
+ /*
+  * The undo log. Every physical change to the store made inside a transaction
+  * (purging an expired key included) appends one record that reverses it, so
+@@ -365,11 +386,16 @@ enum {
+     U_RPUSH, /* `idx` elements were pushed at the tail: drop them */
+     U_LPOP,  /* an element was popped from the head: put it back */
+     U_RPOP,  /* an element was popped from the tail: put it back */
+-    U_LSET   /* the element at position `idx` was replaced: put the old one back */
++    U_LSET,  /* the element at position `idx` was replaced: put the old one back */
++    U_FLUSH, /* database `db` was emptied: put back its saved contents `st` */
++    U_SWAP,  /* databases `db` and `idx` were swapped: swap them back */
++    U_MOVE   /* the key moved from database `db` to database `idx`: move it back */
+ };
+ 
+ typedef struct {
+     int kind;
++    int db; /* the database the record is about */
++    Store *st; /* U_FLUSH: the contents the database had */
+     char *key;
+     size_t klen;
+     int had; /* U_KEY: the key existed; U_FIELD: the field existed */
+@@ -400,6 +426,8 @@ static Undo *undo_new(int kind, const char *key, size_t klen) {
+     }
+     Undo *u = &g_undo[g_undo_n++];
+     u->kind = kind;
++    u->db = g_sel;
++    u->st = NULL;
+     u->key = xmemdup(key, klen);
+     u->klen = klen;
+     u->had = 0;
+@@ -421,9 +449,10 @@ static Undo *undo_new(int kind, const char *key, size_t klen) {
+  * into the undo log (or is freed outside a transaction); the entry is left
+  * with no value and its expiry untouched.
+  */
+-static void undo_take_key(Entry *e) {
++static void undo_take_key_db(int db, Entry *e) {
+     if (g_depth > 0) {
+         Undo *u = undo_new(U_KEY, e->key, e->klen);
++        u->db = db;
+         u->had = 1;
+         u->type = e->type;
+         u->val = e->val;
+@@ -443,6 +472,8 @@ static void undo_take_key(Entry *e) {
+     e->l = NULL;
+ }
+ 
++static void undo_take_key(Entry *e) { undo_take_key_db(g_sel, e); }
++
+ /* A key that does not exist is about to be created. */
+ static void undo_absent_key(const char *key, size_t klen) {
+     if (g_depth > 0) undo_new(U_KEY, key, klen);
+@@ -482,17 +513,57 @@ static void undo_field_absent(const char *key, size_t klen, const char *fld, siz
+     }
+ }
+ 
+-/* Find a key that currently exists; expired keys are purged. */
+-static Entry *live_find(const char *key, size_t klen) {
+-    Entry *e = store_find(&g_store, key, klen);
++/* Find a key that currently exists in database `db`; expired keys are purged. */
++static Entry *live_find_db(int db, const char *key, size_t klen) {
++    Entry *e = store_find(&g_dbs[db], key, klen);
+     if (e && entry_expired(e)) {
+-        undo_take_key(e);
+-        store_del(&g_store, key, klen);
++        undo_take_key_db(db, e);
++        store_del(&g_dbs[db], key, klen);
+         return NULL;
+     }
+     return e;
+ }
+ 
++/* The same in the selected database. */
++static Entry *live_find(const char *key, size_t klen) { return live_find_db(g_sel, key, klen); }
++
++/* Purge every expired key of database `db`, so its key count is the number of existing keys. */
++static void db_purge(int db) {
++    Store *st = &g_dbs[db];
++    if (st->clean && st->clean_at == g_clock) return;
++    for (size_t i = 0; i < st->nb; i++) {
++        Entry **pp = &st->buckets[i];
++        while (*pp) {
++            Entry *e = *pp;
++            if (entry_expired(e)) {
++                *pp = e->next;
++                st->count--;
++                undo_take_key_db(db, e);
++                entry_free(e);
++            } else {
++                pp = &e->next;
++            }
++        }
++    }
++    st->clean = 1;
++    st->clean_at = g_clock;
++}
++
++/* Remove every key of database `db`. */
++static void db_flush(int db) {
++    Store *st = &g_dbs[db];
++    if (st->count == 0) return;
++    if (g_depth > 0) {
++        Undo *u = undo_new(U_FLUSH, "", 0);
++        u->db = db;
++        u->st = xmalloc(sizeof(Store));
++        *u->st = *st;
++    } else {
++        store_free(st);
++    }
++    store_init(st);
++}
++
+ static void undo_truncate(size_t n) {
+     while (g_undo_n > n) {
+         Undo *u = &g_undo[--g_undo_n];
+@@ -501,6 +572,10 @@ static void undo_truncate(size_t n) {
+         free(u->field);
+         hmap_free(u->h);
+         list_free(u->l);
++        if (u->st) {
++            store_free(u->st);
++            free(u->st);
++        }
+     }
+ }
+ 
+@@ -508,14 +583,33 @@ static void undo_truncate(size_t n) {
+ static void undo_rollback(size_t mark) {
+     for (size_t i = g_undo_n; i > mark; i--) {
+         Undo *u = &g_undo[i - 1];
+-        Entry *e = store_find(&g_store, u->key, u->klen);
++        Store *st = &g_dbs[u->db];
++        if (u->kind == U_FLUSH) {
++            store_free(st);
++            *st = *u->st;
++            free(u->st);
++            u->st = NULL;
++            continue;
++        }
++        if (u->kind == U_SWAP) {
++            Store t = *st;
++            *st = g_dbs[u->idx];
++            g_dbs[u->idx] = t;
++            continue;
++        }
++        if (u->kind == U_MOVE) {
++            Entry *m = store_unlink(&g_dbs[u->idx], u->key, u->klen);
++            if (m) store_link(st, m);
++            continue;
++        }
++        Entry *e = store_find(st, u->key, u->klen);
+         if (u->kind == U_KEY) {
+             if (!u->had) {
+-                if (e) store_del(&g_store, u->key, u->klen);
++                if (e) store_del(st, u->key, u->klen);
+                 continue;
+             }
+             if (!e) {
+-                e = store_insert(&g_store, u->key, u->klen);
++                e = store_insert(st, u->key, u->klen);
+             } else {
+                 free(e->val);
+                 hmap_free(e->h);
+@@ -580,6 +674,8 @@ static void undo_rollback(size_t mark) {
+         }
+     }
+     undo_truncate(mark);
++    /* keys may have come back already expired */
++    for (int d = 0; d < NDB; d++) g_dbs[d].clean = 0;
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -897,19 +993,23 @@ static void cmd_keys(const char *pat, size_t plen) {
+ /* ------------------------------------------------------------------ */
+ 
+ /*
+- * Format 3 (written): magic, clock, key count, then one record per key:
++ * Format 4 (written): magic, clock, the number of database sections, then
++ * per database that has keys, in increasing order of number,
++ * "<db> <key count>\n" and one record per key:
+  *   "S <klen> <vlen> <exp|->\n" key value "\n"
+  *   "H <klen> <nfields> <exp|->\n" key "\n", then per field
+  *       "<flen> <vlen>\n" field value "\n"
+  *   "L <klen> <nelems> <exp|->\n" key "\n", then per element, head first,
+  *       "<len>\n" element "\n"
+  * and a trailer "END <checksum of everything before it>\n".
+- * Format 2 (still readable) has no list records; format 1 (still readable)
++ * Formats 1 to 3 (still readable) hold one database, which loads as database
++ * 0: magic, clock, key count, records. Format 2 has no list records; format 1
+  * has string records only, without the "S " prefix.
+  */
+ #define SNAP_MAGIC1 "STASH-SNAPSHOT 1\n"
+ #define SNAP_MAGIC2 "STASH-SNAPSHOT 2\n"
+-#define SNAP_MAGIC "STASH-SNAPSHOT 3\n"
++#define SNAP_MAGIC3 "STASH-SNAPSHOT 3\n"
++#define SNAP_MAGIC "STASH-SNAPSHOT 4\n"
+ 
+ typedef struct {
+     char *p;
+@@ -935,6 +1035,49 @@ static char *tok_path(size_t idx) {
+     return xmemdup(TS(idx), TL(idx));
+ }
+ 
++/* Append the record of one key. */
++static void snap_write_entry(Buf *b, const Entry *e) {
++    char tmp[128];
++    char expbuf[32];
++    if (e->has_exp)
++        snprintf(expbuf, sizeof expbuf, "%lld", (long long)e->exp);
++    else
++        snprintf(expbuf, sizeof expbuf, "-");
++    if (e->type == T_HASH) {
++        snprintf(tmp, sizeof tmp, "H %zu %zu %s\n", e->klen, e->h->count, expbuf);
++        buf_adds(b, tmp);
++        buf_add(b, e->key, e->klen);
++        buf_add(b, "\n", 1);
++        for (size_t j = 0; j < e->h->nb; j++) {
++            for (HField *f = e->h->buckets[j]; f; f = f->next) {
++                snprintf(tmp, sizeof tmp, "%zu %zu\n", f->flen, f->vlen);
++                buf_adds(b, tmp);
++                buf_add(b, f->f, f->flen);
++                buf_add(b, f->v, f->vlen);
++                buf_add(b, "\n", 1);
++            }
++        }
++    } else if (e->type == T_LIST) {
++        snprintf(tmp, sizeof tmp, "L %zu %zu %s\n", e->klen, e->l->count, expbuf);
++        buf_adds(b, tmp);
++        buf_add(b, e->key, e->klen);
++        buf_add(b, "\n", 1);
++        for (size_t j = 0; j < e->l->count; j++) {
++            LElem *x = list_at(e->l, j);
++            snprintf(tmp, sizeof tmp, "%zu\n", x->n);
++            buf_adds(b, tmp);
++            buf_add(b, x->s, x->n);
++            buf_add(b, "\n", 1);
++        }
++    } else {
++        snprintf(tmp, sizeof tmp, "S %zu %zu %s\n", e->klen, e->vlen, expbuf);
++        buf_adds(b, tmp);
++        buf_add(b, e->key, e->klen);
++        buf_add(b, e->val, e->vlen);
++        buf_add(b, "\n", 1);
++    }
++}
++
+ static void cmd_save(size_t idx) {
+     char *path = tok_path(idx);
+     if (!path) {
+@@ -943,55 +1086,27 @@ static void cmd_save(size_t idx) {
+     }
+     Buf b = {NULL, 0, 0};
+     char tmp[128];
+-    size_t live = 0;
+-    for (size_t i = 0; i < g_store.nb; i++)
+-        for (Entry *e = g_store.buckets[i]; e; e = e->next)
+-            if (!entry_expired(e)) live++;
++    size_t live[NDB];
++    int nsec = 0;
++    for (int d = 0; d < NDB; d++) {
++        const Store *st = &g_dbs[d];
++        live[d] = 0;
++        for (size_t i = 0; i < st->nb; i++)
++            for (Entry *e = st->buckets[i]; e; e = e->next)
++                if (!entry_expired(e)) live[d]++;
++        if (live[d]) nsec++;
++    }
+     buf_adds(&b, SNAP_MAGIC);
+-    snprintf(tmp, sizeof tmp, "%lld\n%zu\n", (long long)g_clock, live);
++    snprintf(tmp, sizeof tmp, "%lld\n%d\n", (long long)g_clock, nsec);
+     buf_adds(&b, tmp);
+-    for (size_t i = 0; i < g_store.nb; i++) {
+-        for (Entry *e = g_store.buckets[i]; e; e = e->next) {
+-            if (entry_expired(e)) continue;
+-            char expbuf[32];
+-            if (e->has_exp)
+-                snprintf(expbuf, sizeof expbuf, "%lld", (long long)e->exp);
+-            else
+-                snprintf(expbuf, sizeof expbuf, "-");
+-            if (e->type == T_HASH) {
+-                snprintf(tmp, sizeof tmp, "H %zu %zu %s\n", e->klen, e->h->count, expbuf);
+-                buf_adds(&b, tmp);
+-                buf_add(&b, e->key, e->klen);
+-                buf_add(&b, "\n", 1);
+-                for (size_t j = 0; j < e->h->nb; j++) {
+-                    for (HField *f = e->h->buckets[j]; f; f = f->next) {
+-                        snprintf(tmp, sizeof tmp, "%zu %zu\n", f->flen, f->vlen);
+-                        buf_adds(&b, tmp);
+-                        buf_add(&b, f->f, f->flen);
+-                        buf_add(&b, f->v, f->vlen);
+-                        buf_add(&b, "\n", 1);
+-                    }
+-                }
+-            } else if (e->type == T_LIST) {
+-                snprintf(tmp, sizeof tmp, "L %zu %zu %s\n", e->klen, e->l->count, expbuf);
+-                buf_adds(&b, tmp);
+-                buf_add(&b, e->key, e->klen);
+-                buf_add(&b, "\n", 1);
+-                for (size_t j = 0; j < e->l->count; j++) {
+-                    LElem *x = list_at(e->l, j);
+-                    snprintf(tmp, sizeof tmp, "%zu\n", x->n);
+-                    buf_adds(&b, tmp);
+-                    buf_add(&b, x->s, x->n);
+-                    buf_add(&b, "\n", 1);
+-                }
+-            } else {
+-                snprintf(tmp, sizeof tmp, "S %zu %zu %s\n", e->klen, e->vlen, expbuf);
+-                buf_adds(&b, tmp);
+-                buf_add(&b, e->key, e->klen);
+-                buf_add(&b, e->val, e->vlen);
+-                buf_add(&b, "\n", 1);
+-            }
+-        }
++    for (int d = 0; d < NDB; d++) {
++        const Store *st = &g_dbs[d];
++        if (!live[d]) continue;
++        snprintf(tmp, sizeof tmp, "%d %zu\n", d, live[d]);
++        buf_adds(&b, tmp);
++        for (size_t i = 0; i < st->nb; i++)
++            for (Entry *e = st->buckets[i]; e; e = e->next)
++                if (!entry_expired(e)) snap_write_entry(&b, e);
+     }
+     snprintf(tmp, sizeof tmp, "END %016llx\n", (unsigned long long)hash_bytes(b.p, b.n));
+     buf_adds(&b, tmp);
+@@ -1032,24 +1147,12 @@ static int snap_pair(const char *d, size_t n, size_t *pos, char term, uint64_t *
+     return 1;
+ }
+ 
+-static int snap_parse(const char *d, size_t n, Store *st, int64_t *clock_out) {
+-    size_t ml = strlen(SNAP_MAGIC);
+-    int ver;
+-    if (n >= ml && memcmp(d, SNAP_MAGIC, ml) == 0)
+-        ver = 3;
+-    else if (n >= ml && memcmp(d, SNAP_MAGIC2, ml) == 0)
+-        ver = 2;
+-    else if (n >= ml && memcmp(d, SNAP_MAGIC1, ml) == 0)
+-        ver = 1;
+-    else
+-        return 0;
+-    size_t pos = ml;
++/* Read `cnt` key records of format `ver` from d[*ppos..n) into `st`. */
++static int snap_records(const char *d, size_t n, size_t *ppos, int ver, Store *st, uint64_t cnt) {
++    size_t pos = *ppos;
+     const char *s;
+     size_t len;
+-    int64_t clk, cnt;
+-    if (!snap_field(d, n, &pos, '\n', &s, &len) || !parse_int(s, len, &clk) || clk < 0) return 0;
+-    if (!snap_field(d, n, &pos, '\n', &s, &len) || !parse_int(s, len, &cnt) || cnt < 0) return 0;
+-    for (int64_t k = 0; k < cnt; k++) {
++    for (uint64_t k = 0; k < cnt; k++) {
+         int is_hash = 0, is_list = 0;
+         if (ver >= 2) {
+             if (n - pos < 2 || d[pos + 1] != ' ') return 0;
+@@ -1128,6 +1231,44 @@ static int snap_parse(const char *d, size_t n, Store *st, int64_t *clock_out) {
+             e->exp = exp;
+         }
+     }
++    *ppos = pos;
++    return 1;
++}
++
++/* Parse a snapshot into `dbs` (NDB empty stores). */
++static int snap_parse(const char *d, size_t n, Store *dbs, int64_t *clock_out) {
++    size_t ml = strlen(SNAP_MAGIC);
++    int ver;
++    if (n >= ml && memcmp(d, SNAP_MAGIC, ml) == 0)
++        ver = 4;
++    else if (n >= ml && memcmp(d, SNAP_MAGIC3, ml) == 0)
++        ver = 3;
++    else if (n >= ml && memcmp(d, SNAP_MAGIC2, ml) == 0)
++        ver = 2;
++    else if (n >= ml && memcmp(d, SNAP_MAGIC1, ml) == 0)
++        ver = 1;
++    else
++        return 0;
++    size_t pos = ml;
++    const char *s;
++    size_t len;
++    int64_t clk, cnt;
++    if (!snap_field(d, n, &pos, '\n', &s, &len) || !parse_int(s, len, &clk) || clk < 0) return 0;
++    if (!snap_field(d, n, &pos, '\n', &s, &len) || !parse_int(s, len, &cnt) || cnt < 0) return 0;
++    if (ver >= 4) {
++        /* cnt is the number of database sections */
++        if (cnt > NDB) return 0;
++        int64_t prev = -1;
++        for (int64_t k = 0; k < cnt; k++) {
++            uint64_t db, keys;
++            if (!snap_pair(d, n, &pos, '\n', &db, &keys)) return 0;
++            if (db >= NDB || (int64_t)db <= prev || keys == 0) return 0;
++            prev = (int64_t)db;
++            if (!snap_records(d, n, &pos, 3, &dbs[db], keys)) return 0;
++        }
++    } else {
++        if (!snap_records(d, n, &pos, ver, &dbs[0], (uint64_t)cnt)) return 0;
++    }
+     char trailer[64];
+     int tl = snprintf(trailer, sizeof trailer, "END %016llx\n",
+                       (unsigned long long)hash_bytes(d, pos));
+@@ -1163,18 +1304,20 @@ static void cmd_load(size_t idx) {
+         out_line("ERR bad snapshot");
+         return;
+     }
+-    Store ns;
++    Store ns[NDB];
+     int64_t nclock = 0;
+-    store_init(&ns);
+-    if (!snap_parse(b.p ? b.p : "", b.n, &ns, &nclock)) {
+-        store_free(&ns);
++    for (int d = 0; d < NDB; d++) store_init(&ns[d]);
++    if (!snap_parse(b.p ? b.p : "", b.n, ns, &nclock)) {
++        for (int d = 0; d < NDB; d++) store_free(&ns[d]);
+         free(b.p);
+         out_line("ERR bad snapshot");
+         return;
+     }
+     free(b.p);
+-    store_free(&g_store);
+-    g_store = ns;
++    for (int d = 0; d < NDB; d++) {
++        store_free(&g_dbs[d]);
++        g_dbs[d] = ns[d];
++    }
+     g_clock = nclock;
+     out_line("OK");
+ }
+@@ -1254,6 +1397,21 @@ static int parse_expiry(size_t idx, int64_t *exp) {
+     return 1;
+ }
+ 
++/* Validate a database-number argument. */
++static int parse_db(size_t idx, int *db) {
++    int64_t v;
++    if (!parse_int(TS(idx), TL(idx), &v)) {
++        out_line(E_NOTINT);
++        return 0;
++    }
++    if (v < 0 || v >= NDB) {
++        out_line("ERR invalid database");
++        return 0;
++    }
++    *db = (int)v;
++    return 1;
++}
++
+ static void run_command(void) {
+     size_t n = g_ntok;
+ 
+@@ -1772,6 +1930,94 @@ static void run_command(void) {
+         x->s = xmemdup(TS(3), TL(3));
+         x->n = TL(3);
+         out_line("OK");
++    } else if (tok_is(0, "SELECT")) {
++        if (n != 2) {
++            out_line(E_ARGS);
++            return;
++        }
++        int db;
++        if (!parse_db(1, &db)) return;
++        g_sel = db;
++        out_line("OK");
++    } else if (tok_is(0, "MOVE")) {
++        if (n != 3) {
++            out_line(E_ARGS);
++            return;
++        }
++        int db;
++        if (!parse_db(2, &db)) return;
++        if (db == g_sel) {
++            out_line("ERR same database");
++            return;
++        }
++        if (!live_find(TS(1), TL(1)) || live_find_db(db, TS(1), TL(1))) {
++            out_int(0);
++            return;
++        }
++        Entry *e = store_unlink(&g_store, TS(1), TL(1));
++        store_link(&g_dbs[db], e);
++        if (g_depth > 0) {
++            Undo *u = undo_new(U_MOVE, TS(1), TL(1));
++            u->idx = (size_t)db;
++        }
++        out_int(1);
++    } else if (tok_is(0, "SWAPDB")) {
++        if (n != 3) {
++            out_line(E_ARGS);
++            return;
++        }
++        int a, b;
++        if (!parse_db(1, &a) || !parse_db(2, &b)) return;
++        if (a != b) {
++            Store t = g_dbs[a];
++            g_dbs[a] = g_dbs[b];
++            g_dbs[b] = t;
++            if (g_depth > 0) {
++                Undo *u = undo_new(U_SWAP, "", 0);
++                u->db = a;
++                u->idx = (size_t)b;
++            }
++        }
++        out_line("OK");
++    } else if (tok_is(0, "DBSIZE")) {
++        if (n != 1) {
++            out_line(E_ARGS);
++            return;
++        }
++        db_purge(g_sel);
++        out_int((int64_t)g_store.count);
++    } else if (tok_is(0, "FLUSHDB") || tok_is(0, "FLUSHALL")) {
++        if (n != 1) {
++            out_line(E_ARGS);
++            return;
++        }
++        if (tok_is(0, "FLUSHDB")) {
++            db_flush(g_sel);
++        } else {
++            for (int d = 0; d < NDB; d++) db_flush(d);
++        }
++        out_line("OK");
++    } else if (tok_is(0, "KEYSPACE")) {
++        if (n != 1) {
++            out_line(E_ARGS);
++            return;
++        }
++        size_t with_exp[NDB];
++        int shown = 0;
++        for (int d = 0; d < NDB; d++) {
++            Store *st = &g_dbs[d];
++            db_purge(d);
++            with_exp[d] = 0;
++            if (st->count == 0) continue;
++            shown++;
++            for (size_t i = 0; i < st->nb; i++)
++                for (Entry *e = st->buckets[i]; e; e = e->next)
++                    if (e->has_exp) with_exp[d]++;
++        }
++        printf("(list) %d\n", shown);
++        for (int d = 0; d < NDB; d++)
++            if (g_dbs[d].count > 0)
++                printf("db%d keys=%zu expires=%zu\n", d, g_dbs[d].count, with_exp[d]);
+     } else {
+         out_line("ERR unknown command");
+     }
+@@ -1796,7 +2042,7 @@ int main(int argc, char **argv) {
+ 
+     static char obuf[1 << 16];
+     setvbuf(stdout, obuf, _IOFBF, sizeof obuf);
+-    store_init(&g_store);
++    for (int d = 0; d < NDB; d++) store_init(&g_dbs[d]);
+ 
+     char *line = NULL;
+     size_t len = 0, cap = 0;
+diff --git a/tests/db_runs.py b/tests/db_runs.py
+new file mode 100644
+index 0000000..b8b32c1
+--- /dev/null
++++ b/tests/db_runs.py
+@@ -0,0 +1,249 @@
++#!/usr/bin/env python3
++"""Database checks: fixed scripts, snapshots across runs, and timing with many keys.
++
++usage: db_runs.py [exe] [old-exe]   (old-exe: a pre-database build, to check its snapshots still load)
++"""
++import os
++import subprocess
++import sys
++import tempfile
++import time
++
++root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++exe = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(root, "build", "stash")
++old = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
++bad = 0
++
++
++def run(stdin, cwd, prog=None):
++    r = subprocess.run([prog or exe], input=stdin.encode(), capture_output=True, cwd=cwd)
++    assert r.returncode == 0 and not r.stderr, (r.returncode, r.stderr)
++    return r.stdout.decode()
++
++
++def check(name, stdin, want, cwd=None, prog=None):
++    global bad
++    with tempfile.TemporaryDirectory() as tmp:
++        got = run(stdin, cwd or tmp, prog)
++    if got != want:
++        bad += 1
++        print(f"FAIL {name}\n want {want!r}\n got  {got!r}")
++
++
++def script(name, pairs, cwd=None):
++    """pairs: (command, expected output lines joined by newline)."""
++    check(name, "".join(c + "\n" for c, _ in pairs), "".join(w + "\n" for _, w in pairs if w != ""), cwd)
++
++
++script("argument order", [
++    ("SELECT", "ERR wrong number of arguments"),
++    ("SELECT 1 2", "ERR wrong number of arguments"),
++    ("select 01", "ERR not an integer"),
++    ("SELECT 9223372036854775808", "ERR not an integer"),
++    ("SELECT 9223372036854775807", "ERR invalid database"),
++    ("SELECT -0", "ERR not an integer"),
++    ("SELECT \"\"", "ERR not an integer"),
++    ("SELECT 16", "ERR invalid database"),
++    ("DBSIZE x", "ERR wrong number of arguments"),
++    ("FLUSHDB x", "ERR wrong number of arguments"),
++    ("FLUSHALL x", "ERR wrong number of arguments"),
++    ("KEYSPACE x", "ERR wrong number of arguments"),
++    ("MOVE a", "ERR wrong number of arguments"),
++    ("MOVE nope x", "ERR not an integer"),
++    ("MOVE nope 16", "ERR invalid database"),
++    ("MOVE nope 0", "ERR same database"),
++    ("MOVE nope 1", "(integer) 0"),
++    ("SWAPDB 1", "ERR wrong number of arguments"),
++    ("SWAPDB x 99", "ERR not an integer"),
++    ("SWAPDB 99 x", "ERR invalid database"),
++    ("SWAPDB 1 x", "ERR not an integer"),
++    ("SWAPDB 1 16", "ERR invalid database"),
++    ("SWAPDB 16 16", "ERR invalid database"),
++    ("SWAPDB 3 3", "OK"),
++    ("sElEcT 15", "OK"),
++    ("MOVE nope 15", "ERR same database"),
++    ("KEYSPACE", "(list) 0"),
++])
++
++script("same key, several databases", [
++    ("SET k str", "OK"),
++    ("SELECT 1", "OK"),
++    ("HSET k f v", "(integer) 1"),
++    ("EXPIRE k 5", "(integer) 1"),
++    ("SELECT 2", "OK"),
++    ("RPUSH k a b", "(integer) 2"),
++    ("GET k", "ERR wrong type"),
++    ("SELECT 0", "OK"),
++    ("GET k", '"str"'),
++    ("TTL k", "(integer) -1"),
++    ("KEYSPACE", "(list) 3\ndb0 keys=1 expires=0\ndb1 keys=1 expires=1\ndb2 keys=1 expires=0"),
++    ("TICK 5", "(integer) 5"),
++    ("KEYSPACE", "(list) 2\ndb0 keys=1 expires=0\ndb2 keys=1 expires=0"),
++    ("SELECT 1", "OK"),
++    ("DBSIZE", "(integer) 0"),
++    ("HLEN k", "(integer) 0"),
++    ("DEL k", "(integer) 0"),
++    ("SELECT 2", "OK"),
++    ("DEL k", "(integer) 1"),
++    ("KEYSPACE", "(list) 1\ndb0 keys=1 expires=0"),
++])
++
++script("move", [
++    ("SET a 1 EX 10", "OK"),
++    ("RPUSH l x y", "(integer) 2"),
++    ("SELECT 1", "OK"),
++    ("SET a other EX 3", "OK"),
++    ("SELECT 0", "OK"),
++    ("MOVE a 1", "(integer) 0"),
++    ("TICK 3", "(integer) 3"),
++    ("MOVE a 1", "(integer) 1"),  # the key in database 1 has expired
++    ("MOVE a 1", "(integer) 0"),
++    ("MOVE l 1", "(integer) 1"),
++    ("DBSIZE", "(integer) 0"),
++    ("SELECT 1", "OK"),
++    ("TTL a", "(integer) 7"),
++    ("GET a", '"1"'),
++    ("LRANGE l 0 -1", '(list) 2\n"x"\n"y"'),
++    ("TICK 7", "(integer) 10"),
++    ("MOVE a 0", "(integer) 0"),  # expired in the source
++    ("KEYSPACE", "(list) 1\ndb1 keys=1 expires=0"),
++])
++
++script("transactions span databases", [
++    ("SET a 1", "OK"),
++    ("SELECT 1", "OK"),
++    ("HSET h f v", "(integer) 1"),
++    ("SELECT 2", "OK"),
++    ("RPUSH l x", "(integer) 1"),
++    ("SET t 1 EX 4", "OK"),
++    ("BEGIN", "OK"),
++    ("SWAPDB 0 2", "OK"),
++    ("MOVE l 1", "(integer) 0"),
++    ("SELECT 0", "OK"),
++    ("MOVE l 1", "(integer) 1"),
++    ("RPUSH l y", "(integer) 1"),
++    ("BEGIN", "OK"),
++    ("FLUSHDB", "OK"),
++    ("SELECT 1", "OK"),
++    ("RPUSH l z", "(integer) 2"),
++    ("HSET h g w", "(integer) 1"),
++    ("FLUSHALL", "OK"),
++    ("SET new 1", "OK"),
++    ("KEYSPACE", "(list) 1\ndb1 keys=1 expires=0"),
++    ("ROLLBACK", "OK"),
++    ("DBSIZE", "(integer) 2"),
++    ("LRANGE l 0 -1", '(list) 1\n"x"'),
++    ("HGETALL h", '(hash) 1\n"f" "v"'),
++    ("SELECT 0", "OK"),
++    ("LRANGE l 0 -1", '(list) 1\n"y"'),
++    ("TTL t", "(integer) 4"),
++    ("COMMIT", "OK"),
++    ("KEYSPACE", "(list) 3\ndb0 keys=2 expires=1\ndb1 keys=2 expires=0\ndb2 keys=1 expires=0"),
++    ("BEGIN", "OK"),
++    ("FLUSHALL", "OK"),
++    ("SELECT 7", "OK"),
++    ("SET z 1", "OK"),
++    ("SWAPDB 7 2", "OK"),
++    ("TICK 4", "(integer) 4"),
++    ("SAVE f", "ERR in transaction"),
++    ("ROLLBACK", "OK"),
++    ("DBSIZE", "(integer) 0"),  # SELECT 7 stays in effect
++    ("KEYSPACE", "(list) 3\ndb0 keys=1 expires=0\ndb1 keys=2 expires=0\ndb2 keys=1 expires=0"),
++    ("SELECT 0", "OK"),
++    ("KEYS *", '(list) 1\n"l"'),  # t came back already expired
++    ("SELECT 2", "OK"),
++    ("GET a", '"1"'),
++    ("ROLLBACK", "ERR no transaction"),
++])
++
++script("rollback of a move onto an expired key", [
++    ("SET a old EX 2", "OK"),
++    ("SELECT 1", "OK"),
++    ("SET a new", "OK"),
++    ("TICK 2", "(integer) 2"),
++    ("BEGIN", "OK"),
++    ("MOVE a 0", "(integer) 1"),
++    ("EXISTS a", "(integer) 0"),
++    ("ROLLBACK", "OK"),
++    ("GET a", '"new"'),
++    ("SELECT 0", "OK"),
++    ("GET a", "(nil)"),
++    ("KEYSPACE", "(list) 1\ndb1 keys=1 expires=0"),
++])
++
++# snapshots: every database, across runs, selection untouched
++with tempfile.TemporaryDirectory() as tmp:
++    script("save", [
++        ("SET a 1", "OK"),
++        ("SELECT 3", "OK"),
++        ("HSET h f v \"\" \"\"", "(integer) 2"),
++        ("EXPIRE h 9", "(integer) 1"),
++        ("SET gone x EX 2", "OK"),
++        ("SELECT 15", "OK"),
++        ("RPUSH l a \"b c\" \"x\\ny\"", "(integer) 3"),
++        ("SET a fifteen", "OK"),
++        ("TICK 2", "(integer) 2"),
++        ("SAVE snap", "OK"),
++        ("SAVE nodir/snap", "ERR cannot write file"),
++        ("FLUSHALL", "OK"),
++        ("SELECT 5", "OK"),
++        ("SET extra 1", "OK"),
++        ("TICK 10", "(integer) 12"),
++        ("LOAD snap", "OK"),
++        ("TICK 0", "(integer) 2"),
++        ("DBSIZE", "(integer) 0"),
++        ("KEYSPACE", "(list) 3\ndb0 keys=1 expires=0\ndb3 keys=1 expires=1\ndb15 keys=2 expires=0"),
++    ], tmp)
++    script("load in a later run", [
++        ("SELECT 3", "OK"),
++        ("SET junk 1", "OK"),
++        ("LOAD missing", "ERR no such file"),
++        ("LOAD snap", "OK"),
++        ("KEYS *", '(list) 1\n"h"'),
++        ("TTL h", "(integer) 7"),
++        ("HGETALL h", '(hash) 2\n"" ""\n"f" "v"'),
++        ("SELECT 15", "OK"),
++        ("LRANGE l 0 -1", '(list) 3\n"a"\n"b c"\n"x\\ny"'),
++        ("GET a", '"fifteen"'),
++        ("SELECT 0", "OK"),
++        ("GET a", '"1"'),
++        ("TICK 0", "(integer) 2"),
++        ("FLUSHALL", "OK"),
++        ("SAVE empty", "OK"),
++        ("SET a 1", "OK"),
++        ("TICK 5", "(integer) 7"),
++        ("LOAD empty", "OK"),
++        ("KEYSPACE", "(list) 0"),
++        ("TICK 0", "(integer) 2"),
++    ], tmp)
++    with open(os.path.join(tmp, "garbage"), "w") as fh:
++        fh.write("STASH-SNAPSHOT 4\n0\n1\n16 1\nS 1 1 -\nab\nEND 0\n")
++    script("bad snapshot", [("SELECT 2", "OK"), ("SET a 1", "OK"), ("LOAD garbage", "ERR bad snapshot"),
++                            ("GET a", '"1"')], tmp)
++    if old:
++        run('SET a 1\nHSET h f v\nRPUSH l x y\nEXPIRE l 9\nTICK 4\nSAVE oldsnap\n', tmp, old)
++        script("snapshot of an older version", [
++            ("SELECT 4", "OK"),
++            ("SET junk 1", "OK"),
++            ("LOAD oldsnap", "OK"),
++            ("KEYSPACE", "(list) 1\ndb0 keys=3 expires=1"),
++            ("SELECT 0", "OK"),
++            ("TTL l", "(integer) 5"),
++        ], tmp)
++
++# timing: many keys, the whole-database commands inside and outside transactions
++o = []
++for d in range(4):
++    o.append(f"SELECT {d}")
++    o += [f"SET key:{i} v{i} EX {i % 50 + 1}" for i in range(100000)]
++o.append("BEGIN")
++for i in range(20000):
++    o += ["DBSIZE", f"TICK {i % 2}", "KEYSPACE"] if i % 500 == 0 else ["DBSIZE", "SWAPDB 0 1", f"MOVE key:{i} 9"]
++o += ["FLUSHDB", "FLUSHALL", "ROLLBACK", "KEYSPACE", "BEGIN", "FLUSHALL", "COMMIT", "KEYSPACE"]
++with tempfile.TemporaryDirectory() as tmp:
++    t = time.time()
++    out = run("\n".join(o) + "\n", tmp).split("\n")
++    print(f"big: {time.time() - t:.2f}s, {len(out)} lines, tail {out[-8:]}")
++
++print("ok" if not bad else f"{bad} FAILED")
++sys.exit(1 if bad else 0)
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 5cb8f9d..e162df7 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -109,13 +109,29 @@ def glob(p, t):
+ 
+ class Model:
+     def __init__(self):
+-        self.d = {}  # key -> (value, expiry or None)
++        self.dbs = [{} for _ in range(16)]  # each: key -> (value, expiry or None)
++        self.sel = 0
+         self.clock = 0
+         self.txn = []  # stack of full copies of d (simple, obviously right)
+         self.files = {}
+ 
+-    def live(self, k):
+-        e = self.d.get(k)
++    @property
++    def d(self):
++        return self.dbs[self.sel]
++
++    @d.setter
++    def d(self, v):
++        self.dbs[self.sel] = v
++
++    def dbnum(self, s):
++        if not is_int(s):
++            return "ERR not an integer"
++        if not 0 <= int(s) <= 15:
++            return "ERR invalid database"
++        return int(s)
++
++    def live(self, k, db=None):
++        e = self.dbs[self.sel if db is None else db].get(k)
+         if e is None or (e[1] is not None and e[1] <= self.clock):
+             return None
+         return e
+@@ -372,16 +388,17 @@ class Model:
+             if self.txn:
+                 return ["ERR in transaction"]
+             if cmd == "SAVE":
+-                self.files[t[1]] = ({k: v for k, v in self.d.items() if self.live(k)}, self.clock)
++                self.files[t[1]] = ([dict((k, v) for k, v in self.dbs[i].items() if self.live(k, i))
++                                     for i in range(16)], self.clock)
+                 return ["OK"]
+             if t[1] not in self.files:
+                 return ["ERR no such file"]
+-            self.d, self.clock = copy.deepcopy(self.files[t[1]])
++            self.dbs, self.clock = copy.deepcopy(self.files[t[1]])
+             return ["OK"]
+         if cmd == "BEGIN":
+             if n != 1:
+                 return A
+-            self.txn.append(dict(self.d))
++            self.txn.append([dict(x) for x in self.dbs])
+             return ["OK"]
+         if cmd in ("COMMIT", "ROLLBACK"):
+             if n != 1:
+@@ -390,8 +407,59 @@ class Model:
+                 return [f"ERR no transaction"]
+             snap = self.txn.pop()
+             if cmd == "ROLLBACK":
+-                self.d = snap
++                self.dbs = snap
++            return ["OK"]
++        if cmd == "SELECT":
++            if n != 2:
++                return A
++            db = self.dbnum(t[1])
++            if isinstance(db, str):
++                return [db]
++            self.sel = db
+             return ["OK"]
++        if cmd == "MOVE":
++            if n != 3:
++                return A
++            db = self.dbnum(t[2])
++            if isinstance(db, str):
++                return [db]
++            if db == self.sel:
++                return ["ERR same database"]
++            e = self.live(t[1])
++            if not e or self.live(t[1], db):
++                return ["(integer) 0"]
++            del self.d[t[1]]
++            self.dbs[db][t[1]] = e
++            return ["(integer) 1"]
++        if cmd == "SWAPDB":
++            if n != 3:
++                return A
++            a = self.dbnum(t[1])
++            if isinstance(a, str):
++                return [a]
++            b = self.dbnum(t[2])
++            if isinstance(b, str):
++                return [b]
++            self.dbs[a], self.dbs[b] = self.dbs[b], self.dbs[a]
++            return ["OK"]
++        if cmd in ("DBSIZE", "FLUSHDB", "FLUSHALL", "KEYSPACE"):
++            if n != 1:
++                return A
++            if cmd == "DBSIZE":
++                return [f"(integer) {sum(1 for k in self.d if self.live(k))}"]
++            if cmd == "FLUSHDB":
++                self.d = {}
++                return ["OK"]
++            if cmd == "FLUSHALL":
++                self.dbs = [{} for _ in range(16)]
++                return ["OK"]
++            out = []
++            for i in range(16):
++                ks = [k for k in self.dbs[i] if self.live(k, i)]
++                if ks:
++                    ex = sum(1 for k in ks if self.dbs[i][k][1] is not None)
++                    out.append(f"db{i} keys={len(ks)} expires={ex}")
++            return [f"(list) {len(out)}"] + out
+         return ["ERR unknown command"]
+ 
+ 
+@@ -403,6 +471,10 @@ PATS = ["*", "a*", "?", "??", "a?", "*a", "a\\*", "a\\?", "a\\\\", "a\\", "\\",
+         "[a]", "a*a", "**", "*?", "\\a", "a b", "\\é", "?*?"]
+ FILES = ["f1", "f2", "f3"]
+ FIELDS = ["f", "g", "", "é", "f g", "x\ny", 'q"q', "n", "F", "fa", "😀", "\\"]
++DBS = os.environ.get("FUZZ_DBS", "1") != "0"
++DBFRAC = float(os.environ.get("FUZZ_DBFRAC", "0.22"))
++DBNUMS = ["0", "1", "2", "0", "1", "2", "3", "15", "16", "-1", "x", "01", "+1", "", "-0", "1.0", str(MAX),
++          "99999999999999999999"]
+ HASHES = os.environ.get("FUZZ_HASHES", "1") != "0"
+ LISTS = os.environ.get("FUZZ_LISTS", "1") != "0"
+ IDX = ["0", "1", "2", "3", "5", "-1", "-2", "-3", "-7", "100", "-100", "abc", "+1", "01", "", "-0",
+@@ -433,6 +505,27 @@ def gen(rng):
+     v = lambda: tok(rng, rng.choice(VALS))
+     i = lambda: tok(rng, rng.choice(INTS))
+     r = rng.random()
++    if DBS and rng.random() < DBFRAC:
++        d = lambda: tok(rng, rng.choice(DBNUMS))
++        r = rng.random()
++        if r < 0.3:
++            return f"{cased(rng, 'SELECT')} {d()}"
++        if r < 0.5:
++            return f"{cased(rng, 'MOVE')} {k()} {d()}"
++        if r < 0.62:
++            return f"{cased(rng, 'SWAPDB')} {d()} {d()}"
++        if r < 0.74:
++            return cased(rng, "DBSIZE")
++        if r < 0.8:
++            return cased(rng, "FLUSHDB")
++        if r < 0.83:
++            return cased(rng, "FLUSHALL")
++        if r < 0.96:
++            return cased(rng, "KEYSPACE")
++        return rng.choice(["SELECT", "SELECT 1 2", "SELECT x y", "MOVE a", "MOVE a 1 2", "MOVE a x y", "SWAPDB 1",
++                           "SWAPDB 1 2 3", "SWAPDB x y z", "DBSIZE 1", "FLUSHDB 0", "FLUSHALL x", "KEYSPACE 0",
++                           "SWAPDB 99 x", "SWAPDB x 99", "SWAPDB 16 16", "MOVE nope 16", "MOVE nope x",
++                           'SELECT "1', "SELECTX 1", "SWAPDB 1 99", "SWAPDB 99 1"])
+     if LISTS and rng.random() < 0.4:
+         x = lambda: tok(rng, rng.choice(IDX))
+         r = rng.random()

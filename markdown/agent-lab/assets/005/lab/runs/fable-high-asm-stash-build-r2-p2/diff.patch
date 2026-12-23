@@ -1,0 +1,1666 @@
+ src/main.s        | 964 +++++++++++++++++++++++++++++++++++++++++++++---------
+ tests/coverage.py |   5 +
+ tests/fuzz.py     |  43 ++-
+ tests/junk.py     |   3 +-
+ tests/ref.py      |  82 ++++-
+ tests/stress.py   | 119 +++++++
+ 6 files changed, 1062 insertions(+), 154 deletions(-)
+
+diff --git a/src/main.s b/src/main.s
+index 770e790..b310a57 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -5,8 +5,8 @@
+ #   1. constants, data
+ #   2. entry point and input loop
+ #   3. tokenizer and command dispatch
+-#   4. command handlers
+-#   5. store (hash table, undo log)
++#   4. command handlers (strings, transactions, hashes, snapshots)
++#   5. store (entries, hash tables, undo log)
+ #   6. glob matching and sorting
+ #   7. integers and output
+ #   8. memory (allocator, growable vectors)
+@@ -36,15 +36,35 @@
+     .set CH_n, 110
+ 
+     # A store entry. One allocation holds the header, the key bytes and the
+-    # value bytes. Entries are never modified once linked: a change builds a
+-    # new entry and the old one is freed or handed to the undo log.
+-    # E_EXP, E_KLEN, E_VLEN and the data are also the snapshot record format.
++    # value bytes. A string entry is never modified once linked, except for
++    # its expiry: a change builds a new entry and the old one is freed or
++    # handed to the undo log.
++    #
++    # A hash entry (E_TYPE = TYPE_HASH) has a table (T_*) as its value: the
++    # buckets of a chained hash table whose members are the fields. A field
++    # is itself an entry (field name as key, value as value, no expiry), so
++    # the table, sorting and printing code is shared with the store. A hash
++    # is changed in place; store_touch saves a copy for the undo log first.
++    #
++    # E_TYPE, E_EXP, E_KLEN, E_VLEN and the data are also the snapshot record
++    # of a string; E_KLEN, E_VLEN and the data that of a field.
+     .set E_NEXT, 0              # next entry in the hash chain
+     .set E_HASH, 8              # hash of the key
+-    .set E_EXP, 16              # absolute expiry, 0 = none
+-    .set E_KLEN, 24             # key length
+-    .set E_VLEN, 32             # value length; -1 = "key was absent" (undo log only)
+-    .set E_DATA, 40             # key bytes, then value bytes
++    .set E_EPOCH, 16            # transaction epoch in which store_touch saved it
++    .set E_TYPE, 24             # TYPE_STR or TYPE_HASH
++    .set E_EXP, 32              # absolute expiry, 0 = none
++    .set E_KLEN, 40             # key length
++    .set E_VLEN, 48             # value length; -1 = "key was absent" (undo log only)
++    .set E_DATA, 56             # key bytes, then value bytes
++
++    .set TYPE_STR, 0
++    .set TYPE_HASH, 1
++
++    # A chained hash table of entries: the store itself, and every hash.
++    .set T_PTR, 0               # bucket array
++    .set T_CAP, 8               # number of buckets (power of two)
++    .set T_CNT, 16              # number of linked entries
++    .set T_SIZE, 24
+ 
+     # A growable vector: pointer, used bytes, capacity in bytes.
+     .set V_PTR, 0
+@@ -69,6 +89,8 @@ s_int:      .ascii "(integer) "
+     .set s_int_len, . - s_int
+ s_list:     .ascii "(list) "
+     .set s_list_len, . - s_list
++s_hash:     .ascii "(hash) "
++    .set s_hash_len, . - s_hash
+ e_syntax:   .ascii "ERR syntax error\n"
+     .set e_syntax_len, . - e_syntax
+ e_unknown:  .ascii "ERR unknown command\n"
+@@ -91,8 +113,10 @@ e_badsnap:  .ascii "ERR bad snapshot\n"
+     .set e_badsnap_len, . - e_badsnap
+ e_write:    .ascii "ERR cannot write file\n"
+     .set e_write_len, . - e_write
++e_type:     .ascii "ERR wrong type\n"
++    .set e_type_len, . - e_type
+ 
+-snap_magic: .byte 0x89, 'S', 'T', 'A', 'S', 'H', 0x01, 0x0a
++snap_magic: .byte 0x89, 'S', 'T', 'A', 'S', 'H', 0x02, 0x0a
+ 
+ n_set:      .ascii "SET"
+ n_get:      .ascii "GET"
+@@ -108,6 +132,12 @@ n_commit:   .ascii "COMMIT"
+ n_rollback: .ascii "ROLLBACK"
+ n_save:     .ascii "SAVE"
+ n_load:     .ascii "LOAD"
++n_hset:     .ascii "HSET"
++n_hget:     .ascii "HGET"
++n_hdel:     .ascii "HDEL"
++n_hlen:     .ascii "HLEN"
++n_hgetall:  .ascii "HGETALL"
++n_hincr:    .ascii "HINCR"
+ n_ex:       .ascii "EX"
+ 
+     .balign 8
+@@ -126,6 +156,12 @@ cmdtab:                         # name, name length, handler
+     .quad n_rollback, 8, cmd_rollback
+     .quad n_save, 4, cmd_save
+     .quad n_load, 4, cmd_load
++    .quad n_hset, 4, cmd_hset
++    .quad n_hget, 4, cmd_hget
++    .quad n_hdel, 4, cmd_hdel
++    .quad n_hlen, 4, cmd_hlen
++    .quad n_hgetall, 7, cmd_hgetall
++    .quad n_hincr, 5, cmd_hincr
+     .quad 0
+ 
+ # ---------------------------------------------------------------------------
+@@ -137,14 +173,13 @@ freelists:  .skip 64*8          # one free list per power-of-two size class
+ arena_ptr:  .skip 8
+ arena_end:  .skip 8
+ clock:      .skip 8             # the logical clock
+-htab:       .skip 8             # bucket array
+-hcap:       .skip 8             # number of buckets (power of two)
+-hcount:     .skip 8             # number of linked entries
++htab:       .skip T_SIZE        # the store: a table of string and hash entries
++epoch:      .skip 8             # bumped by every BEGIN, COMMIT and ROLLBACK
+ inv:        .skip 24            # input buffer
+ tokv:       .skip 24            # tokens of the current line: (ptr, len) pairs
+ ulog:       .skip 24            # undo log: entry pointers
+ marks:      .skip 24            # one undo-log length per open transaction
+-klist:      .skip 24            # KEYS result: entry pointers
++klist:      .skip 24            # KEYS or HGETALL result: entry pointers
+ snap:       .skip 24            # snapshot being written or read
+ numbuf:     .skip 32
+ 
+@@ -459,6 +494,7 @@ ieq:
+     REPLYFN err_nofile, e_nofile
+     REPLYFN err_badsnap, e_badsnap
+     REPLYFN err_write, e_write
++    REPLYFN err_type, e_type
+ 
+ # ---------------------------------------------------------------------------
+ # Command handlers: rbp = tokens (16 bytes each: ptr, len), r12 = token count.
+@@ -535,6 +571,8 @@ cmd_get:
+     call store_find
+     test %rax, %rax
+     jz reply_nil
++    cmpq $TYPE_HASH, E_TYPE(%rax)
++    je err_type
+     mov E_KLEN(%rax), %rcx
+     lea E_DATA(%rax,%rcx), %rsi
+     mov E_VLEN(%rax), %rdx
+@@ -612,6 +650,8 @@ cmd_incr:
+     xor %edx, %edx              # current value
+     test %rbx, %rbx
+     jz 3f
++    cmpq $TYPE_HASH, E_TYPE(%rbx)
++    je err_type
+     mov E_EXP(%rbx), %r14
+     mov E_KLEN(%rbx), %rcx
+     lea E_DATA(%rbx,%rcx), %rdi
+@@ -651,15 +691,9 @@ cmd_expire:
+     test %rax, %rax
+     jz 1f
+     mov %rax, %rbx
+-    lea E_DATA(%rbx), %rdi
+-    mov E_KLEN(%rbx), %rsi
+-    lea (%rdi,%rsi), %rdx
+-    mov E_VLEN(%rbx), %rcx
+-    mov %r13, %r8
+-    call entry_new
+-    mov %rbx, %rdi
+-    mov %rax, %rsi
+-    call store_replace
++    mov %rax, %rdi
++    call store_touch
++    mov %r13, E_EXP(%rbx)
+     mov $1, %edi
+     jmp out_int_line
+ 1:
+@@ -709,9 +743,9 @@ cmd_keys:
+     movq $0, V_LEN(%rbx)
+     xor %r13d, %r13d            # bucket
+ 1:
+-    cmp hcap(%rip), %r13
++    cmp htab+T_CAP(%rip), %r13
+     jae 5f
+-    mov htab(%rip), %rax
++    mov htab+T_PTR(%rip), %rax
+     mov (%rax,%r13,8), %r14
+ 2:
+     test %r14, %r14
+@@ -769,6 +803,7 @@ cmd_begin:
+     lea marks(%rip), %rdi
+     mov ulog+V_LEN(%rip), %rsi
+     call vec_push
++    incq epoch(%rip)
+     jmp reply_ok
+ 
+ cmd_commit:
+@@ -777,6 +812,7 @@ cmd_commit:
+     mov marks+V_LEN(%rip), %rax
+     test %rax, %rax
+     jz err_notx
++    incq epoch(%rip)
+     sub $8, %rax
+     mov %rax, marks+V_LEN(%rip)
+     jnz reply_ok                # still inside a transaction: keep the log
+@@ -789,7 +825,7 @@ cmd_commit:
+     mov %rax, V_LEN(%rbx)
+     mov V_PTR(%rbx), %rcx
+     mov (%rcx,%rax), %rdi
+-    call free
++    call entry_free
+     jmp 1b
+ 
+ cmd_rollback:
+@@ -798,6 +834,7 @@ cmd_rollback:
+     mov marks+V_LEN(%rip), %rax
+     test %rax, %rax
+     jz err_notx
++    incq epoch(%rip)
+     sub $8, %rax
+     mov %rax, marks+V_LEN(%rip)
+     mov marks+V_PTR(%rip), %rcx
+@@ -820,7 +857,7 @@ cmd_rollback:
+     mov %rax, %rdi
+     call store_unlink
+     mov %r15, %rdi
+-    call free
++    call entry_free
+ 2:
+     mov %r14, %rdi
+     cmpq $0, E_VLEN(%r14)
+@@ -831,6 +868,334 @@ cmd_rollback:
+     call free                   # the key did not exist
+     jmp 1b
+ 
++# ---------------------------------------------------------------------------
++# Hash commands. The key is token 1. A hash is changed in place, after
++# store_touch (or hash_create) has made sure the undo log can put it back.
++
++# hash_create(rdi = key, rsi = key length) -> rax = a new, empty hash entry,
++# linked into the store. The caller must give it a field before returning.
++hash_create:
++    push %rbx
++    sub $T_SIZE, %rsp
++    mov %rsp, %rdx              # placeholder bytes for the table
++    mov $T_SIZE, %ecx
++    xor %r8d, %r8d              # no expiry
++    call entry_new
++    mov %rax, %rbx
++    movq $TYPE_HASH, E_TYPE(%rbx)
++    mov epoch(%rip), %rax       # store_replace logs the key as absent, so
++    mov %rax, E_EPOCH(%rbx)     # there is nothing more to save in this epoch
++    mov E_KLEN(%rbx), %rax
++    lea E_DATA(%rbx,%rax), %rdi
++    mov $8, %esi
++    call tab_init
++    xor %edi, %edi
++    mov %rbx, %rsi
++    call store_replace
++    mov %rbx, %rax
++    add $T_SIZE, %rsp
++    pop %rbx
++    ret
++
++# hash_put(rdi = field table, rsi = field, rdx = field length, rcx = value,
++#          r8 = value length) -> rax = 1 if the field is new, 0 if replaced
++hash_put:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    push %rax                   # scratch slot
++    mov %rdi, %rbx
++    mov %rsi, %r12
++    mov %rdx, %r13
++    mov %rcx, %r14
++    mov %r8, %r15
++    call tab_find
++    mov $1, %ebp
++    test %rax, %rax
++    jz 1f
++    xor %ebp, %ebp
++    mov %rax, (%rsp)
++    mov %rbx, %rdi
++    mov %rax, %rsi
++    call tab_unlink
++    mov (%rsp), %rdi
++    call free
++1:
++    mov %r12, %rdi
++    mov %r13, %rsi
++    mov %r14, %rdx
++    mov %r15, %rcx
++    xor %r8d, %r8d
++    call entry_new
++    mov %rbx, %rdi
++    mov %rax, %rsi
++    call tab_link
++    mov %rbp, %rax
++    pop %rcx
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++cmd_hset:
++    cmp $4, %r12
++    jb err_args
++    test $1, %r12
++    jnz err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    mov %rax, %rbx
++    test %rax, %rax
++    jnz 1f
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call hash_create
++    mov %rax, %rbx
++    jmp 2f
++1:
++    cmpq $TYPE_HASH, E_TYPE(%rbx)
++    jne err_type
++    mov %rbx, %rdi
++    call store_touch
++2:
++    mov E_KLEN(%rbx), %rax
++    lea E_DATA(%rbx,%rax), %rbx # the field table
++    xor %r13d, %r13d            # new fields
++    mov $2, %r14d               # token index
++3:
++    cmp %r12, %r14
++    jae 4f
++    mov %r14, %rax
++    shl $4, %rax
++    mov %rbx, %rdi
++    mov (%rbp,%rax), %rsi
++    mov 8(%rbp,%rax), %rdx
++    mov 16(%rbp,%rax), %rcx
++    mov 24(%rbp,%rax), %r8
++    call hash_put
++    add %rax, %r13
++    add $2, %r14
++    jmp 3b
++4:
++    mov %r13, %rdi
++    jmp out_int_line
++
++cmd_hget:
++    cmp $3, %r12
++    jne err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    test %rax, %rax
++    jz reply_nil
++    cmpq $TYPE_HASH, E_TYPE(%rax)
++    jne err_type
++    mov E_KLEN(%rax), %rcx
++    lea E_DATA(%rax,%rcx), %rdi
++    mov 32(%rbp), %rsi
++    mov 40(%rbp), %rdx
++    call tab_find
++    test %rax, %rax
++    jz reply_nil
++    mov E_KLEN(%rax), %rcx
++    lea E_DATA(%rax,%rcx), %rsi
++    mov E_VLEN(%rax), %rdx
++    jmp out_quoted_line
++
++cmd_hdel:
++    cmp $3, %r12
++    jb err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    xor %r13d, %r13d            # removed
++    test %rax, %rax
++    jz 4f
++    cmpq $TYPE_HASH, E_TYPE(%rax)
++    jne err_type
++    mov %rax, %rbx
++    mov E_KLEN(%rbx), %rax
++    lea E_DATA(%rbx,%rax), %r15 # the field table
++    mov $2, %r14d               # token index
++1:
++    cmp %r12, %r14
++    jae 3f
++    mov %r14, %rax
++    shl $4, %rax
++    mov %r15, %rdi
++    mov (%rbp,%rax), %rsi
++    mov 8(%rbp,%rax), %rdx
++    call tab_find
++    test %rax, %rax
++    jz 2f
++    push %rax
++    mov %rbx, %rdi
++    call store_touch
++    mov %r15, %rdi
++    mov (%rsp), %rsi
++    call tab_unlink
++    pop %rdi
++    call free
++    inc %r13
++2:
++    inc %r14
++    jmp 1b
++3:
++    cmpq $0, T_CNT(%r15)
++    jne 4f
++    mov %rbx, %rdi              # the last field went: so does the key. Its
++    call store_unlink           # old state is already in the undo log.
++    mov %rbx, %rdi
++    call entry_free
++4:
++    mov %r13, %rdi
++    jmp out_int_line
++
++cmd_hlen:
++    cmp $2, %r12
++    jne err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    xor %edi, %edi
++    test %rax, %rax
++    jz 1f
++    cmpq $TYPE_HASH, E_TYPE(%rax)
++    jne err_type
++    mov E_KLEN(%rax), %rcx
++    mov E_DATA+T_CNT(%rax,%rcx), %rdi
++1:
++    jmp out_int_line
++
++cmd_hgetall:
++    cmp $2, %r12
++    jne err_args
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    lea klist(%rip), %rbx
++    movq $0, V_LEN(%rbx)
++    test %rax, %rax
++    jz 5f
++    cmpq $TYPE_HASH, E_TYPE(%rax)
++    jne err_type
++    mov E_KLEN(%rax), %rcx
++    lea E_DATA(%rax,%rcx), %r15 # the field table
++    xor %r13d, %r13d            # bucket
++1:
++    cmp T_CAP(%r15), %r13
++    jae 4f
++    mov T_PTR(%r15), %rax
++    mov (%rax,%r13,8), %r14
++2:
++    test %r14, %r14
++    jz 3f
++    mov %rbx, %rdi
++    mov %r14, %rsi
++    call vec_push
++    mov E_NEXT(%r14), %r14
++    jmp 2b
++3:
++    inc %r13
++    jmp 1b
++4:
++    mov V_PTR(%rbx), %rdi
++    mov V_LEN(%rbx), %rsi
++    shr $3, %rsi
++    call sort_entries
++5:
++    lea s_hash(%rip), %rsi
++    mov $s_hash_len, %edx
++    call out_bytes
++    mov V_LEN(%rbx), %rdi
++    shr $3, %rdi
++    call out_num_line
++    xor %r13d, %r13d
++6:
++    cmp V_LEN(%rbx), %r13
++    jae 7f
++    mov V_PTR(%rbx), %rax
++    mov (%rax,%r13), %r14
++    lea E_DATA(%r14), %rsi
++    mov E_KLEN(%r14), %rdx
++    call out_quoted
++    mov $CH_SP, %edi
++    call out_byte
++    mov E_KLEN(%r14), %rax
++    lea E_DATA(%r14,%rax), %rsi
++    mov E_VLEN(%r14), %rdx
++    call out_quoted_line
++    add $8, %r13
++    jmp 6b
++7:
++    ret
++
++cmd_hincr:
++    cmp $4, %r12
++    jne err_args
++    mov 48(%rbp), %rdi
++    mov 56(%rbp), %rsi
++    call parse_int
++    test %eax, %eax
++    jz err_notint
++    mov %rdx, %r13              # delta
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call store_find
++    mov %rax, %rbx
++    xor %edx, %edx              # current value
++    test %rbx, %rbx
++    jz 1f
++    cmpq $TYPE_HASH, E_TYPE(%rbx)
++    jne err_type
++    mov E_KLEN(%rbx), %rax
++    lea E_DATA(%rbx,%rax), %rdi
++    mov 32(%rbp), %rsi
++    mov 40(%rbp), %rdx
++    call tab_find
++    xor %edx, %edx
++    test %rax, %rax
++    jz 1f
++    mov E_KLEN(%rax), %rcx
++    lea E_DATA(%rax,%rcx), %rdi
++    mov E_VLEN(%rax), %rsi
++    call parse_int
++    test %eax, %eax
++    jz err_notint
++1:
++    add %r13, %rdx
++    jo err_overflow
++    mov %rdx, %r15              # the result
++    test %rbx, %rbx
++    jnz 2f
++    mov 16(%rbp), %rdi
++    mov 24(%rbp), %rsi
++    call hash_create
++    mov %rax, %rbx
++    jmp 3f
++2:
++    mov %rbx, %rdi
++    call store_touch
++3:
++    mov %r15, %rdi
++    call fmt_int
++    mov %rsi, %rcx
++    mov %rdx, %r8
++    mov E_KLEN(%rbx), %rax
++    lea E_DATA(%rbx,%rax), %rdi
++    mov 32(%rbp), %rsi
++    mov 40(%rbp), %rdx
++    call hash_put
++    mov %r15, %rdi
++    jmp out_int_line
++
+ # cstr_path(rdi = text, rsi = length): NUL-terminate the token in place.
+ # rax = the path, or 0 if the text itself contains a NUL byte.
+ cstr_path:
+@@ -847,8 +1212,11 @@ cstr_path:
+     xor %eax, %eax
+     ret
+ 
+-# Snapshot file: 8 bytes magic, clock, entry count, then per entry
+-# expiry, key length, value length (8 bytes each), key bytes, value bytes.
++# Snapshot file: 8 bytes magic, clock, record count, then per key a record:
++#   type, expiry, key length, N (8 bytes each), key bytes, then
++#   for a string: N value bytes;
++#   for a hash: N fields, each field length, value length (8 bytes each),
++#               field bytes, value bytes.
+ cmd_save:
+     cmp $2, %r12
+     jne err_args
+@@ -871,9 +1239,9 @@ cmd_save:
+     xor %r15d, %r15d            # entries written
+     xor %r13d, %r13d            # bucket
+ 1:
+-    cmp hcap(%rip), %r13
++    cmp htab+T_CAP(%rip), %r13
+     jae 5f
+-    mov htab(%rip), %rax
++    mov htab+T_PTR(%rip), %rax
+     mov (%rax,%r13,8), %r14
+ 2:
+     test %r14, %r14
+@@ -884,13 +1252,26 @@ cmd_save:
+     cmp clock(%rip), %rax
+     jle .Lsave_next             # expired
+ 3:
++    inc %r15
+     mov %rbx, %rdi
+-    lea E_EXP(%r14), %rsi
++    lea E_TYPE(%r14), %rsi
+     mov E_KLEN(%r14), %rdx
+-    add E_VLEN(%r14), %rdx
+-    add $24, %rdx
++    add $32, %rdx
++    cmpq $TYPE_HASH, E_TYPE(%r14)
++    je .Lsave_hash
++    add E_VLEN(%r14), %rdx      # a string: header, key and value in one piece
+     call vec_append
+-    inc %r15
++    jmp .Lsave_next
++.Lsave_hash:
++    call vec_append             # header and key
++    mov E_KLEN(%r14), %rcx
++    lea E_DATA(%r14,%rcx), %rdi # the field table
++    mov V_PTR(%rbx), %rax
++    add V_LEN(%rbx), %rax
++    sub %rcx, %rax              # just past the header in the snapshot
++    mov T_CNT(%rdi), %rdx
++    mov %rdx, -8(%rax)          # N = number of fields
++    call save_fields
+ .Lsave_next:
+     mov E_NEXT(%r14), %r14
+     jmp 2b
+@@ -943,6 +1324,109 @@ cmd_save:
+     js err_write
+     jmp reply_ok
+ 
++# save_fields(rdi = field table): append every field to the snapshot.
++save_fields:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    lea snap(%rip), %rbx
++    mov %rdi, %r12
++    xor %r13d, %r13d            # bucket
++1:
++    cmp T_CAP(%r12), %r13
++    jae 4f
++    mov T_PTR(%r12), %rax
++    mov (%rax,%r13,8), %r14
++2:
++    test %r14, %r14
++    jz 3f
++    mov %rbx, %rdi
++    lea E_KLEN(%r14), %rsi
++    mov E_KLEN(%r14), %rdx
++    add E_VLEN(%r14), %rdx
++    add $16, %rdx
++    call vec_append
++    mov E_NEXT(%r14), %r14
++    jmp 2b
++3:
++    inc %r13
++    jmp 1b
++4:
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# snap_check(rdi = data, rsi = length) -> eax = 1 if it is a whole, well-formed
++# snapshot, else 0.
++snap_check:
++    cmp $24, %rsi
++    jb .Lsc_bad
++    mov snap_magic(%rip), %rax
++    cmp %rax, (%rdi)
++    jne .Lsc_bad
++    cmpq $0, 8(%rdi)            # clock
++    jl .Lsc_bad
++    mov 16(%rdi), %rdx          # records left
++    add $24, %rdi
++    sub $24, %rsi               # bytes left
++.Lsc_rec:
++    test %rdx, %rdx
++    jz .Lsc_end
++    cmp $32, %rsi
++    jb .Lsc_bad
++    sub $32, %rsi
++    mov (%rdi), %r8             # type
++    cmp $TYPE_HASH, %r8
++    ja .Lsc_bad
++    cmpq $0, 8(%rdi)            # expiry
++    jl .Lsc_bad
++    mov 16(%rdi), %rax          # key length
++    cmp %rsi, %rax
++    ja .Lsc_bad
++    sub %rax, %rsi
++    mov 24(%rdi), %rcx          # value length or field count
++    lea 32(%rdi,%rax), %rdi
++    test %r8, %r8
++    jnz .Lsc_hash
++    cmp %rsi, %rcx
++    ja .Lsc_bad
++    sub %rcx, %rsi
++    add %rcx, %rdi
++    jmp .Lsc_next
++.Lsc_hash:
++    test %rcx, %rcx
++    jz .Lsc_bad                 # a hash has at least one field
++.Lsc_field:
++    cmp $16, %rsi
++    jb .Lsc_bad
++    sub $16, %rsi
++    mov (%rdi), %rax            # field length
++    cmp %rsi, %rax
++    ja .Lsc_bad
++    sub %rax, %rsi
++    mov 8(%rdi), %r9            # value length
++    cmp %rsi, %r9
++    ja .Lsc_bad
++    sub %r9, %rsi
++    lea 16(%rdi,%rax), %rdi
++    add %r9, %rdi
++    dec %rcx
++    jnz .Lsc_field
++.Lsc_next:
++    dec %rdx
++    jmp .Lsc_rec
++.Lsc_end:
++    test %rsi, %rsi
++    jnz .Lsc_bad
++    mov $1, %eax
++    ret
++.Lsc_bad:
++    xor %eax, %eax
++    ret
++
+ cmd_load:
+     cmp $2, %r12
+     jne err_args
+@@ -994,50 +1478,18 @@ cmd_load:
+     syscall
+ 
+     # Check the whole file before touching the store.
+-    mov V_PTR(%rbx), %rsi
+-    mov V_LEN(%rbx), %rcx       # bytes left
+-    cmp $24, %rcx
+-    jb err_badsnap
+-    mov snap_magic(%rip), %rax
+-    cmp %rax, (%rsi)
+-    jne err_badsnap
+-    mov 8(%rsi), %rax           # clock
+-    test %rax, %rax
+-    js err_badsnap
+-    mov 16(%rsi), %rdx          # entry count
+-    add $24, %rsi
+-    sub $24, %rcx
+-5:
+-    test %rdx, %rdx
+-    jz 6f
+-    cmp $24, %rcx
+-    jb err_badsnap
+-    sub $24, %rcx
+-    mov (%rsi), %rax            # expiry
+-    test %rax, %rax
+-    js err_badsnap
+-    mov 8(%rsi), %r8            # key length
+-    cmp %rcx, %r8
+-    ja err_badsnap
+-    sub %r8, %rcx
+-    mov 16(%rsi), %rax          # value length
+-    cmp %rcx, %rax
+-    ja err_badsnap
+-    sub %rax, %rcx
+-    lea 24(%rsi,%r8), %rsi
+-    add %rax, %rsi
+-    dec %rdx
+-    jmp 5b
+-6:
+-    test %rcx, %rcx
+-    jnz err_badsnap
++    mov V_PTR(%rbx), %rdi
++    mov V_LEN(%rbx), %rsi
++    call snap_check
++    test %eax, %eax
++    jz err_badsnap
+ 
+     # Drop the current store.
+     xor %r13d, %r13d
+ 7:
+-    cmp hcap(%rip), %r13
++    cmp htab+T_CAP(%rip), %r13
+     jae 10f
+-    mov htab(%rip), %rax
++    mov htab+T_PTR(%rip), %rax
+     lea (%rax,%r13,8), %rax
+     mov (%rax), %rdi
+     movq $0, (%rax)
+@@ -1045,26 +1497,27 @@ cmd_load:
+     test %rdi, %rdi
+     jz 9f
+     mov E_NEXT(%rdi), %r14
+-    call free
++    call entry_free
+     mov %r14, %rdi
+     jmp 8b
+ 9:
+     inc %r13
+     jmp 7b
+ 10:
+-    movq $0, hcount(%rip)
++    movq $0, htab+T_CNT(%rip)
+ 
+-    # Build the new one.
+-    mov V_PTR(%rbx), %r13
++    # Build the new one. The tokens are not needed any more, so rbp and r12
++    # are free (process_line restores them).
++    mov V_PTR(%rbx), %r13       # read position
+     mov 8(%r13), %rax
+     mov %rax, clock(%rip)
+-    mov 16(%r13), %r14          # entries left
++    mov 16(%r13), %r14          # records left
+     add $24, %r13
+ 11:
+     test %r14, %r14
+     jz reply_ok
+-    lea 24(%r13), %rdi
+-    mov 8(%r13), %rsi
++    lea 32(%r13), %rdi
++    mov 16(%r13), %rsi
+     call store_find
+     test %rax, %rax
+     jz 12f
+@@ -1072,19 +1525,54 @@ cmd_load:
+     mov %rax, %rdi
+     call store_unlink
+     mov %r15, %rdi
+-    call free
++    call entry_free
+ 12:
+-    lea 24(%r13), %rdi
+-    mov 8(%r13), %rsi
++    cmpq $TYPE_HASH, (%r13)
++    je 13f
++    lea 32(%r13), %rdi
++    mov 16(%r13), %rsi
+     lea (%rdi,%rsi), %rdx
+-    mov 16(%r13), %rcx
+-    mov (%r13), %r8
++    mov 24(%r13), %rcx
++    mov 8(%r13), %r8
+     call entry_new
+     mov %rax, %rdi
+     call store_link
+-    mov 8(%r13), %rax
+-    add 16(%r13), %rax
+-    lea 24(%r13,%rax), %r13
++    mov 16(%r13), %rax
++    add 24(%r13), %rax
++    lea 32(%r13,%rax), %r13
++    dec %r14
++    jmp 11b
++13:
++    lea 32(%r13), %rdi
++    mov 16(%r13), %rsi
++    mov %r13, %rdx              # placeholder bytes for the table
++    mov $T_SIZE, %ecx
++    mov 8(%r13), %r8
++    call entry_new
++    mov %rax, %r15
++    movq $TYPE_HASH, E_TYPE(%r15)
++    mov E_KLEN(%r15), %rax
++    lea E_DATA(%r15,%rax), %rbp # the field table
++    mov %rbp, %rdi
++    mov $8, %esi
++    call tab_init
++    mov 24(%r13), %r12          # fields left
++    mov 16(%r13), %rax
++    lea 32(%r13,%rax), %r13
++14:
++    mov %rbp, %rdi
++    lea 16(%r13), %rsi
++    mov (%r13), %rdx
++    lea (%rsi,%rdx), %rcx
++    mov 8(%r13), %r8
++    call hash_put               # a repeated field: the later one wins
++    mov (%r13), %rax
++    add 8(%r13), %rax
++    lea 16(%r13,%rax), %r13
++    dec %r12
++    jnz 14b
++    mov %r15, %rdi
++    call store_link
+     dec %r14
+     jmp 11b
+ 
+@@ -1092,16 +1580,9 @@ cmd_load:
+ # Store
+ 
+ store_init:
+-    mov $1024, %eax
+-    mov %rax, hcap(%rip)
+-    mov $8192, %edi
+-    call malloc
+-    mov %rax, htab(%rip)
+-    mov %rax, %rdi
+-    mov $1024, %ecx
+-    xor %eax, %eax
+-    rep stosq
+-    ret
++    lea htab(%rip), %rdi
++    mov $1024, %esi
++    jmp tab_init
+ 
+ # hash(rdi = ptr, rsi = len) -> rax (FNV-1a, folded)
+ hash:
+@@ -1123,7 +1604,7 @@ hash:
+     ret
+ 
+ # entry_new(rdi = key, rsi = key length, rdx = value, rcx = value length or -1,
+-#           r8 = expiry) -> rax = new unlinked entry
++#           r8 = expiry) -> rax = new unlinked string entry
+ entry_new:
+     push %rbx
+     push %rbp
+@@ -1144,6 +1625,8 @@ entry_new:
+     call malloc
+     mov %rax, %rbx
+     movq $0, E_NEXT(%rbx)
++    movq $0, E_EPOCH(%rbx)
++    movq $TYPE_STR, E_TYPE(%rbx)
+     mov %rbp, E_EXP(%rbx)
+     mov %r13, E_KLEN(%rbx)
+     mov %r15, E_VLEN(%rbx)
+@@ -1170,19 +1653,142 @@ entry_new:
+     pop %rbx
+     ret
+ 
+-# store_find(rdi = key, rsi = key length) -> rax = the key's entry, or 0.
+-# An entry whose expiry has passed is removed here and reported as missing.
+-store_find:
++# entry_free(rdi = unlinked entry or 0): free it, and its fields if it is a hash.
++entry_free:
++    test %rdi, %rdi
++    jz 9f
++    cmpq $TYPE_HASH, E_TYPE(%rdi)
++    jne free
+     push %rbx
+     push %r12
+     push %r13
+-    mov %rdi, %r12
+-    mov %rsi, %r13
++    push %r14
++    mov %rdi, %rbx
++    mov E_KLEN(%rbx), %rax
++    lea E_DATA(%rbx,%rax), %r12 # the field table
++    xor %r13d, %r13d            # bucket
++1:
++    cmp T_CAP(%r12), %r13
++    jae 4f
++    mov T_PTR(%r12), %rax
++    mov (%rax,%r13,8), %rdi
++2:
++    test %rdi, %rdi
++    jz 3f
++    mov E_NEXT(%rdi), %r14
++    call free
++    mov %r14, %rdi
++    jmp 2b
++3:
++    inc %r13
++    jmp 1b
++4:
++    mov T_PTR(%r12), %rdi
++    call free
++    mov %rbx, %rdi
++    call free
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++9:
++    ret
++
++# entry_clone(rdi = entry) -> rax = an unlinked copy; a hash gets its own
++# copy of every field.
++entry_clone:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov %rdi, %r12              # the original
++    lea E_DATA(%r12), %rdi
++    mov E_KLEN(%r12), %rsi
++    lea (%rdi,%rsi), %rdx
++    mov E_VLEN(%r12), %rcx
++    mov E_EXP(%r12), %r8
++    call entry_new
++    mov %rax, %rbx
++    mov E_EPOCH(%r12), %rax
++    mov %rax, E_EPOCH(%rbx)
++    mov E_TYPE(%r12), %rax
++    mov %rax, E_TYPE(%rbx)
++    cmp $TYPE_HASH, %rax
++    jne 9f
++    mov E_KLEN(%r12), %rax
++    lea E_DATA(%r12,%rax), %r12 # the original's field table
++    lea E_DATA(%rbx,%rax), %r13 # the copy's
++    mov %r13, %rdi
++    mov T_CAP(%r12), %rsi
++    call tab_init
++    xor %r14d, %r14d            # bucket
++1:
++    cmp T_CAP(%r12), %r14
++    jae 9f
++    mov T_PTR(%r12), %rax
++    mov (%rax,%r14,8), %r15
++2:
++    test %r15, %r15
++    jz 3f
++    lea E_DATA(%r15), %rdi
++    mov E_KLEN(%r15), %rsi
++    lea (%rdi,%rsi), %rdx
++    mov E_VLEN(%r15), %rcx
++    xor %r8d, %r8d
++    call entry_new
++    mov %r13, %rdi
++    mov %rax, %rsi
++    call tab_link
++    mov E_NEXT(%r15), %r15
++    jmp 2b
++3:
++    inc %r14
++    jmp 1b
++9:
++    mov %rbx, %rax
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# tab_init(rdi = table, rsi = number of buckets, a power of two)
++tab_init:
++    push %rbx
++    push %r12
++    mov %rdi, %rbx
++    mov %rsi, %r12
++    lea (,%rsi,8), %rdi
++    call malloc
++    mov %rax, T_PTR(%rbx)
++    mov %r12, T_CAP(%rbx)
++    movq $0, T_CNT(%rbx)
++    mov %rax, %rdi
++    mov %r12, %rcx
++    xor %eax, %eax
++    rep stosq
++    pop %r12
++    pop %rbx
++    ret
++
++# tab_find(rdi = table, rsi = key, rdx = key length) -> rax = entry or 0
++tab_find:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    mov %rdi, %r14
++    mov %rsi, %r12
++    mov %rdx, %r13
++    mov %rsi, %rdi
++    mov %rdx, %rsi
+     call hash
+-    mov hcap(%rip), %rcx
++    mov T_CAP(%r14), %rcx
+     dec %rcx
+     and %rax, %rcx
+-    mov htab(%rip), %rdx
++    mov T_PTR(%r14), %rdx
+     mov (%rdx,%rcx,8), %rbx
+ 1:
+     test %rbx, %rbx
+@@ -1196,75 +1802,68 @@ store_find:
+     mov %r13, %rcx
+     cmp %eax, %eax              # set ZF in case the length is 0
+     repe cmpsb
+-    je 3f
++    je 9f
+ 2:
+     mov E_NEXT(%rbx), %rbx
+     jmp 1b
+-3:
+-    mov E_EXP(%rbx), %rax
+-    test %rax, %rax
+-    jz 9f
+-    cmp clock(%rip), %rax
+-    jg 9f
+-    mov %rbx, %rdi
+-    call store_unlink
+-    mov %rbx, %rdi
+-    call free
+-    xor %ebx, %ebx
+ 9:
+     mov %rbx, %rax
++    pop %r14
+     pop %r13
+     pop %r12
+     pop %rbx
+     ret
+ 
+-# store_unlink(rdi = linked entry): take it out of the table (not freed).
+-store_unlink:
+-    mov E_HASH(%rdi), %rax
+-    mov hcap(%rip), %rcx
++# tab_unlink(rdi = table, rsi = linked entry): take it out (not freed).
++tab_unlink:
++    mov E_HASH(%rsi), %rax
++    mov T_CAP(%rdi), %rcx
+     dec %rcx
+     and %rax, %rcx
+-    mov htab(%rip), %rdx
++    mov T_PTR(%rdi), %rdx
+     lea (%rdx,%rcx,8), %rdx     # address of the link to patch
+ 1:
+     mov (%rdx), %rax
+     test %rax, %rax
+     jz 9f
+-    cmp %rdi, %rax
++    cmp %rsi, %rax
+     je 2f
+     mov %rax, %rdx              # E_NEXT is at offset 0
+     jmp 1b
+ 2:
+-    mov E_NEXT(%rdi), %rax
++    mov E_NEXT(%rsi), %rax
+     mov %rax, (%rdx)
+-    decq hcount(%rip)
++    decq T_CNT(%rdi)
+ 9:
+     ret
+ 
+-# store_link(rdi = entry): put it in the table, growing the table if crowded.
+-store_link:
+-    mov E_HASH(%rdi), %rax
+-    mov hcap(%rip), %rcx
++# tab_link(rdi = table, rsi = entry): put it in, growing the table if crowded.
++tab_link:
++    mov E_HASH(%rsi), %rax
++    mov T_CAP(%rdi), %rcx
+     dec %rcx
+     and %rax, %rcx
+-    mov htab(%rip), %rdx
++    mov T_PTR(%rdi), %rdx
+     mov (%rdx,%rcx,8), %rax
+-    mov %rax, E_NEXT(%rdi)
+-    mov %rdi, (%rdx,%rcx,8)
+-    mov hcount(%rip), %rax
++    mov %rax, E_NEXT(%rsi)
++    mov %rsi, (%rdx,%rcx,8)
++    mov T_CNT(%rdi), %rax
+     inc %rax
+-    mov %rax, hcount(%rip)
+-    cmp hcap(%rip), %rax
+-    ja store_grow
++    mov %rax, T_CNT(%rdi)
++    cmp T_CAP(%rdi), %rax
++    ja tab_grow
+     ret
+ 
+-store_grow:
++# tab_grow(rdi = table): double the number of buckets.
++tab_grow:
+     push %rbx
+     push %r12
+     push %r13
+     push %r14
+-    mov htab(%rip), %r12        # old buckets
+-    mov hcap(%rip), %r13        # old bucket count
++    push %r15
++    mov %rdi, %r15
++    mov T_PTR(%r15), %r12       # old buckets
++    mov T_CAP(%r15), %r13       # old bucket count
+     lea (,%r13,2), %rbx
+     lea (,%rbx,8), %rdi
+     call malloc
+@@ -1273,8 +1872,8 @@ store_grow:
+     mov %rbx, %rcx
+     xor %eax, %eax
+     rep stosq
+-    mov %r14, htab(%rip)
+-    mov %rbx, hcap(%rip)
++    mov %r14, T_PTR(%r15)
++    mov %rbx, T_CAP(%r15)
+     dec %rbx                    # mask
+     xor %ecx, %ecx
+ 1:
+@@ -1298,17 +1897,78 @@ store_grow:
+ 4:
+     mov %r12, %rdi
+     call free
++    pop %r15
+     pop %r14
+     pop %r13
+     pop %r12
+     pop %rbx
+     ret
+ 
++# store_find(rdi = key, rsi = key length) -> rax = the key's entry, or 0.
++# An entry whose expiry has passed is removed here and reported as missing.
++store_find:
++    push %rbx
++    mov %rsi, %rdx
++    mov %rdi, %rsi
++    lea htab(%rip), %rdi
++    call tab_find
++    mov %rax, %rbx
++    test %rax, %rax
++    jz 9f
++    mov E_EXP(%rbx), %rax
++    test %rax, %rax
++    jz 9f
++    cmp clock(%rip), %rax
++    jg 9f
++    mov %rbx, %rdi
++    call store_unlink
++    mov %rbx, %rdi
++    call entry_free
++    xor %ebx, %ebx
++9:
++    mov %rbx, %rax
++    pop %rbx
++    ret
++
++# store_unlink(rdi = linked entry): take it out of the store (not freed).
++store_unlink:
++    mov %rdi, %rsi
++    lea htab(%rip), %rdi
++    jmp tab_unlink
++
++# store_link(rdi = entry): put it in the store.
++store_link:
++    mov %rdi, %rsi
++    lea htab(%rip), %rdi
++    jmp tab_link
++
++# store_touch(rdi = linked entry): call before changing an entry in place.
++# Inside a transaction a copy of the entry goes to the undo log, unless one
++# went there earlier in the same epoch: no BEGIN, COMMIT or ROLLBACK has
++# happened since, so that older copy is still what a ROLLBACK must restore.
++store_touch:
++    cmpq $0, marks+V_LEN(%rip)
++    je 9f
++    mov epoch(%rip), %rax
++    cmp %rax, E_EPOCH(%rdi)
++    je 9f
++    push %rbx
++    mov %rdi, %rbx
++    call entry_clone
++    lea ulog(%rip), %rdi
++    mov %rax, %rsi
++    call vec_push
++    mov epoch(%rip), %rax
++    mov %rax, E_EPOCH(%rbx)
++    pop %rbx
++9:
++    ret
++
+ # store_replace(rdi = the key's current entry or 0, rsi = its new entry or 0)
+-# The one place the store changes on behalf of a command. Inside a
+-# transaction the previous state of the key goes to the undo log: the old
+-# entry itself, or a marker entry saying the key was absent. At least one of
+-# the two arguments is non-zero.
++# Swaps one entry of a key for another. Inside a transaction the previous
++# state of the key goes to the undo log: the old entry itself, or a marker
++# entry saying the key was absent. At least one of the two arguments is
++# non-zero.
+ store_replace:
+     push %rbx
+     push %r12
+@@ -1321,7 +1981,7 @@ store_replace:
+     cmpq $0, marks+V_LEN(%rip)
+     jne 2f
+     mov %rbx, %rdi
+-    call free
++    call entry_free
+     jmp 4f
+ 2:
+     test %rbx, %rbx
+@@ -1693,6 +2353,12 @@ out_byte:
+ 
+ # out_quoted_line(rsi = ptr, rdx = len): the string in quoted form, then \n.
+ out_quoted_line:
++    call out_quoted
++    mov $CH_NL, %edi
++    jmp out_byte
++
++# out_quoted(rsi = ptr, rdx = len): the string in quoted form.
++out_quoted:
+     push %rbx
+     push %r12
+     mov %rsi, %rbx
+@@ -1724,8 +2390,6 @@ out_quoted_line:
+ 5:
+     mov $CH_DQ, %edi
+     call out_byte
+-    mov $CH_NL, %edi
+-    call out_byte
+     pop %r12
+     pop %rbx
+     ret
+diff --git a/tests/coverage.py b/tests/coverage.py
+index b7374a3..ac3117b 100644
+--- a/tests/coverage.py
++++ b/tests/coverage.py
+@@ -13,12 +13,17 @@ c = collections.Counter()
+ for r in range(300):
+     rnd = random.Random(1000003 + r)
+     files = dict(junk=("junk",), empty=("junk",))
++    fuzz.profile(rnd)
+     lines = [fuzz.gen_line(rnd) for _ in range(100)]
+     for line in ref.run("\n".join(lines), files).split("\n"):
+         if line.startswith("(integer)"):
+             line = "(integer)"
+         elif line.startswith("(list)"):
+             line = "(list) 0" if line.endswith(" 0") else "(list) N"
++        elif line.startswith("(hash)"):
++            line = "(hash) 0" if line.endswith(" 0") else "(hash) N"
++        elif line.startswith('"') and '" "' in line:
++            line = "field value"
+         elif line.startswith('"'):
+             line = "string"
+         c[line] += 1
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index bb8a615..e9c9c14 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -33,6 +33,7 @@ PATTERNS = ["*", "?", "??", "a*", "*a", "*a*", "a?", "?b", "k*", "k?", "k??", "K
+             "日?", "*😀", "?é??", "**", "*?*", "?*?", "a*b*c", "*b*", "", "n\nl", "*\n*", "q\"q",
+             "*\"*", "\\a", "\\é", "z*z", "*zz*z", "a b", "* *", "\t", "a\r", "???", "????",
+             "*??", "é*é", "\\\\*", "*\\\\"]
++FIELDS = ["f", "g", "", "a", "é", "f g", "日", "q\"q", "n\nl", "F", "ff", "\\", "z" * 30]
+ FILES = ["s1.snap", "s2.snap", "junk", "empty", "missing.snap", "nodir/x.snap", "", "sp ace"]
+ 
+ 
+@@ -48,13 +49,50 @@ def case(rnd, name):
+     return "".join(c.lower() if rnd.random() < 0.3 else c for c in name)
+ 
+ 
++HASH_SHARE = 0.35           # share of lines that are hash commands
++KEYPOOL = KEYS              # narrowed in some rounds so that hashes live longer
++NARROW = ["h", "g", "a b", "", "é"]
++
++
++def profile(rnd):
++    """Pick the mix for one round: wide (every key, mostly strings) or narrow
++    (few keys, mostly hash commands, so hashes grow and meet transactions)."""
++    global HASH_SHARE, KEYPOOL
++    if rnd.random() < 0.5:
++        HASH_SHARE, KEYPOOL = 0.35, KEYS
++    else:
++        HASH_SHARE, KEYPOOL = rnd.choice([0.5, 0.7, 0.9]), NARROW[:rnd.randint(1, len(NARROW))]
++
++
+ def gen_line(rnd):
+     r = rnd.random()
+-    k = lambda: enc(rnd, rnd.choice(KEYS))
++    k = lambda: enc(rnd, rnd.choice(KEYPOOL))
+     v = lambda: enc(rnd, rnd.choice(VALUES))
+     i = lambda: enc(rnd, rnd.choice(INTS))
+     sp = lambda: " " * rnd.choice([1, 1, 1, 2, 3])
+-    if r < 0.16:
++    f = lambda: enc(rnd, rnd.choice(FIELDS))
++    if rnd.random() < HASH_SHARE:
++        r = rnd.random()
++        if r < 0.32:
++            t = [case(rnd, "HSET"), k()]
++            for _ in range(rnd.choice([1, 1, 1, 2, 3, 6])):
++                t += [f(), v()]
++            if rnd.random() < 0.06:
++                t.append(f())                       # odd token count
++        elif r < 0.46:
++            t = [case(rnd, "HGET"), k(), f()]
++        elif r < 0.60:
++            t = [case(rnd, "HDEL"), k()] + [f() for _ in range(rnd.choice([1, 1, 2, 3, 13]))]
++        elif r < 0.68:
++            t = [case(rnd, "HLEN"), k()]
++        elif r < 0.82:
++            t = [case(rnd, "HGETALL"), k()]
++        elif r < 0.96:
++            t = [case(rnd, "HINCR"), k(), f(), i()]
++        else:
++            name = rnd.choice(["HSET", "HGET", "HDEL", "HLEN", "HGETALL", "HINCR", "HKEYS", "H"])
++            t = [case(rnd, name)] + [rnd.choice([k, f, v, i])() for _ in range(rnd.randint(0, 6))]
++    elif r < 0.16:
+         t = [case(rnd, "SET"), k(), v()]
+         if rnd.random() < 0.4:
+             t += [rnd.choice(["EX", "ex", "Ex", "eX", "EX", "EX", "PX", "E", "EXX", ""]) or '""', i()]
+@@ -108,6 +146,7 @@ def gen_line(rnd):
+ 
+ def one_round(rnd, tmp):
+     files = {"junk": ("junk",), "empty": ("junk",)}
++    profile(rnd)
+     with open(os.path.join(tmp, "junk"), "w") as f:
+         f.write(rnd.choice(["not a snapshot\n", "x", "STASH", "{}", "\x89STASH\x01\n", "0\n0\n"]))
+     open(os.path.join(tmp, "empty"), "w").close()
+diff --git a/tests/junk.py b/tests/junk.py
+index f46ba33..7b1596b 100644
+--- a/tests/junk.py
++++ b/tests/junk.py
+@@ -15,7 +15,8 @@ import ref  # noqa: E402
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ STASH = os.path.join(ROOT, "build", "stash")
+ ALPHABET = ['"', '"', "\\", "\\", " ", " ", " ", "n", "a", "b", "*", "?", "é", "\t", "1", "-", "0"]
+-HEADS = ["SET ", "GET ", "DEL ", "KEYS ", "INCR ", "EXISTS ", "set a ", "TTL ", "EXPIRE a ", "", "", ""]
++HEADS = ["SET ", "GET ", "DEL ", "KEYS ", "INCR ", "EXISTS ", "set a ", "TTL ", "EXPIRE a ", "", "", "",
++         "HSET h ", "hset a ", "HGET h ", "HDEL h ", "HGETALL ", "HLEN ", "HINCR h ", "HINCR h n "]
+ 
+ 
+ def main():
+diff --git a/tests/ref.py b/tests/ref.py
+index 0d48073..f8194a8 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -122,7 +122,9 @@ class Stash:
+     def __init__(self, files):
+         self.files = files          # path -> ("snap", clock, store) or ("junk",)
+         self.clock = 0
+-        self.store = {}             # key -> (value, expiry or None)
++        # key -> (value, expiry or None); the value is a str, or for a hash a
++        # dict that is never changed once stored (a change stores a new dict)
++        self.store = {}
+         self.txs = []
+ 
+     def live(self, k):
+@@ -156,6 +158,9 @@ class Stash:
+             "LOAD": lambda n: n == 2, "DEL": lambda n: n >= 2, "EXISTS": lambda n: n >= 2,
+             "INCR": lambda n: n in (2, 3), "EXPIRE": lambda n: n == 3,
+             "BEGIN": lambda n: n == 1, "COMMIT": lambda n: n == 1, "ROLLBACK": lambda n: n == 1,
++            "HSET": lambda n: n >= 4 and n % 2 == 0, "HGET": lambda n: n == 3,
++            "HDEL": lambda n: n >= 3, "HLEN": lambda n: n == 2, "HGETALL": lambda n: n == 2,
++            "HINCR": lambda n: n == 4,
+         }
+         if cmd not in counts:
+             return ["ERR unknown command"]
+@@ -176,8 +181,81 @@ class Stash:
+ 
+     def c_GET(self, t):
+         e = self.live(t[1])
++        if e is not None and isinstance(e[0], dict):
++            return ["ERR wrong type"]
+         return ["(nil)"] if e is None else [quote(e[0])]
+ 
++    def c_HSET(self, t):
++        e = self.live(t[1])
++        if e is not None and not isinstance(e[0], dict):
++            return ["ERR wrong type"]
++        h, exp = (dict(e[0]), e[1]) if e is not None else ({}, None)
++        before = len(h)
++        for i in range(2, len(t), 2):
++            h[t[i]] = t[i + 1]
++        self.store[t[1]] = (h, exp)
++        return ["(integer) %d" % (len(h) - before)]
++
++    def c_HGET(self, t):
++        e = self.live(t[1])
++        if e is None:
++            return ["(nil)"]
++        if not isinstance(e[0], dict):
++            return ["ERR wrong type"]
++        return [quote(e[0][t[2]])] if t[2] in e[0] else ["(nil)"]
++
++    def c_HDEL(self, t):
++        e = self.live(t[1])
++        if e is None:
++            return ["(integer) 0"]
++        if not isinstance(e[0], dict):
++            return ["ERR wrong type"]
++        h = dict(e[0])
++        c = 0
++        for f in t[2:]:
++            if f in h:
++                del h[f]
++                c += 1
++        if h:
++            self.store[t[1]] = (h, e[1])
++        else:
++            del self.store[t[1]]
++        return ["(integer) %d" % c]
++
++    def c_HLEN(self, t):
++        e = self.live(t[1])
++        if e is None:
++            return ["(integer) 0"]
++        if not isinstance(e[0], dict):
++            return ["ERR wrong type"]
++        return ["(integer) %d" % len(e[0])]
++
++    def c_HGETALL(self, t):
++        e = self.live(t[1])
++        if e is None:
++            return ["(hash) 0"]
++        if not isinstance(e[0], dict):
++            return ["ERR wrong type"]
++        return ["(hash) %d" % len(e[0])] + [quote(f) + " " + quote(e[0][f]) for f in sorted(e[0])]
++
++    def c_HINCR(self, t):
++        d = parse_int(t[3])
++        if d is None:
++            return ["ERR not an integer"]
++        e = self.live(t[1])
++        if e is not None and not isinstance(e[0], dict):
++            return ["ERR wrong type"]
++        h, exp = (dict(e[0]), e[1]) if e is not None else ({}, None)
++        cur = parse_int(h[t[2]]) if t[2] in h else 0
++        if cur is None:
++            return ["ERR not an integer"]
++        r = cur + d
++        if r < I64_MIN or r > I64_MAX:
++            return ["ERR overflow"]
++        h[t[2]] = str(r)
++        self.store[t[1]] = (h, exp)
++        return ["(integer) %d" % r]
++
+     def c_DEL(self, t):
+         c = 0
+         for k in t[1:]:
+@@ -198,6 +276,8 @@ class Stash:
+         e = self.live(t[1])
+         cur, exp = 0, None
+         if e is not None:
++            if isinstance(e[0], dict):
++                return ["ERR wrong type"]
+             cur, exp = parse_int(e[0]), e[1]
+             if cur is None:
+                 return ["ERR not an integer"]
+diff --git a/tests/stress.py b/tests/stress.py
+index 22be6fc..3f94619 100644
+--- a/tests/stress.py
++++ b/tests/stress.py
+@@ -124,6 +124,97 @@ check("deep nesting", "\n".join(lines) + "\n")
+ lines = ["INCR n"] * 300000 + ["GET n"]
+ check("300k INCR", "\n".join(lines) + "\n")
+ 
++# one big hash: field table growth, sorting, deleting, snapshots
++lines = []
++fields = ["f:%d:%s" % (i, "é" * (i % 3)) for i in range(60000)]
++rnd.shuffle(fields)
++for i in range(0, len(fields), 3):
++    lines.append("HSET big %s %d %s x %s \"v v\"" % (fields[i], i, fields[i + 1], fields[i + 2]))
++lines += ["HLEN big", "HGETALL big", "EXPIRE big 100"]
++for f in fields[::3]:
++    lines.append("HDEL big %s nope" % f)
++for f in fields[1::2]:
++    lines.append("HINCR big %s 7" % f)
++    lines.append("HGET big %s" % f)
++lines += ["HLEN big", "SAVE big.snap", "HDEL big " + " ".join(fields[:30000]), "HLEN big", "TTL big",
++          "HDEL big " + " ".join(fields), "EXISTS big", "TTL big", "LOAD big.snap", "HLEN big",
++          "TTL big", "HGETALL big", "KEYS *"]
++check("one big hash", "\n".join(lines) + "\n")
++
++# many small hashes
++lines = []
++for i in range(40000):
++    lines.append("HSET h%d a %d b x" % (i, i))
++for i in range(0, 40000, 2):
++    lines.append("HDEL h%d a b" % i)
++for i in range(0, 40000, 5):
++    lines.append("HINCR h%d a 1" % i)
++lines += ["KEYS h1?", "SAVE many.snap", "LOAD many.snap", "KEYS h*7", "HGETALL h15", "HGETALL h10"]
++check("many small hashes", "\n".join(lines) + "\n")
++
++# hashes through a long transaction history
++lines = []
++for i in range(120000):
++    r = rnd.random()
++    k = "k%d" % rnd.randint(0, 12)
++    f = "f%d" % rnd.randint(0, 6)
++    if r < 0.05:
++        lines.append("BEGIN")
++    elif r < 0.07:
++        lines.append("COMMIT")
++    elif r < 0.10:
++        lines.append("ROLLBACK")
++    elif r < 0.30:
++        lines.append("HSET %s %s v%d f%d w" % (k, f, i, rnd.randint(0, 6)))
++    elif r < 0.45:
++        lines.append("HINCR %s n%d %d" % (k, rnd.randint(0, 2), rnd.randint(-9, 9)))
++    elif r < 0.60:
++        lines.append("HDEL %s %s f%d" % (k, f, rnd.randint(0, 6)))
++    elif r < 0.65:
++        lines.append("SET %s v%d" % (k, i))
++    elif r < 0.70:
++        lines.append("DEL %s" % k)
++    elif r < 0.78:
++        lines.append("EXPIRE %s %d" % (k, rnd.randint(1, 30)))
++    elif r < 0.82:
++        lines.append("TICK %d" % rnd.randint(0, 5))
++    elif r < 0.90:
++        lines.append("HGETALL %s" % k)
++    elif r < 0.95:
++        lines.append("TTL %s" % k)
++    else:
++        lines.append("KEYS *")
++check("hash transaction history", "\n".join(lines) + "\n")
++
++# a big hash changed inside many short transactions (each copies it once)
++lines = ["HSET big " + " ".join("f%d %d" % (i, i) for i in range(2000))]
++for i in range(3000):
++    lines += ["BEGIN", "HINCR big f%d 1" % (i % 2000), "HSET big g %d" % i, "HDEL big f%d" % (i + 5),
++              "ROLLBACK" if i % 3 == 0 else "COMMIT"]
++lines += ["HLEN big", "HGETALL big"]
++check("big hash, short transactions", "\n".join(lines) + "\n")
++
++# a big hash changed many times inside one deep transaction stack
++lines = ["HSET big " + " ".join("f%d %d" % (i, i) for i in range(5000)), "BEGIN", "BEGIN"]
++for i in range(100000):
++    lines.append("HINCR big f%d 1" % (i % 5000))
++lines += ["ROLLBACK", "HGET big f7", "HINCR big f7 5", "COMMIT", "HGET big f7", "HLEN big"]
++check("big hash, one transaction", "\n".join(lines) + "\n")
++
++# one field rewritten many times: freed blocks must be reused
++lines = ["HINCR h n 1"] * 300000 + ["HGETALL h"]
++check("300k HINCR", "\n".join(lines) + "\n")
++
++# long field names and values
++lines = []
++for size in (1, 4095, 4096, 65536, 65537, 1048560, 1048577):
++    v = ("ab\"c\\d\n" * (size // 7 + 1))[:size]
++    q = '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
++    lines += ["HSET h %s %s" % (q, q), "HGET h %s" % q, "HGETALL h", "HLEN h", "HDEL h %s" % q]
++lines.append("HSET h" + " f v" * 100000)
++lines.append("HDEL h" + " f" * 100000)
++check("long fields and values", "\n".join(lines))
++
+ # NUL and other control bytes are ordinary characters
+ check("control bytes", "SET a\0b \0\nGET a\0b\nSET \x01 \x7f\nKEYS *\nKEYS a?b\nGET a\nSET \0 x\nGET \0\nKEYS ?\n")
+ check("no final newline", "SET a 1\nGET a")
+@@ -203,6 +294,34 @@ with tempfile.TemporaryDirectory() as tmp:
+         if run("SET keep 1\nLOAD cut\nGET keep\n") != 'OK\nERR bad snapshot\n"1"\n':
+             bad += 1
+     expect("damaged snapshots rejected", bad == 0)
++    expect("snapshot keeps hashes",
++           run("HSET h a 1 \"b b\" \"x\\ny\" \"\" \"\"\nHSET \"\" f v\nEXPIRE h 10\nSET s str\nHSET gone f v\n"
++               "EXPIRE gone 2\nTICK 5\nSAVE hs\n") == "(integer) 3\n(integer) 1\n(integer) 1\nOK\n(integer) 1\n"
++                                                    "(integer) 1\n(integer) 5\nOK\n"
++           and run("HSET h zzz 1\nHSET other f v\nLOAD hs\nKEYS *\nHGETALL h\nTTL h\nHGETALL \"\"\nTTL \"\"\n"
++                   "GET s\nHLEN other\nTICK 5\nEXISTS h\n")
++           == '(integer) 1\n(integer) 1\nOK\n(list) 3\n""\n"h"\n"s"\n(hash) 3\n"" ""\n"a" "1"\n"b b" "x\\ny"\n'
++              '(integer) 5\n(hash) 1\n"f" "v"\n(integer) -1\n"str"\n(integer) 0\n(integer) 10\n(integer) 0\n')
++    run("HSET alpha f beta g \"\"\nEXPIRE alpha 5\nSET gamma delta\nHSET \"\" \"\" \"\"\nSAVE goodh\n")
++    good = open(os.path.join(tmp, "goodh"), "rb").read()
++    bad = 0
++    for cut in list(range(len(good))) + [len(good) + 1]:
++        with open(os.path.join(tmp, "cut"), "wb") as f:
++            f.write(good[:cut] if cut <= len(good) else good + b"x")
++        if run("HSET keep f 1\nLOAD cut\nHGET keep f\n") != '(integer) 1\nERR bad snapshot\n"1"\n':
++            bad += 1
++    expect("damaged hash snapshots rejected", bad == 0)
++    # any single corrupted byte must be survivable (rejected or loaded, never a crash)
++    bad = 0
++    for pos in range(len(good)):
++        for val in (0x00, 0x01, 0x7f, 0xff):
++            with open(os.path.join(tmp, "cut"), "wb") as f:
++                f.write(good[:pos] + bytes([val]) + good[pos + 1:])
++            p = subprocess.run([STASH], input=b"LOAD cut\nKEYS *\nHGETALL alpha\nHGETALL \"\"\nGET gamma\nSAVE again\n",
++                               capture_output=True, cwd=tmp)
++            if p.returncode != 0 or p.stderr or not p.stdout.endswith(b"OK\n"):
++                bad += 1
++    expect("corrupted snapshot bytes survive", bad == 0)
+     os.chmod(os.path.join(tmp, "good"), 0o444)
+     expect("read-only target", run("SAVE good\n") == "ERR cannot write file\n" or os.getuid() == 0)
+ 

@@ -202,7 +202,12 @@ def feedback(events: list[dict]) -> dict:
 
 def summarise_transcript(events: list[dict]) -> dict:
     init = next((e for e in events if e.get("type") == "system" and e.get("subtype") == "init"), {})
-    result = next((e for e in reversed(events) if e.get("type") == "result"), {})
+    results = [e for e in events if e.get("type") == "result"]
+    result = results[-1] if results else {}
+    # a finished background task wakes the agent for another turn with its own result event:
+    # cost is cumulative, turns and output tokens are per event, so sum those
+    turns_total = sum(e.get("num_turns") or 0 for e in results)
+    tokens_total = sum((e.get("usage") or {}).get("output_tokens", 0) for e in results)
     tools, bash = Counter(), []
     for event in events:
         message = event.get("message")
@@ -218,7 +223,9 @@ def summarise_transcript(events: list[dict]) -> dict:
         "subtype": result.get("subtype"),
         "is_error": result.get("is_error"),
         "final_text": result.get("result") or "",
-        "num_turns": result.get("num_turns"),
+        "num_turns": turns_total,
+        "output_tokens_total": tokens_total,
+        "result_events": len(results),
         "duration_ms": result.get("duration_ms"),
         "duration_api_ms": result.get("duration_api_ms"),
         "api_equivalent_usd": result.get("total_cost_usd"),

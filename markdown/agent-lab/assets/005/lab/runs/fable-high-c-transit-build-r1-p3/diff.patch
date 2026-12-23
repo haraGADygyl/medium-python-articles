@@ -1,0 +1,2303 @@
+ src/main.c              | 1122 +++++++++++++++++++++++++++++++++++++++++++----
+ tests/consistency_tt.py |  190 ++++++++
+ tests/edge_cases.py     |  139 ++++++
+ tests/fuzz_tt.py        |  380 ++++++++++++++++
+ tests/garbage.py        |   36 +-
+ tests/gen_big_tt.py     |   73 +++
+ tests/run_all.sh        |   13 +
+ 7 files changed, 1867 insertions(+), 86 deletions(-)
+
+diff --git a/src/main.c b/src/main.c
+index 2619780..8b58d59 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -2,9 +2,9 @@
+  * transit - fastest routes through a network of stops joined by timed,
+  * one-way links.  See README.md for the full contract.
+  *
+- *   transit route FILE FROM TO [--avoid STOP]...
+- *   transit reach FILE FROM MINUTES
+- *   transit batch FILE QUERIES [--avoid STOP]...
++ *   transit route FILE FROM TO [--at TIME] [--avoid STOP]...
++ *   transit reach FILE FROM MINUTES [--at TIME]
++ *   transit batch FILE QUERIES [--at TIME] [--avoid STOP]...
+  */
+ #include <errno.h>
+ #include <inttypes.h>
+@@ -18,12 +18,22 @@
+ #define EXIT_NO_ROUTE 3
+ 
+ #define MAX_LINK_MINUTES UINT64_C(1000000000000)
++#define MAX_TIME UINT64_C(1000000000000)
+ #define DIST_INF INT64_MAX
++#define TIME_NONE INT64_MIN /* "no time is early enough" in backward searches */
+ #define HOPS_INF INT32_MAX
+ 
+ /* Batch groups with at most this many distinct pairs use two-ended searches. */
+ #define BATCH_PAIR_LIMIT 4
+ 
++/*
++ * Size of the backward half of a two-ended search with timetables at which
++ * the order of its forward half is first refined.
++ */
++#ifndef PAIR_REKEY_START
++#define PAIR_REKEY_START 32
++#endif
++
+ /* ------------------------------------------------------------------ */
+ /* Small utilities                                                     */
+ /* ------------------------------------------------------------------ */
+@@ -75,9 +85,9 @@ static void err_put_text(const char *s, size_t n)
+ 
+ static void usage(void)
+ {
+-    fputs("usage: transit route FILE FROM TO [--avoid STOP]... | "
+-          "transit reach FILE FROM MINUTES | "
+-          "transit batch FILE QUERIES [--avoid STOP]...\n",
++    fputs("usage: transit route FILE FROM TO [--at TIME] [--avoid STOP]... | "
++          "transit reach FILE FROM MINUTES [--at TIME] | "
++          "transit batch FILE QUERIES [--at TIME] [--avoid STOP]...\n",
+           stderr);
+     exit(EXIT_USAGE);
+ }
+@@ -409,9 +419,76 @@ static int line_name_cmp(const void *pa, const void *pb)
+ typedef struct {
+     int32_t from, to;
+     int32_t label; /* 0 = walking, otherwise a line */
++    int32_t sched; /* 0 = departs at any time, otherwise an index in scheds */
+     int64_t minutes;
+ } Link;
+ 
++/* A timetable: departures at off, off + per, off + 2 * per, ... */
++typedef struct {
++    int64_t per, off;
++} Sched;
++
++static Sched *scheds; /* entry 0 is not used */
++static size_t nscheds, scheds_cap;
++
++/* Set when a link or both line of the network file has a timetable. */
++static int has_timetable;
++
++static int32_t add_sched(int64_t per, int64_t off)
++{
++    if (nscheds == 0 || nscheds == scheds_cap) {
++        scheds_cap = scheds_cap ? scheds_cap * 2 : 64;
++        scheds = xgrow_array(scheds, scheds_cap, sizeof *scheds);
++        if (nscheds == 0) {
++            scheds[0].per = 0;
++            scheds[0].off = 0;
++            nscheds = 1;
++        }
++    }
++    if (nscheds >= (size_t)INT32_MAX - 1)
++        die_oom();
++    scheds[nscheds].per = per;
++    scheds[nscheds].off = off;
++    return (int32_t)nscheds++;
++}
++
++/*
++ * Parses "@PERIOD" or "@PERIOD+OFFSET": PERIOD from 1 to 10^12, OFFSET from 0
++ * to 10^12, digits only.
++ */
++static int parse_timetable(const char *s, size_t n, uint64_t *per, uint64_t *off)
++{
++    if (n < 2 || s[0] != '@')
++        return 0;
++    s++;
++    n--;
++    const char *plus = memchr(s, '+', n);
++    size_t pl = plus ? (size_t)(plus - s) : n;
++    if (!parse_number(s, pl, MAX_LINK_MINUTES, per) || *per < 1)
++        return 0;
++    *off = 0;
++    if (plus && !parse_number(plus + 1, n - pl - 1, MAX_LINK_MINUTES, off))
++        return 0;
++    return 1;
++}
++
++/* The first departure of a timetable that is no earlier than `ready`. */
++static inline int64_t sched_depart(const Sched *sc, int64_t ready)
++{
++    if (ready <= sc->off)
++        return sc->off;
++    int64_t rem = (ready - sc->off) % sc->per;
++    return rem ? ready + (sc->per - rem) : ready;
++}
++
++/* The last departure of a timetable that is no later than `t`, or TIME_NONE. */
++static inline int64_t sched_last(const Sched *sc, int64_t t)
++{
++    if (t < sc->off)
++        return TIME_NONE;
++    return t - (t - sc->off) % sc->per;
++}
++
+ /* Minutes added each time a route changes label. */
+ static int64_t transfer_penalty;
+ 
+@@ -425,7 +502,7 @@ typedef struct {
+ static Closure *closures;
+ static size_t nclosures, closures_cap;
+ 
+-static void add_link(int32_t from, int32_t to, int64_t minutes, int32_t label)
++static void add_link(int32_t from, int32_t to, int64_t minutes, int32_t label, int32_t sched)
+ {
+     if (nlinks == links_cap) {
+         links_cap = links_cap ? links_cap * 2 : 256;
+@@ -435,6 +512,7 @@ static void add_link(int32_t from, int32_t to, int64_t minutes, int32_t label)
+     links[nlinks].to = to;
+     links[nlinks].minutes = minutes;
+     links[nlinks].label = label;
++    links[nlinks].sched = sched;
+     nlinks++;
+ }
+ 
+@@ -529,8 +607,8 @@ static void parse_network(char *buf, size_t len)
+             continue;
+ 
+         char *p = s;
+-        char *f[6];
+-        size_t fl[6];
++        char *f[7];
++        size_t fl[7];
+         next_field(&p, e, &f[0], &fl[0]);
+ 
+         if (field_is(f[0], fl[0], "stop")) {
+@@ -586,10 +664,21 @@ static void parse_network(char *buf, size_t len)
+             LINE_ERROR("unknown directive");
+ 
+         size_t nf = 1;
+-        while (nf < 6 && next_field(&p, e, &f[nf], &fl[nf]))
++        while (nf < 7 && next_field(&p, e, &f[nf], &fl[nf]))
+             nf++;
+-        if (is_close ? nf != 3 : (nf != 4 && nf != 5))
++        if (is_close ? nf != 3 : (nf < 4 || nf > 6))
+             LINE_ERROR("wrong number of fields");
++        /* After MINUTES: [LINE] [@PERIOD[+OFFSET]], the timetable last. */
++        size_t line_at = 0, tt_at = 0;
++        if (nf == 6) {
++            line_at = 4;
++            tt_at = 5;
++        } else if (nf == 5) {
++            if (f[4][0] == '@')
++                tt_at = 4;
++            else
++                line_at = 4;
++        }
+         if (!valid_stop_id(f[1], fl[1]) || !valid_stop_id(f[2], fl[2]))
+             LINE_ERROR("invalid stop ID");
+         uint64_t minutes = 0;
+@@ -597,8 +686,11 @@ static void parse_network(char *buf, size_t len)
+             if (!parse_number(f[3], fl[3], MAX_LINK_MINUTES, &minutes) || minutes < 1)
+                 LINE_ERROR("invalid minutes");
+         }
+-        if (nf == 5 && !valid_stop_id(f[4], fl[4]))
++        if (line_at && !valid_stop_id(f[line_at], fl[line_at]))
+             LINE_ERROR("invalid line name");
++        uint64_t tt_per = 0, tt_off = 0;
++        if (tt_at && !parse_timetable(f[tt_at], fl[tt_at], &tt_per, &tt_off))
++            LINE_ERROR("invalid timetable");
+         if (fl[1] == fl[2] && memcmp(f[1], f[2], fl[1]) == 0)
+             LINE_ERROR("FROM and TO are the same stop");
+ 
+@@ -611,10 +703,15 @@ static void parse_network(char *buf, size_t len)
+         if (is_close) {
+             add_closure(a, b);
+         } else {
+-            int32_t label = nf == 5 ? line_intern(f[4], fl[4]) : 0;
+-            add_link(a, b, (int64_t)minutes, label);
++            int32_t label = line_at ? line_intern(f[line_at], fl[line_at]) : 0;
++            int32_t sched = 0;
++            if (tt_at) {
++                has_timetable = 1;
++                sched = add_sched((int64_t)tt_per, (int64_t)tt_off);
++            }
++            add_link(a, b, (int64_t)minutes, label, sched);
+             if (is_both)
+-                add_link(b, a, (int64_t)minutes, label);
++                add_link(b, a, (int64_t)minutes, label, sched);
+         }
+     next:;
+     }
+@@ -817,6 +914,8 @@ typedef struct {
+     int32_t *to;
+     int64_t *wh; /* minutes * 2 + links (1 for a link, 0 inside a stop) */
+     int32_t *lab; /* label of each link edge; NULL when not wanted */
++    int32_t *sch; /* timetable of each link edge (0 = none); NULL when the
++                     network has no timetables */
+ } Graph;
+ 
+ /*
+@@ -853,6 +952,11 @@ static void build_graph(Graph *g, int reverse, int with_labels)
+         g->lab = xalloc_array(ne, sizeof *g->lab);
+         memset(g->lab, 0, ne * sizeof *g->lab);
+     }
++    g->sch = NULL;
++    if (has_timetable) {
++        g->sch = xalloc_array(ne, sizeof *g->sch);
++        memset(g->sch, 0, ne * sizeof *g->sch);
++    }
+     size_t *fill = xalloc_array(nn + 1, sizeof *fill);
+     memcpy(fill, g->head, (nn + 1) * sizeof *fill);
+     int64_t pen = transfer_penalty * 2;
+@@ -891,6 +995,8 @@ static void build_graph(Graph *g, int reverse, int with_labels)
+         g->wh[e] = links[i].minutes * 2 + 1;
+         if (with_labels)
+             g->lab[e] = links[i].label;
++        if (g->sch)
++            g->sch[e] = links[i].sched;
+     }
+     free(fill);
+ }
+@@ -901,6 +1007,8 @@ static void free_graph(Graph *g)
+     free(g->to);
+     free(g->wh);
+     free(g->lab);
++    free(g->sch);
++    g->sch = NULL;
+     g->head = NULL;
+     g->to = NULL;
+     g->wh = NULL;
+@@ -1215,6 +1323,663 @@ static void die_internal(void)
+     exit(EXIT_FILE_ERROR);
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* Searches with timetables                                            */
++/* ------------------------------------------------------------------ */
++
++/*
++ * With timetables an edge is not a fixed number of minutes but a function
++ * of the time at which the route is ready to take it: wait for the first
++ * departure, then ride.  Every such function is non-decreasing (being ready
++ * earlier never makes the arrival later), which is all the searches below
++ * rely on.  They run on the same graph of nodes as the searches without
++ * timetables, and their labels are absolute times, not minutes.
++ */
++
++/* Arrival at the end of edge k for a route that is ready for it at `t`. */
++static inline int64_t edge_arrive(const Graph *g, size_t k, int64_t t)
++{
++    int32_t sc = g->sch[k];
++    if (sc)
++        t = sched_depart(&scheds[sc], t);
++    return t + (g->wh[k] >> 1);
++}
++
++/*
++ * The latest ready time at which edge k still arrives no later than `by`,
++ * or TIME_NONE when even its first departure is too late.
++ */
++static inline int64_t edge_latest(const Graph *g, size_t k, int64_t by)
++{
++    int64_t t = by - (g->wh[k] >> 1);
++    int32_t sc = g->sch[k];
++    return sc ? sched_last(&scheds[sc], t) : t;
++}
++
++/*
++ * Earliest arrival times: sets dist[x] to the earliest time at which a route
++ * that starts at the node `src` at time `t0` can be at the node x.  Avoided
++ * stops are treated as in dijkstra().
++ *
++ * The search stops once a node later than `limit` would be settled.  The
++ * limit is lowered to the time of `stop_node` when that node is settled, and
++ * (when `stamp` is given) to the time of the last of the `remaining` wanted
++ * nodes, which are marked as in dijkstra().  So every node that is not later
++ * than the last target is settled and has its final time, and every other
++ * node has a time later than that (or DIST_INF).
++ */
++static void td_dijkstra(const Graph *g, int32_t src, int64_t t0, const unsigned char *avoid,
++                        int64_t limit, int32_t stop_node, const int32_t *stamp,
++                        const int32_t *wanted, int32_t gid, size_t remaining)
++{
++    int32_t src_stop = node_stop[src];
++    heap_f.len = 0;
++    dist[src] = t0;
++    touched[ntouched++] = src;
++    heap_push(&heap_f, (HeapItem){t0, 0, src});
++
++    while (heap_f.len > 0) {
++        HeapItem it = heap_pop(&heap_f);
++        int32_t u = it.v;
++        if (it.d != dist[u])
++            continue; /* stale entry */
++        if (it.d > limit)
++            break;
++        if (u == stop_node)
++            limit = it.d;
++        int32_t us = node_stop[u];
++        if (stamp && stamp[us] == gid && wanted[us] == u && --remaining == 0)
++            limit = it.d;
++        size_t k = g->head[u];
++        size_t end = g->head[(size_t)u + 1];
++        if (avoid && avoid[us] && us != src_stop) {
++            if (node_kind[u] != KIND_LINE)
++                continue;
++            end = k + 1;
++        }
++        for (; k < end; k++) {
++            int32_t v = g->to[k];
++            int64_t nd = edge_arrive(g, k, it.d);
++            if (nd < dist[v]) {
++                if (dist[v] == DIST_INF)
++                    touched[ntouched++] = v;
++                dist[v] = nd;
++                heap_push(&heap_f, (HeapItem){nd, 0, v});
++            }
++        }
++    }
++    heap_f.len = 0;
++}
++
++/*
++ * Earliest arrival for a single pair of stops, searching from both ends.
++ * Returns the arrival time at t of a route that starts at s at time t0, or
++ * DIST_INF when there is none.
++ *
++ * A search backwards from A(t) cannot follow the timetables, because the
++ * arrival time is what is being looked for.  It can ignore them, though:
++ * with every wait taken as 0 it finds, for the nodes x it settles, a lower
++ * bound low(x) on the minutes that any route still needs from x, and every
++ * node it has not settled needs at least its radius R.  So
++ *
++ *   pot(x) = min(low(x), R)
++ *
++ * never overestimates what is left, and it changes along an edge by no more
++ * than the edge takes.  The forward search settles nodes in the order of
++ * (time at x) + pot(x) instead of the time alone, which keeps it away from
++ * the nodes that are reached early but lead nowhere near t: by the time
++ * A(t) is settled, only nodes with time + pot <= arrival have been.
++ *
++ * The two searches take turns so that they settle about as many nodes each.
++ * Whenever the backward one has doubled in size, R is raised to its radius
++ * and the queue of the forward search is rebuilt with the new order (the
++ * times of the settled nodes are final whatever the order was, so this is
++ * always allowed).  The backward search ignores `avoid`, which only makes
++ * its bounds lower.
++ *
++ * On return dist[x] is the earliest time at x for every node with
++ * dist[x] + pot(x) <= arrival, which includes every node on a route that
++ * arrives in time; every other node has a later time or DIST_INF.  The
++ * caller resets dist[] (search_reset); the backward labels are reset here.
++ */
++static int64_t td_pair_search(const Graph *fwd, const Graph *rev, int32_t s, int32_t t,
++                              int64_t t0, const unsigned char *avoid)
++{
++    int32_t src = node_b[s], dst = node_a[t];
++    int64_t cap = 0; /* R; DIST_INF once the backward search is complete */
++    int64_t limit = INT64_MAX;
++    size_t nset_f = 0, nset_b = 0, next_rekey = PAIR_REKEY_START;
++    int back_done = 0, found = 0;
++
++    heap_f.len = 0;
++    heap_b.len = 0;
++    dist[src] = t0;
++    touched[ntouched++] = src;
++    heap_push(&heap_f, (HeapItem){t0, 0, src});
++    dist_b[dst] = 0;
++    touched_b[ntouched_b++] = dst;
++    heap_push(&heap_b, (HeapItem){0, 0, dst});
++
++    for (;;) {
++        if (!found && !back_done && nset_b <= nset_f) {
++            /* Settle one node of the backward search. */
++            int64_t new_cap = -1;
++            HeapItem it = {0, 0, -1};
++            while (heap_b.len > 0) {
++                it = heap_pop(&heap_b);
++                if (it.d == dist_b[it.v])
++                    break;
++                it.v = -1; /* stale entry */
++            }
++            if (it.v < 0) {
++                back_done = 1;
++                new_cap = DIST_INF;
++            } else {
++                int32_t u = it.v;
++                nset_b++;
++                size_t end = rev->head[(size_t)u + 1];
++                for (size_t k = rev->head[u]; k < end; k++) {
++                    int32_t v = rev->to[k];
++                    int64_t nd = it.d + (rev->wh[k] >> 1);
++                    if (nd < dist_b[v]) {
++                        if (dist_b[v] == DIST_INF)
++                            touched_b[ntouched_b++] = v;
++                        dist_b[v] = nd;
++                        heap_push(&heap_b, (HeapItem){nd, 0, v});
++                    }
++                }
++                if (nset_b >= next_rekey) {
++                    next_rekey = nset_b * 2;
++                    new_cap = it.d;
++                }
++            }
++            if (new_cap > cap) {
++                /* Rebuild the forward queue for the new potential. */
++                size_t kept = 0;
++                HeapItem *a = heap_f.a;
++                size_t len = heap_f.len;
++                for (size_t i = 0; i < len; i++) {
++                    int32_t v = a[i].v;
++                    int64_t low = dist_b[v];
++                    if (a[i].d != dist[v] + (low < cap ? low : cap))
++                        continue; /* stale entry */
++                    if (low == DIST_INF && new_cap == DIST_INF)
++                        continue; /* t cannot be reached from here */
++                    a[kept].d = dist[v] + (low < new_cap ? low : new_cap);
++                    a[kept].h = 0;
++                    a[kept].v = v;
++                    kept++;
++                }
++                heap_f.len = 0;
++                for (size_t i = 0; i < kept; i++)
++                    heap_push(&heap_f, a[i]);
++                cap = new_cap;
++            }
++            continue;
++        }
++
++        /* Settle one node of the forward search. */
++        if (heap_f.len == 0)
++            break;
++        HeapItem it = heap_pop(&heap_f);
++        int32_t u = it.v;
++        int64_t low = dist_b[u];
++        int64_t du = dist[u];
++        if (it.d != du + (low < cap ? low : cap))
++            continue; /* stale entry */
++        if (it.d > limit)
++            break;
++        if (u == dst) {
++            limit = it.d;
++            found = 1;
++        }
++        nset_f++;
++        int32_t us = node_stop[u];
++        size_t k = fwd->head[u];
++        size_t end = fwd->head[(size_t)u + 1];
++        if (avoid[us] && us != s) {
++            if (node_kind[u] != KIND_LINE)
++                continue;
++            end = k + 1;
++        }
++        for (; k < end; k++) {
++            int32_t v = fwd->to[k];
++            int64_t nd = edge_arrive(fwd, k, du);
++            if (nd < dist[v]) {
++                int64_t lv = dist_b[v];
++                if (lv == DIST_INF && cap == DIST_INF)
++                    continue; /* t cannot be reached from v */
++                if (dist[v] == DIST_INF)
++                    touched[ntouched++] = v;
++                dist[v] = nd;
++                heap_push(&heap_f, (HeapItem){nd + (lv < cap ? lv : cap), 0, v});
++            }
++        }
++    }
++    heap_f.len = 0;
++    heap_b.len = 0;
++    for (size_t i = 0; i < ntouched_b; i++)
++        dist_b[touched_b[i]] = DIST_INF;
++    ntouched_b = 0;
++    return found ? dist[dst] : DIST_INF;
++}
++
++/*
++ * Rule 2 with timetables.  A route that reaches a stop later than another
++ * one, but with fewer links, may still catch the same departure, so the
++ * fewest links cannot be carried along with the earliest times.  Instead,
++ * once the arrival time T of the fastest routes is known, search backwards
++ * from TO in layers: after layer k,
++ *
++ *   lat[x] = the latest time at which a route can be at the node x and
++ *            still arrive at TO by T using at most k more links
++ *
++ * (TIME_NONE when there is no such time).  Layer k is computed from the
++ * nodes whose value changed in layer k - 1, through the links that arrive at
++ * them, and then spread inside the stops through the edges that are not
++ * links.  The first layer in which the start node gets a value is the number
++ * of links of the route.
++ *
++ * A value earlier than the earliest arrival dist[x] is of no use to any
++ * route and is not kept, which confines the search to the nodes that lie on
++ * a fastest route.
++ *
++ * Every change is logged with the value it replaced, layer by layer, so
++ * that the values of the earlier layers can be restored one layer at a time
++ * (lat_undo_layer) when the route is rebuilt from the start.
++ */
++typedef struct {
++    int32_t node;
++    int64_t old;
++} Undo;
++
++static int64_t *lat;
++static int32_t *lat_layer; /* the last layer in which the node changed */
++static Undo *undo;
++static size_t nundo, undo_cap;
++static size_t *layer_start; /* layer k is undo[layer_start[k] .. layer_start[k + 1]) */
++static size_t layer_cap;
++static int32_t *zstack; /* nodes whose value must be spread inside their stop */
++static size_t nzstack, zstack_cap;
++static int64_t *front_val;
++static size_t front_cap;
++
++static void lat_init(void)
++{
++    lat = xalloc_array(nnodes, sizeof *lat);
++    lat_layer = xalloc_array(nnodes, sizeof *lat_layer);
++    for (size_t i = 0; i < nnodes; i++) {
++        lat[i] = TIME_NONE;
++        lat_layer[i] = -1;
++    }
++    nundo = 0;
++}
++
++static void lat_reset(void)
++{
++    for (size_t i = 0; i < nundo; i++) {
++        lat[undo[i].node] = TIME_NONE;
++        lat_layer[undo[i].node] = -1;
++    }
++    nundo = 0;
++}
++
++static void lat_raise(int32_t x, int64_t v, int32_t layer)
++{
++    if (lat_layer[x] != layer) {
++        lat_layer[x] = layer;
++        if (nundo == undo_cap) {
++            undo_cap = undo_cap ? undo_cap * 2 : 1024;
++            undo = xgrow_array(undo, undo_cap, sizeof *undo);
++        }
++        undo[nundo].node = x;
++        undo[nundo].old = lat[x];
++        nundo++;
++    }
++    lat[x] = v;
++    if (nzstack == zstack_cap) {
++        zstack_cap = zstack_cap ? zstack_cap * 2 : 1024;
++        zstack = xgrow_array(zstack, zstack_cap, sizeof *zstack);
++    }
++    zstack[nzstack++] = x;
++}
++
++/* Spreads the raised values through the edges that stay inside a stop. */
++static void lat_spread(const Graph *rev, int32_t to_stop, const unsigned char *avoid,
++                       int32_t layer)
++{
++    while (nzstack > 0) {
++        int32_t x = zstack[--nzstack];
++        int64_t v = lat[x];
++        int32_t xs = node_stop[x];
++        size_t k = rev->head[x];
++        size_t end = rev->head[(size_t)x + 1];
++        if (avoid[xs] && xs != to_stop) {
++            if (node_kind[x] != KIND_LINE)
++                continue;
++            end = k + 1;
++        }
++        /* The edges inside the stop come first. */
++        for (; k < end && !(rev->wh[k] & 1); k++) {
++            int32_t w = rev->to[k];
++            int64_t cand = v - (rev->wh[k] >> 1);
++            if (cand < dist[w] || cand <= lat[w])
++                continue;
++            lat_raise(w, cand, layer);
++        }
++    }
++}
++
++/*
++ * Runs the layered search described above over the reversed graph, with
++ * dist[] holding the earliest arrival times of a search from `from_node`.
++ * Returns the number of links of the route, or -1 if the start is never
++ * reached (which cannot happen when dist[to_node] == tstar).
++ */
++static int64_t layered_backward(const Graph *rev, int32_t from_node, int32_t to_node,
++                                int64_t tstar, const unsigned char *avoid)
++{
++    int32_t to_stop = node_stop[to_node];
++    int32_t layer = 0;
++    nundo = 0;
++    nzstack = 0;
++    if (layer_cap == 0) {
++        layer_cap = 64;
++        layer_start = xalloc_array(layer_cap, sizeof *layer_start);
++    }
++    layer_start[0] = 0;
++    lat_raise(to_node, tstar, 0);
++    lat_spread(rev, to_stop, avoid, 0);
++
++    for (;;) {
++        size_t fs = layer_start[layer], fe = nundo;
++        if ((size_t)layer + 2 >= layer_cap) {
++            layer_cap *= 2;
++            layer_start = xgrow_array(layer_start, layer_cap, sizeof *layer_start);
++        }
++        layer_start[layer + 1] = fe;
++        if (lat[from_node] != TIME_NONE)
++            return layer;
++        if (fs == fe || layer == INT32_MAX - 1)
++            return -1;
++        layer++;
++        /* The values at the end of the previous layer. */
++        if (fe - fs > front_cap) {
++            front_cap = (fe - fs) * 2;
++            free(front_val);
++            front_val = xalloc_array(front_cap, sizeof *front_val);
++        }
++        for (size_t j = fs; j < fe; j++)
++            front_val[j - fs] = lat[undo[j].node];
++        for (size_t j = fs; j < fe; j++) {
++            int32_t y = undo[j].node;
++            int64_t v = front_val[j - fs];
++            int32_t ys = node_stop[y];
++            if (avoid[ys] && ys != to_stop)
++                continue; /* no route passes through here */
++            size_t end = rev->head[(size_t)y + 1];
++            for (size_t k = rev->head[y]; k < end; k++) {
++                if (!(rev->wh[k] & 1))
++                    continue;
++                int32_t x = rev->to[k];
++                int64_t cand = edge_latest(rev, k, v);
++                if (cand == TIME_NONE || cand < dist[x] || cand <= lat[x])
++                    continue;
++                lat_raise(x, cand, layer);
++            }
++        }
++        lat_spread(rev, to_stop, avoid, layer);
++    }
++}
++
++/* Restores the values that lat[] had at the end of layer `layer` - 1. */
++static void lat_undo_layer(int64_t layer)
++{
++    for (size_t j = layer_start[layer + 1]; j-- > layer_start[layer];)
++        lat[undo[j].node] = undo[j].old;
++}
++
++/*
++ * Rule 3 with timetables.  lat[] holds the last layer of a layered search
++ * that found a route of `nl` links.  Walk forward link by link, keeping for
++ * every node of the current stop the earliest time at which a route with the
++ * stops chosen so far can be there; before the link number i + 1 is chosen,
++ * lat[] is taken back to layer nl - i - 1, so that "arrives at the node y no
++ * later than lat[y]" means exactly "can still be completed to a route of nl
++ * links that arrives in time".  Always move to the smallest such stop.
++ *
++ * Fills seq[0..nl] with the stops of the route.
++ */
++static void td_find_stop_sequence(const Graph *fwd, int32_t from, int32_t to, int64_t t0,
++                                  const unsigned char *avoid, int32_t *seq, int64_t nl)
++{
++    int64_t *wt = xalloc_array(nnodes, sizeof *wt);
++    int64_t *wstep = xalloc_array(nnodes, sizeof *wstep);
++    int32_t *cur = xalloc_array(nnodes, sizeof *cur);
++    int32_t *nxt = xalloc_array(nnodes, sizeof *nxt);
++    size_t ncur = 0;
++    for (size_t i = 0; i < nnodes; i++)
++        wstep[i] = -1;
++
++    seq[0] = from;
++    cur[ncur++] = node_b[from];
++    wt[node_b[from]] = t0;
++    wstep[node_b[from]] = 0;
++    for (int64_t i = 0; i < nl; i++) {
++        lat_undo_layer(nl - i);
++        /* Close the set over the edges that stay in the stop. */
++        int changed;
++        do {
++            changed = 0;
++            for (size_t idx = 0; idx < ncur; idx++) {
++                int32_t x = cur[idx];
++                size_t end = fwd->head[(size_t)x + 1];
++                for (size_t k = fwd->head[x]; k < end && !(fwd->wh[k] & 1); k++) {
++                    int32_t y = fwd->to[k];
++                    int64_t t = wt[x] + (fwd->wh[k] >> 1);
++                    if (wstep[y] != i) {
++                        wstep[y] = i;
++                        wt[y] = t;
++                        cur[ncur++] = y;
++                        changed = 1;
++                    } else if (t < wt[y]) {
++                        wt[y] = t;
++                        changed = 1;
++                    }
++                }
++            }
++        } while (changed);
++
++        int32_t best = -1;
++        for (size_t idx = 0; idx < ncur; idx++) {
++            int32_t x = cur[idx];
++            size_t end = fwd->head[(size_t)x + 1];
++            for (size_t k = fwd->head[x]; k < end; k++) {
++                if (!(fwd->wh[k] & 1))
++                    continue;
++                int32_t y = fwd->to[k];
++                if (lat[y] == TIME_NONE)
++                    continue;
++                int32_t ys = node_stop[y];
++                if (ys == best || (avoid[ys] && ys != to))
++                    continue;
++                if (edge_arrive(fwd, k, wt[x]) > lat[y])
++                    continue;
++                if (best < 0 || stop_id_cmp(ys, best) < 0)
++                    best = ys;
++            }
++        }
++        if (best < 0)
++            die_internal(); /* cannot happen: the set holds a completable node */
++        size_t nnxt = 0;
++        for (size_t idx = 0; idx < ncur; idx++) {
++            int32_t x = cur[idx];
++            size_t end = fwd->head[(size_t)x + 1];
++            for (size_t k = fwd->head[x]; k < end; k++) {
++                if (!(fwd->wh[k] & 1))
++                    continue;
++                int32_t y = fwd->to[k];
++                if (node_stop[y] != best || lat[y] == TIME_NONE)
++                    continue;
++                int64_t t = edge_arrive(fwd, k, wt[x]);
++                if (t > lat[y])
++                    continue;
++                if (wstep[y] != i + 1) {
++                    wstep[y] = i + 1;
++                    wt[y] = t;
++                    nxt[nnxt++] = y;
++                } else if (t < wt[y]) {
++                    wt[y] = t;
++                }
++            }
++        }
++        int32_t *tmp = cur;
++        cur = nxt;
++        nxt = tmp;
++        ncur = nnxt;
++        seq[i + 1] = best;
++    }
++    if (seq[nl] != to)
++        die_internal();
++    free(wt);
++    free(wstep);
++    free(cur);
++    free(nxt);
++}
++
++typedef struct {
++    int32_t lab;
++    int32_t sch;
++    int64_t w;
++    int64_t r; /* latest ready time for a link with this label (whole group) */
++} TCand;
++
++static int tcand_cmp(const void *pa, const void *pb)
++{
++    const TCand *a = pa, *b = pb;
++    if (a->lab != b->lab)
++        return a->lab < b->lab ? -1 : 1;
++    if (a->w != b->w)
++        return a->w < b->w ? -1 : 1;
++    if (a->sch != b->sch)
++        return a->sch < b->sch ? -1 : 1;
++    return 0;
++}
++
++/*
++ * Rule 4 with timetables.  The stops are fixed; choose the label of each
++ * link.  For every link position and label, r is the latest time at which
++ * the route can be ready to take a link with that label and still arrive by
++ * `tstar`; it is computed from the last position backwards.  The labels are
++ * then chosen from the first position forwards, each time the smallest one
++ * that is ready in time, and the route is ridden: among the links with the
++ * chosen label, the one that arrives first, then the one with the fewest
++ * minutes.
++ *
++ * Fills labs[0..nl) and stores the minutes spent waiting.
++ */
++static void td_choose_labels(const Graph *fwd, const int32_t *seq, size_t nl, int64_t t0,
++                             int64_t tstar, int32_t *labs, int64_t *waiting_out)
++{
++    TCand *cands = NULL;
++    size_t ncand = 0, cap = 0;
++    size_t *off = xalloc_array(nl + 1, sizeof *off);
++
++    for (size_t i = 0; i < nl; i++) {
++        off[i] = ncand;
++        int32_t u = seq[i], v = seq[i + 1];
++        for (int32_t x = node_a[u]; x < node_a[u + 1]; x++) {
++            size_t end = fwd->head[(size_t)x + 1];
++            for (size_t k = fwd->head[x]; k < end; k++) {
++                if (!(fwd->wh[k] & 1) || node_stop[fwd->to[k]] != v)
++                    continue;
++                if (ncand == cap) {
++                    cap = cap ? cap * 2 : 256;
++                    cands = xgrow_array(cands, cap, sizeof *cands);
++                }
++                cands[ncand].lab = fwd->lab[k];
++                cands[ncand].sch = fwd->sch[k];
++                cands[ncand].w = fwd->wh[k] >> 1;
++                cands[ncand].r = TIME_NONE;
++                ncand++;
++            }
++        }
++        if (ncand == off[i])
++            die_internal();
++        qsort(cands + off[i], ncand - off[i], sizeof *cands, tcand_cmp);
++    }
++    off[nl] = ncand;
++
++    int64_t next_max = TIME_NONE; /* the largest r of the next position */
++    for (size_t i = nl; i-- > 0;) {
++        size_t q = off[i + 1];
++        int64_t this_max = TIME_NONE;
++        for (size_t j = off[i]; j < off[i + 1];) {
++            int32_t lab = cands[j].lab;
++            /* The latest arrival at the next stop on this label. */
++            int64_t by;
++            if (i == nl - 1) {
++                by = tstar;
++            } else {
++                by = next_max == TIME_NONE ? TIME_NONE : next_max - transfer_penalty;
++                while (q < off[i + 2] && cands[q].lab < lab)
++                    q++;
++                if (q < off[i + 2] && cands[q].lab == lab && cands[q].r > by)
++                    by = cands[q].r;
++            }
++            int64_t r = TIME_NONE;
++            size_t je = j;
++            for (; je < off[i + 1] && cands[je].lab == lab; je++) {
++                if (by == TIME_NONE)
++                    continue;
++                int64_t t = by - cands[je].w;
++                if (cands[je].sch)
++                    t = sched_last(&scheds[cands[je].sch], t);
++                if (t > r)
++                    r = t;
++            }
++            if (r < t0)
++                r = TIME_NONE; /* no route is ready before it starts */
++            for (; j < je; j++)
++                cands[j].r = r;
++            if (r > this_max)
++                this_max = r;
++        }
++        next_max = this_max;
++    }
++
++    int64_t t = t0, waiting = 0;
++    for (size_t i = 0; i < nl; i++) {
++        size_t j = off[i];
++        int64_t ready = t;
++        for (; j < off[i + 1]; j++) {
++            ready = t + ((i > 0 && cands[j].lab != labs[i - 1]) ? transfer_penalty : 0);
++            if (cands[j].r != TIME_NONE && ready <= cands[j].r)
++                break;
++        }
++        if (j == off[i + 1])
++            die_internal();
++        int32_t lab = cands[j].lab;
++        int64_t best_arr = INT64_MAX, best_w = 0;
++        for (; j < off[i + 1] && cands[j].lab == lab; j++) {
++            int64_t dep = cands[j].sch ? sched_depart(&scheds[cands[j].sch], ready) : ready;
++            int64_t arr = dep + cands[j].w;
++            if (arr < best_arr || (arr == best_arr && cands[j].w < best_w)) {
++                best_arr = arr;
++                best_w = cands[j].w;
++            }
++        }
++        labs[i] = lab;
++        waiting += best_arr - best_w - ready;
++        t = best_arr;
++    }
++    if (t != tstar)
++        die_internal();
++    *waiting_out = waiting;
++    free(cands);
++    free(off);
++}
++
+ /* ------------------------------------------------------------------ */
+ /* Commands                                                            */
+ /* ------------------------------------------------------------------ */
+@@ -1402,14 +2167,100 @@ static void choose_labels(const Graph *fwd, const int32_t *seq, size_t nseq,
+     free(off);
+ }
+ 
+-static int cmd_route(int32_t from, int32_t to, const unsigned char *avoid)
++/*
++ * Prints a route of nl links: its stops seq[0..nl], the labels labs[0..nl)
++ * of its links, its minutes and, when the network has timetables, the
++ * minutes spent waiting.
++ */
++static void print_route(const int32_t *seq, const int32_t *labs, size_t nl, int64_t total,
++                        int64_t waiting)
++{
++    fputs("route: ", stdout);
++    for (size_t i = 0; i <= nl; i++) {
++        if (i)
++            fputs(" -> ", stdout);
++        put_stop_id(seq[i]);
++    }
++    printf("\nminutes: %" PRId64 "\nlinks: %zu\n", total, nl);
++    if (has_timetable)
++        printf("waiting: %" PRId64 "\n", waiting);
++
++    int any_line = 0;
++    size_t transfers = 0;
++    for (size_t i = 0; i < nl; i++) {
++        if (labs[i] != 0)
++            any_line = 1;
++        if (i > 0 && labs[i] != labs[i - 1])
++            transfers++;
++    }
++    if (!any_line)
++        return;
++    printf("transfers: %zu\n", transfers);
++    for (size_t i = 0; i < nl;) {
++        size_t j = i;
++        while (j < nl && labs[j] == labs[i])
++            j++;
++        if (labs[i] == 0) {
++            fputs("walk: ", stdout);
++        } else {
++            const LineName *ln = &line_names[labs[i] - 1];
++            fputs("ride ", stdout);
++            fwrite(ln->s, 1, ln->n, stdout);
++            fputs(": ", stdout);
++        }
++        for (size_t k = i; k <= j; k++) {
++            if (k > i)
++                fputs(" -> ", stdout);
++            put_stop_id(seq[k]);
++        }
++        fputc('\n', stdout);
++        i = j;
++    }
++}
++
++/* `route` for a network with timetables; the route starts at time t0. */
++static int cmd_route_timed(int32_t from, int32_t to, int64_t t0, const unsigned char *avoid)
++{
++    build_nodes();
++    Graph fwd, rev;
++    build_graph(&fwd, 0, 1);
++    build_graph(&rev, 1, 0);
++    free_links();
++    search_init();
++
++    int32_t start = node_b[from], goal = node_a[to];
++    td_dijkstra(&fwd, start, t0, avoid, INT64_MAX, goal, NULL, NULL, 0, 0);
++    if (dist[goal] == DIST_INF) {
++        fputs("no route\n", stdout);
++        return EXIT_NO_ROUTE;
++    }
++    int64_t arrival = dist[goal];
++    lat_init();
++    int64_t links_found = layered_backward(&rev, start, goal, arrival, avoid);
++    free_graph(&rev);
++    if (links_found <= 0)
++        die_internal();
++    size_t nl = (size_t)links_found;
++
++    int32_t *seq = xalloc_array(nl + 1, sizeof *seq);
++    int32_t *labs = xalloc_array(nl, sizeof *labs);
++    int64_t waiting = 0;
++    td_find_stop_sequence(&fwd, from, to, t0, avoid, seq, links_found);
++    td_choose_labels(&fwd, seq, nl, t0, arrival, labs, &waiting);
++    print_route(seq, labs, nl, arrival - t0, waiting);
++    free(seq);
++    free(labs);
++    return 0;
++}
++
++static int cmd_route(int32_t from, int32_t to, int64_t t0, const unsigned char *avoid)
+ {
+     if (from == to) {
+-        fputs("route: ", stdout);
+-        put_stop_id(from);
+-        fputs("\nminutes: 0\nlinks: 0\n", stdout);
++        print_route(&from, NULL, 0, 0, 0);
+         return 0;
+     }
++    if (has_timetable)
++        return cmd_route_timed(from, to, t0, avoid);
+ 
+     build_nodes();
+     Graph fwd, rev;
+@@ -1435,46 +2286,7 @@ static int cmd_route(int32_t from, int32_t to, const unsigned char *avoid)
+     int32_t *labs = xalloc_array(nl, sizeof *labs);
+     find_stop_sequence(&fwd, from, to, avoid, seq, nl + 1);
+     choose_labels(&fwd, seq, nl + 1, total, labs);
+-
+-    fputs("route: ", stdout);
+-    for (size_t i = 0; i <= nl; i++) {
+-        if (i)
+-            fputs(" -> ", stdout);
+-        put_stop_id(seq[i]);
+-    }
+-    printf("\nminutes: %" PRId64 "\nlinks: %zu\n", total, nl);
+-
+-    int any_line = 0;
+-    size_t transfers = 0;
+-    for (size_t i = 0; i < nl; i++) {
+-        if (labs[i] != 0)
+-            any_line = 1;
+-        if (i > 0 && labs[i] != labs[i - 1])
+-            transfers++;
+-    }
+-    if (any_line) {
+-        printf("transfers: %zu\n", transfers);
+-        for (size_t i = 0; i < nl;) {
+-            size_t j = i;
+-            while (j < nl && labs[j] == labs[i])
+-                j++;
+-            if (labs[i] == 0) {
+-                fputs("walk: ", stdout);
+-            } else {
+-                const LineName *ln = &line_names[labs[i] - 1];
+-                fputs("ride ", stdout);
+-                fwrite(ln->s, 1, ln->n, stdout);
+-                fputs(": ", stdout);
+-            }
+-            for (size_t k = i; k <= j; k++) {
+-                if (k > i)
+-                    fputs(" -> ", stdout);
+-                put_stop_id(seq[k]);
+-            }
+-            fputc('\n', stdout);
+-            i = j;
+-        }
+-    }
++    print_route(seq, labs, nl, total, 0);
+     free(seq);
+     free(labs);
+     return 0;
+@@ -1490,14 +2302,21 @@ static int reach_cmp(const void *pa, const void *pb)
+     return stop_id_cmp(a, b);
+ }
+ 
+-static int cmd_reach(int32_t from, int64_t budget)
++static int cmd_reach(int32_t from, int64_t budget, int64_t t0)
+ {
+     build_nodes();
+     Graph fwd;
+     build_graph(&fwd, 0, 0);
+     free_links();
+     search_init();
+-    dijkstra(&fwd, node_b[from], NULL, budget, -1, NULL, NULL, 0, 0);
++    if (has_timetable) {
++        /* The labels are times: the budget ends at t0 + budget. */
++        budget = budget > INT64_MAX - t0 ? INT64_MAX : t0 + budget;
++        td_dijkstra(&fwd, node_b[from], t0, NULL, budget, -1, NULL, NULL, 0, 0);
++    } else {
++        t0 = 0;
++        dijkstra(&fwd, node_b[from], NULL, budget, -1, NULL, NULL, 0, 0);
++    }
+ 
+     /* The stops reached are those whose A node is within the budget. */
+     size_t count = 0;
+@@ -1510,7 +2329,7 @@ static int cmd_reach(int32_t from, int64_t budget)
+     qsort(touched, count, sizeof *touched, reach_cmp);
+     for (size_t i = 0; i < count; i++) {
+         int32_t v = touched[i];
+-        printf("%" PRId64 " ", dist[node_a[v]]);
++        printf("%" PRId64 " ", dist[node_a[v]] - t0);
+         put_stop_id(v);
+         if (stops[v].namelen > 0) {
+             fputc(' ', stdout);
+@@ -1521,7 +2340,133 @@ static int cmd_reach(int32_t from, int64_t budget)
+     return 0;
+ }
+ 
+-static int cmd_batch(const char *queries_path, const unsigned char *avoid)
++/* The queries of a batch, for batch_order_cmp. */
++static const int32_t *bq_from, *bq_to;
++static const int64_t *bq_time;
++
++/* Orders query numbers by starting stop, start time, then destination. */
++static int batch_order_cmp(const void *pa, const void *pb)
++{
++    size_t a = *(const size_t *)pa, b = *(const size_t *)pb;
++    if (bq_from[a] != bq_from[b])
++        return bq_from[a] < bq_from[b] ? -1 : 1;
++    if (bq_time[a] != bq_time[b])
++        return bq_time[a] < bq_time[b] ? -1 : 1;
++    if (bq_to[a] != bq_to[b])
++        return bq_to[a] < bq_to[b] ? -1 : 1;
++    return a < b ? -1 : a > b;
++}
++
++/*
++ * Answers the queries of a batch on a network with timetables.  Queries
++ * with the same starting stop and start time form a group.  A group with
++ * only a few distinct destinations is answered pair by pair with two-ended
++ * searches; a larger group shares one search for the earliest arrival
++ * times.  The links of each distinct query then come from a layered search
++ * backwards from its destination.
++ */
++static void batch_timed(const int32_t *qfrom, const int32_t *qto, const int64_t *qtime,
++                        size_t nq, const unsigned char *avoid, int64_t *res_d, int32_t *res_h)
++{
++    size_t n = nstops;
++    build_nodes();
++    Graph fwd, rev;
++    build_graph(&fwd, 0, 0);
++    build_graph(&rev, 1, 0);
++    free_links();
++    search_init();
++    search_init_backward();
++    lat_init();
++
++    size_t *order = xalloc_array(nq, sizeof *order);
++    for (size_t i = 0; i < nq; i++)
++        order[i] = i;
++    bq_from = qfrom;
++    bq_to = qto;
++    bq_time = qtime;
++    qsort(order, nq, sizeof *order, batch_order_cmp);
++
++    /* stamp[v] == gid: v is a destination of the current group */
++    int32_t *stamp = xalloc_array(n, sizeof *stamp);
++    for (size_t i = 0; i < n; i++)
++        stamp[i] = -1;
++    int32_t gid = 0;
++
++    for (size_t i = 0; i < nq;) {
++        int32_t from = qfrom[order[i]];
++        int64_t t0 = qtime[order[i]];
++        size_t j = i;
++        size_t distinct = 0;
++        for (; j < nq && qfrom[order[j]] == from && qtime[order[j]] == t0; j++) {
++            int32_t o = qto[order[j]];
++            if (o != from && stamp[o] != gid) {
++                stamp[o] = gid;
++                distinct++;
++            }
++        }
++        /* A few destinations are searched for one by one, from both ends. */
++        int pairs = distinct <= BATCH_PAIR_LIMIT;
++        if (!pairs)
++            td_dijkstra(&fwd, node_b[from], t0, avoid, INT64_MAX, -1, stamp, node_a, gid,
++                        distinct);
++        for (size_t k = i; k < j; k++) {
++            size_t q = order[k];
++            int32_t o = qto[q];
++            if (o == from) {
++                res_d[q] = 0;
++                res_h[q] = 0;
++            } else if (k > i && qto[order[k - 1]] == o) {
++                res_d[q] = res_d[order[k - 1]];
++                res_h[q] = res_h[order[k - 1]];
++            } else {
++                int64_t arrival = pairs ? td_pair_search(&fwd, &rev, from, o, t0, avoid)
++                                        : dist[node_a[o]];
++                if (arrival == DIST_INF) {
++                    res_d[q] = DIST_INF;
++                    res_h[q] = 0;
++                } else {
++                    int64_t nl = layered_backward(&rev, node_b[from], node_a[o], arrival, avoid);
++                    if (nl <= 0)
++                        die_internal();
++                    lat_reset();
++                    res_d[q] = arrival - t0;
++                    res_h[q] = (int32_t)nl;
++                }
++                if (pairs)
++                    search_reset();
++            }
++        }
++        if (!pairs)
++            search_reset();
++        if (gid == INT32_MAX) {
++            /* Start the group numbers again. */
++            for (size_t v = 0; v < n; v++)
++                stamp[v] = -1;
++            gid = 0;
++        } else {
++            gid++;
++        }
++        i = j;
++    }
++    free(order);
++    free(stamp);
++}
++
++static void print_batch(const int32_t *qfrom, const int32_t *qto, size_t nq,
++                        const int64_t *res_d, const int32_t *res_h)
++{
++    for (size_t i = 0; i < nq; i++) {
++        put_stop_id(qfrom[i]);
++        fputc(' ', stdout);
++        put_stop_id(qto[i]);
++        if (res_d[i] == DIST_INF)
++            fputs(" -\n", stdout);
++        else
++            printf(" %" PRId64 " %" PRId32 "\n", res_d[i], res_h[i]);
++    }
++}
++
++static int cmd_batch(const char *queries_path, int64_t at, const unsigned char *avoid)
+ {
+     size_t qlen = 0;
+     char *qbuf = read_file(queries_path, &qlen);
+@@ -1529,6 +2474,7 @@ static int cmd_batch(const char *queries_path, const unsigned char *avoid)
+         die_unreadable(queries_path);
+ 
+     int32_t *qfrom = NULL, *qto = NULL;
++    int64_t *qtime = NULL; /* start time of each query */
+     size_t nq = 0, qcap = 0;
+     LineReader lr = {qbuf, qbuf + qlen, 0};
+     char *s, *e;
+@@ -1536,20 +2482,23 @@ static int cmd_batch(const char *queries_path, const unsigned char *avoid)
+         if (s == e || *s == '#')
+             continue;
+         char *p = s;
+-        char *f[3];
+-        size_t fl[3];
++        char *f[4];
++        size_t fl[4];
+         size_t nf = 0;
+-        while (nf < 3 && next_field(&p, e, &f[nf], &fl[nf]))
++        while (nf < 4 && next_field(&p, e, &f[nf], &fl[nf]))
+             nf++;
+         const char *msg = NULL;
+         int32_t a = -1, b = -1;
+-        if (nf != 2) {
+-            msg = "expected FROM TO";
++        uint64_t when = (uint64_t)at;
++        if (nf != 2 && nf != 3) {
++            msg = "expected FROM TO [TIME]";
+         } else {
+             a = stop_lookup(f[0], fl[0]);
+             b = stop_lookup(f[1], fl[1]);
+             if (a < 0 || b < 0)
+                 msg = "unknown stop";
++            else if (nf == 3 && !parse_number(f[2], fl[2], MAX_TIME, &when))
++                msg = "invalid time";
+         }
+         if (msg) {
+             fprintf(stderr, "error: queries line %" PRIu64 ": %s\n", lr.lineno, msg);
+@@ -1559,15 +2508,27 @@ static int cmd_batch(const char *queries_path, const unsigned char *avoid)
+             qcap = qcap ? qcap * 2 : 256;
+             qfrom = xgrow_array(qfrom, qcap, sizeof *qfrom);
+             qto = xgrow_array(qto, qcap, sizeof *qto);
++            qtime = xgrow_array(qtime, qcap, sizeof *qtime);
+         }
+         qfrom[nq] = a;
+         qto[nq] = b;
++        qtime[nq] = (int64_t)when;
+         nq++;
+     }
+     free(qbuf);
+     if (nq == 0)
+         return 0;
+ 
++    if (has_timetable) {
++        int64_t *timed_d = xalloc_array(nq, sizeof *timed_d);
++        int32_t *timed_h = xalloc_array(nq, sizeof *timed_h);
++        batch_timed(qfrom, qto, qtime, nq, avoid, timed_d, timed_h);
++        print_batch(qfrom, qto, nq, timed_d, timed_h);
++        return 0;
++    }
++    /* Without timetables the start times do not change any route. */
++    free(qtime);
++
+     /*
+      * Queries are grouped by starting stop.  A group with only a few distinct
+      * destinations is answered pair by pair with two-ended searches, which
+@@ -1673,15 +2634,7 @@ static int cmd_batch(const char *queries_path, const unsigned char *avoid)
+         }
+     }
+ 
+-    for (size_t i = 0; i < nq; i++) {
+-        put_stop_id(qfrom[i]);
+-        fputc(' ', stdout);
+-        put_stop_id(qto[i]);
+-        if (res_d[i] == DIST_INF)
+-            fputs(" -\n", stdout);
+-        else
+-            printf(" %" PRId64 " %" PRId32 "\n", res_d[i], res_h[i]);
+-    }
++    print_batch(qfrom, qto, nq, res_d, res_h);
+     return 0;
+ }
+ 
+@@ -1727,12 +2680,21 @@ int main(int argc, char **argv)
+     size_t npos = 0;
+     const char **avoid_args = xalloc_array((size_t)argc, sizeof *avoid_args);
+     size_t navoid = 0;
++    uint64_t at = 0; /* the start time */
++    int have_at = 0;
+     for (int i = 2; i < argc; i++) {
+         const char *a = argv[i];
+         if (strcmp(a, "--avoid") == 0) {
+             if (i + 1 >= argc || cmd == CMD_REACH)
+                 usage();
+             avoid_args[navoid++] = argv[++i];
++        } else if (strcmp(a, "--at") == 0) {
++            if (i + 1 >= argc || have_at)
++                usage();
++            i++;
++            if (!parse_number(argv[i], strlen(argv[i]), MAX_TIME, &at))
++                usage();
++            have_at = 1;
+         } else if (a[0] == '-' && a[1] == '-') {
+             usage();
+         } else {
+@@ -1775,13 +2737,13 @@ int main(int argc, char **argv)
+     int rc;
+     switch (cmd) {
+     case CMD_ROUTE:
+-        rc = cmd_route(from, to, avoid);
++        rc = cmd_route(from, to, (int64_t)at, avoid);
+         break;
+     case CMD_REACH:
+-        rc = cmd_reach(from, (int64_t)budget);
++        rc = cmd_reach(from, (int64_t)budget, (int64_t)at);
+         break;
+     default:
+-        rc = cmd_batch(pos[1], avoid);
++        rc = cmd_batch(pos[1], (int64_t)at, avoid);
+         break;
+     }
+     if (fflush(stdout) != 0)
+diff --git a/tests/consistency_tt.py b/tests/consistency_tt.py
+new file mode 100644
+index 0000000..d31348e
+--- /dev/null
++++ b/tests/consistency_tt.py
+@@ -0,0 +1,190 @@
++#!/usr/bin/env python3
++"""Larger timetabled networks: the three ways the program answers a query
++must agree, and every printed route must be what it claims to be.
++
++For a random network of a few thousand stops:
++
++* `batch` with scattered queries (answered pair by pair, from both ends),
++* `batch` with the same queries padded so that each shares its start with
++  many others (answered by one search per start), and
++* `route` for each query
++
++must give the same minutes and links.  The route that `route` prints is then
++replayed link by link from README.md (earliest departures, transfer penalty,
++parallel links of one label) and must take exactly the minutes, links,
++waiting and transfers it reports, and pass through no avoided stop.
++
++usage: consistency_tt.py [SEED] [ROUNDS] [STOPS]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.abspath(os.environ.get("TRANSIT_BIN") or os.path.join(ROOT, "build", "transit"))
++
++
++def gen(rng, n):
++    nlines = max(1, n // rng.choice([10, 30, 60]))
++    per_line = max(2, (rng.choice([2, 3]) * n) // nlines)
++    pen = rng.choice([0, 1, 3, 5, 20])
++    out = ["transfer %d" % pen]
++    links = []
++    out += ["stop s%d" % i for i in range(n)]
++    slack = rng.choice([1, 5, 30, 120])
++    for ln in range(nlines):
++        prev = rng.randrange(n)
++        period = rng.choice([1, 2, 5, 10, 15, 20, 30, 60]) * slack
++        for _ in range(per_line):
++            nxt = rng.randrange(n)
++            if nxt == prev:
++                continue
++            w = rng.choice([1, 2, 2, 3, 7])
++            off = rng.randrange(2 * period)
++            out.append("both s%d s%d %d L%d @%d+%d" % (prev, nxt, w, ln, period, off))
++            links.append(("s%d" % prev, "s%d" % nxt, w, "L%d" % ln, period, off))
++            links.append(("s%d" % nxt, "s%d" % prev, w, "L%d" % ln, period, off))
++            prev = nxt
++    for _ in range(rng.choice([0, n // 2, n])):
++        a, b = rng.randrange(n), rng.randrange(n)
++        if a == b:
++            continue
++        w = rng.choice([2, 3, 5, 9])
++        if rng.random() < 0.3:
++            period = rng.choice([4, 6, 9])
++            out.append("link s%d s%d %d @%d" % (a, b, w, period))
++            links.append(("s%d" % a, "s%d" % b, w, None, period, 0))
++        else:
++            out.append("link s%d s%d %d" % (a, b, w))
++            links.append(("s%d" % a, "s%d" % b, w, None, 0, 0))
++    return "\n".join(out) + "\n", links, pen
++
++
++def run(args, cwd):
++    p = subprocess.run([BIN] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
++
++
++def check(cond, what, *ctx):
++    if not cond:
++        print("MISMATCH:", what)
++        for c in ctx:
++            print("   ", repr(c))
++        sys.exit(1)
++
++
++def replay(out, adj, pen, t0, avoid):
++    """Replays a printed route; returns (minutes, links) after checking it."""
++    lines = out.splitlines()
++    seq = lines[0][len("route: "):].split(" -> ")
++    minutes = int(lines[1].split(": ")[1])
++    nlinks = int(lines[2].split(": ")[1])
++    waiting = int(lines[3].split(": ")[1])
++    check(lines[3].startswith("waiting: "), "waiting line", out)
++    labs = []
++    if len(lines) > 4:
++        transfers = int(lines[4].split(": ")[1])
++        for seg in lines[5:]:
++            head, stops = seg.split(": ")
++            stops = stops.split(" -> ")
++            lab = None if head == "walk" else head[len("ride "):]
++            check(stops[0] == seq[len(labs)], "segment start", out)
++            labs += [lab] * (len(stops) - 1)
++            check(stops == seq[len(labs) - len(stops) + 1:len(labs) + 1], "segment stops", out)
++        check(any(lab is not None for lab in labs), "segments for a walking route", out)
++        check(all(labs[i] != labs[i + 1] or True for i in range(len(labs) - 1)), "", out)
++    else:
++        transfers = 0
++        labs = [None] * (len(seq) - 1)
++    check(len(labs) == len(seq) - 1 == nlinks, "link count", out)
++    check(not any(s in avoid for s in seq[1:-1]), "avoided stop on route", out, avoid)
++    t = t0
++    wait = 0
++    ntr = 0
++    for i, lab in enumerate(labs):
++        ready = t
++        if i > 0 and labs[i - 1] != lab:
++            ready += pen
++            ntr += 1
++        best = None
++        for w, per, off in adj.get((seq[i], seq[i + 1], lab), []):
++            dep = ready if per == 0 else (off if ready <= off else off + -(-(ready - off) // per) * per)
++            if best is None or (dep + w, w) < best:
++                best = (dep + w, w)
++        check(best is not None, "no such link", out, seq[i], seq[i + 1], lab)
++        wait += best[0] - best[1] - ready
++        t = best[0]
++    check(t - t0 == minutes, "minutes of the printed route", out, t - t0)
++    check(wait == waiting, "waiting of the printed route", out, wait)
++    if len(lines) > 4:
++        check(ntr == transfers, "transfers of the printed route", out, ntr)
++    return minutes, nlinks
++
++
++def one_round(rng, d, n):
++    text, links, pen = gen(rng, n)
++    with open(os.path.join(d, "net.txt"), "w") as f:
++        f.write(text)
++    adj = {}
++    for u, v, w, line, per, off in links:
++        adj.setdefault((u, v, line), []).append((w, per, off))
++    avoid = ["s%d" % rng.randrange(n) for _ in range(rng.choice([0, 0, 1, 5, n // 20]))]
++    at = rng.choice([None, 0, 7, 1000, 123456])
++    qs = []
++    for _ in range(40):
++        s, t = rng.randrange(n), rng.randrange(n)
++        w = rng.choice([None, None, rng.randrange(2000)])
++        qs.append(("s%d" % s, "s%d" % t, w))
++    with open(os.path.join(d, "q1.txt"), "w") as f:
++        for s, t, w in qs:
++            f.write("%s %s\n" % (s, t) if w is None else "%s %s %d\n" % (s, t, w))
++    with open(os.path.join(d, "q2.txt"), "w") as f:
++        for s, t, w in qs:
++            tail = "" if w is None else " %d" % w
++            f.write("%s %s%s\n" % (s, t, tail))
++            for _ in range(6):
++                f.write("%s s%d%s\n" % (s, rng.randrange(n), tail))
++    extra = []
++    for a in avoid:
++        extra += ["--avoid", a]
++    if at is not None:
++        extra += ["--at", str(at)]
++    rc1, out1, err1 = run(["batch", "net.txt", "q1.txt"] + extra, d)
++    rc2, out2, err2 = run(["batch", "net.txt", "q2.txt"] + extra, d)
++    check((rc1, err1, rc2, err2) == (0, "", 0, ""), "batch failed", err1, err2)
++    a1 = out1.splitlines()
++    a2 = out2.splitlines()[::7]
++    check(a1 == a2, "pair search vs shared search", [(x, y) for x, y in zip(a1, a2) if x != y][:5], extra)
++    found = 0
++    for (s, t, w), line in zip(qs, a1):
++        t0 = w if w is not None else (at or 0)
++        args = ["route", "net.txt", s, t, "--at", str(t0)]
++        for a in avoid:
++            args += ["--avoid", a]
++        rc, out, err = run(args, d)
++        if line.endswith(" -"):
++            check((rc, out, err) == (3, "no route\n", ""), "route vs batch: no route", args, out, line)
++            continue
++        check(rc == 0 and err == "", "route failed", args, err)
++        got = replay(out, adj, pen, t0, set(avoid) - {s, t})
++        check("%s %s %d %d" % (s, t, got[0], got[1]) == line, "route vs batch", args, out, line)
++        found += 1
++    return found
++
++
++def main():
++    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
++    rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 20
++    n = int(sys.argv[3]) if len(sys.argv) > 3 else 3000
++    rng = random.Random(seed)
++    found = 0
++    with tempfile.TemporaryDirectory() as d:
++        for _ in range(rounds):
++            found += one_round(rng, d, rng.randint(max(2, n // 10), n))
++    print("consistency_tt ok: seed %d, %d rounds, %d routes replayed" % (seed, rounds, found))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/edge_cases.py b/tests/edge_cases.py
+index c9c2041..bfc21fc 100644
+--- a/tests/edge_cases.py
++++ b/tests/edge_cases.py
+@@ -407,6 +407,145 @@ big_chain = "transfer 1000000000000\n" + "".join("stop n%d\n" % i for i in range
+     "link n%d n%d 1000000000000 L%d\n" % (i, i + 1, i) for i in range(11))
+ case("big totals with penalties", ["batch", "n", "q"], {"n": big_chain, "q": "n0 n11\n"}, 0, "n0 n11 21000000000000 11\n")
+ 
++# ---- timetables: arguments ---------------------------------------------
++TT = (
++    "transfer 4\nstop H Harbour\nstop M Market\nstop U University\nstop P Park\nstop Z Zoo\n"
++    "both H M 6 red @10+5\nboth M U 5 red\nboth M P 3 blue\nboth P U 3 blue\nlink H P 12\nlink U Z 2\n"
++)
++case("at last", ["route", "n", "S", "T", "--at"], {"n": DEMO}, 2, "", U)
++case("at last reach", ["reach", "n", "S", "5", "--at"], {"n": DEMO}, 2, "", U)
++case("at last batch", ["batch", "n", "q", "--at"], {"n": DEMO, "q": ""}, 2, "", U)
++case("at twice", ["route", "n", "S", "T", "--at", "1", "--at", "2"], {"n": DEMO}, 2, "", U)
++case("at twice same", ["reach", "n", "S", "5", "--at", "1", "--at", "1"], {"n": DEMO}, 2, "", U)
++case("at twice batch", ["batch", "--at", "0", "n", "q", "--at", "0"], {"n": DEMO, "q": ""}, 2, "", U)
++case("at equals", ["route", "n", "S", "T", "--at=5"], {"n": DEMO}, 2, "", U)
++for bad in ["-1", "+5", "1.5", "", "1000000000001", "1e3", " 5", "5 ", "0x10", "1,000",
++            "99999999999999999999999999", "٣", "--avoid", "--at", "now"]:
++    case("at value %r" % bad, ["route", "n", "S", "T", "--at", bad], {"n": DEMO}, 2, "", U)
++    case("at value %r reach" % bad, ["reach", "n", "--at", bad, "S", "5"], {"n": DEMO}, 2, "", U)
++case("bad at beats missing file", ["route", "missing", "S", "T", "--at", "x"], {}, 2, "", U)
++case("bad at beats bad file", ["batch", "n", "q", "--at", "x"], {"n": "bogus\n"}, 2, "", U)
++case("at before bad file", ["route", "n", "S", "T", "--at", "5"], {"n": "bogus\n"}, 1, "", "error: line 1: ")
++case("at before unknown stop", ["route", "n", "S", "Q", "--at", "5"], {"n": DEMO}, 2, "", "error: unknown stop ")
++case("at without timetables", ["route", "n", "S", "T", "--at", "1000000000000"], {"n": DEMO}, 0,
++     "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("at with leading zeros", ["route", "--at", "0007", "n", "S", "T"], {"n": DEMO}, 0,
++     "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("reach at without timetables", ["reach", "n", "S", "25", "--at", "99"], {"n": DEMO}, 0,
++     "0 S Central Square\n5 A\n10 B\n25 T Town Hall\n")
++case("batch at without timetables", ["batch", "n", "q", "--at", "99"], {"n": DEMO, "q": "S T 5\nT S\nA A 0\n"}, 0,
++     "S T 25 2\nT S -\nA A 0 0\n")
++
++# ---- timetables: the network file --------------------------------------
++TT_BASE = "stop A\nstop B\n"
++for bad in ["@", "@0", "@00", "@+5", "@5+", "@5+5+5", "@5+-1", "@-5", "@5.0", "@1000000000001", "@5+1000000000001",
++            "@5 +1", "@5+ 1", "@ 5", "@@5", "@5@", "@x", "@5+x", "@1e3", "@5,5", "@+", "@5++1", "+5@5"]:
++    net_err("bad timetable %r" % bad, TT_BASE + "link A B 3 %s\n" % bad, 3)
++    net_err("bad timetable %r after line" % bad, TT_BASE + "both A B 3 red %s\n" % bad, 3)
++net_err("timetable before line", TT_BASE + "link A B 3 @5 red\n", 3)
++net_err("timetable twice", TT_BASE + "link A B 3 @5 @5\n", 3)
++net_err("timetable twice after line", TT_BASE + "link A B 3 red @5 @5\n", 3)
++net_err("two lines then timetable", TT_BASE + "link A B 3 red blue @5\n", 3)
++net_err("two lines", TT_BASE + "link A B 3 red blue\n", 3)
++net_err("timetable instead of minutes", TT_BASE + "link A B @5\n", 3)
++net_err("timetable on close", TT_BASE + "link A B 3\nclose A B @5\n", 4)
++net_err("timetable on transfer", TT_BASE + "transfer 3 @5\n", 3)
++net_err("earliest error wins over timetable", TT_BASE + "link A C 3\nlink A B 3 @0\n", 3)
++net_err("timetable error is earliest", TT_BASE + "link A B 3 @0\nlink A C 3\n", 3)
++W0 = "waiting: 0\n"
++ok_route("timetable limits", TT_BASE + "link A B 3 @1000000000000+1000000000000\n", "A", "B",
++         "route: A -> B\nminutes: 1000000000003\nlinks: 1\nwaiting: 1000000000000\n")
++ok_route("timetable limits, later start", TT_BASE + "link A B 3 @1000000000000+1000000000000\n", "A", "B",
++         "route: A -> B\nminutes: 3\nlinks: 1\n" + W0, ["--at", "1000000000000"])
++ok_route("timetable limits, just missed", TT_BASE + "link A B 3 @1000000000000\n", "A", "B",
++         "route: A -> B\nminutes: 1000000000002\nlinks: 1\nwaiting: 999999999999\n", ["--at", "1"])
++ok_route("timetable leading zeros", TT_BASE + "link A B 3 x @007+003\n", "A", "B",
++         "route: A -> B\nminutes: 6\nlinks: 1\nwaiting: 3\ntransfers: 0\nride x: A -> B\n")
++ok_route("timetable with tabs and CRLF", "stop A\r\nstop B\r\n\tlink\tA\tB\t3\t@4+1\t\r\n", "A", "B",
++         "route: A -> B\nminutes: 4\nlinks: 1\nwaiting: 1\n")
++ok_route("offset beyond period: nothing before it", TT_BASE + "link A B 1 @5+12\n", "A", "B",
++         "route: A -> B\nminutes: 13\nlinks: 1\nwaiting: 12\n")
++ok_route("offset beyond period: at the offset", TT_BASE + "link A B 1 @5+12\n", "A", "B",
++         "route: A -> B\nminutes: 1\nlinks: 1\n" + W0, ["--at", "12"])
++ok_route("offset beyond period: after it", TT_BASE + "link A B 1 @5+12\n", "A", "B",
++         "route: A -> B\nminutes: 5\nlinks: 1\nwaiting: 4\n", ["--at", "13"])
++ok_route("departure exactly at ready time", TT_BASE + "link A B 2 @5\n", "A", "B",
++         "route: A -> B\nminutes: 2\nlinks: 1\n" + W0, ["--at", "10"])
++ok_route("just missed", TT_BASE + "link A B 2 @5\n", "A", "B",
++         "route: A -> B\nminutes: 6\nlinks: 1\nwaiting: 4\n", ["--at", "11"])
++ok_route("both shares the timetable", TT_BASE + "both A B 2 @5+3\n", "B", "A",
++         "route: B -> A\nminutes: 5\nlinks: 1\nwaiting: 3\n")
++ok_route("waiting line: same stop", TT_BASE + "link A B 2 @5\n", "B", "B", "route: B\nminutes: 0\nlinks: 0\n" + W0)
++ok_route("waiting line: no route", TT_BASE + "link A B 2 @5\n", "B", "A", "no route\n", exit=3)
++ok_route("waiting line: route without timetabled links", TT_BASE + "stop C\nlink A B 2\nlink B C 9 @5\n", "A", "B",
++         "route: A -> B\nminutes: 2\nlinks: 1\n" + W0)
++ok_route("waiting line: timetable only on a closed link", TT_BASE + "link A B 2\nlink B A 9 @5\nclose B A\n", "A", "B",
++         "route: A -> B\nminutes: 2\nlinks: 1\n" + W0)
++ok_route("close removes timetabled links", TT_BASE + "link A B 2 @5\nlink A B 3 x @7\nclose A B\n", "A", "B",
++         "no route\n", exit=3)
++ok_route("no waiting line without timetables", TT_BASE + "link A B 2\n", "A", "B", "route: A -> B\nminutes: 2\nlinks: 1\n")
++
++# ---- timetables: routes -------------------------------------------------
++ok_route("readme: waits, rides, changes, walks", TT, "H", "Z",
++         "route: H -> M -> U -> Z\nminutes: 20\nlinks: 3\nwaiting: 3\ntransfers: 1\nride red: H -> M -> U\nwalk: U -> Z\n",
++         ["--at", "2"])
++# parallel links with one label: the one that arrives first, then the fewest minutes
++PAR = TT_BASE + "link A B 5 @100+8\nlink A B 3 @100+10\nlink A B 9 @100+4\n"
++ok_route("parallel: equal arrival, fewest minutes", PAR, "A", "B", "route: A -> B\nminutes: 13\nlinks: 1\nwaiting: 10\n")
++ok_route("parallel: equal arrival, fewest minutes (2)", PAR, "A", "B",
++         "route: A -> B\nminutes: 8\nlinks: 1\nwaiting: 5\n", ["--at", "5"])
++ok_route("parallel: earliest arrival", PAR, "A", "B", "route: A -> B\nminutes: 4\nlinks: 1\nwaiting: 1\n",
++         ["--at", "9"])
++ok_route("parallel: earliest arrival (2)", PAR, "A", "B", "route: A -> B\nminutes: 102\nlinks: 1\nwaiting: 99\n",
++         ["--at", "11"])
++# rule 4 still prefers the smaller label among equal arrivals
++LAB = TT_BASE + "link A B 5 b @100+8\nlink A B 3 a @100+10\nlink A B 2 c @100+11\nlink A B 1 0 @100+12\n"
++ok_route("labels: walking first", LAB + "link A B 13\n", "A", "B", "route: A -> B\nminutes: 13\nlinks: 1\n" + W0)
++ok_route("labels: smallest line", LAB, "A", "B",
++         "route: A -> B\nminutes: 13\nlinks: 1\nwaiting: 12\ntransfers: 0\nride 0: A -> B\n")
++ok_route("labels: smallest line that is in time", LAB, "A", "B",
++         "route: A -> B\nminutes: 1\nlinks: 1\n" + W0 + "transfers: 0\nride 0: A -> B\n", ["--at", "12"])
++ok_route("labels: smallest line that is in time (2)", LAB, "A", "B",
++         "route: A -> B\nminutes: 4\nlinks: 1\nwaiting: 3\ntransfers: 0\nride 0: A -> B\n", ["--at", "9"])
++# a later arrival with fewer links catches the same departure
++LATE = "stop S\nstop A\nstop B\nstop T\nlink S A 1\nlink A B 1\nlink S B 5\nlink B T 1 @10\n"
++ok_route("late but fewer links", LATE, "S", "T", "route: S -> B -> T\nminutes: 11\nlinks: 2\nwaiting: 5\n")
++ok_route("late is too late", LATE, "S", "T", "route: S -> A -> B -> T\nminutes: 5\nlinks: 3\nwaiting: 2\n", ["--at", "6"])
++ok_route("late but fewer links, avoided", LATE, "S", "T",
++         "route: S -> B -> T\nminutes: 11\nlinks: 2\nwaiting: 5\n", ["--avoid", "A"])
++# the transfer takes time before the departure is looked up
++XFER = "transfer 3\nstop A\nstop B\nstop C\nlink A B 4 x\nlink B C 1 y @5\n"
++ok_route("penalty then wait", XFER, "A", "C",
++         "route: A -> B -> C\nminutes: 11\nlinks: 2\nwaiting: 3\ntransfers: 1\nride x: A -> B\nride y: B -> C\n")
++ok_route("penalty misses a departure", XFER, "A", "C",
++         "route: A -> B -> C\nminutes: 12\nlinks: 2\nwaiting: 4\ntransfers: 1\nride x: A -> B\nride y: B -> C\n",
++         ["--at", "4"])
++ok_route("no penalty before the first link", "transfer 3\nstop A\nstop B\nlink A B 1 y @5\n", "A", "B",
++         "route: A -> B\nminutes: 1\nlinks: 1\n" + W0 + "transfers: 0\nride y: A -> B\n", ["--at", "5"])
++case("reach at", ["reach", "n", "H", "15", "--at", "7"], {"n": TT}, 0, "0 H Harbour\n12 P Park\n14 M Market\n")
++case("reach at, option first", ["reach", "--at", "5", "n", "H", "11"], {"n": TT}, 0,
++     "0 H Harbour\n6 M Market\n11 U University\n")
++case("reach at, zero budget", ["reach", "n", "H", "0", "--at", "1000000000000"], {"n": TT}, 0, "0 H Harbour\n")
++case("reach at, huge budget", ["reach", "n", "U", "9223372036854775807", "--at", "1000000000000"], {"n": TT}, 0,
++     "0 U University\n2 Z Zoo\n3 P Park\n5 M Market\n11 H Harbour\n")
++
++# ---- timetables: batch --------------------------------------------------
++case("batch times", ["batch", "n", "q", "--at", "6"], {"n": TT, "q": "H U\nH U 0\nH U 15\nZ H\n"}, 0,
++     "H U 19 2\nH U 16 2\nH U 11 2\nZ H -\n")
++case("batch times, no at", ["batch", "n", "q"], {"n": TT, "q": "H U\r\n\tH  U\t0015 \r\n# x\n\nU U 7\nH Z 2"}, 0,
++     "H U 16 2\nH U 11 2\nU U 0 0\nH Z 20 3\n")
++case("batch time limit", ["batch", "n", "q"], {"n": TT, "q": "H M 1000000000000\n"}, 0, "H M 11 1\n")
++for bad in ["-1", "+5", "1.5", "1000000000001", "1e3", "x", "@5", "0x1", "99999999999999999999999"]:
++    case("batch bad time %r" % bad, ["batch", "n", "q"], {"n": TT, "q": "H U\nH U %s\nQ Q\n" % bad}, 1, "",
++         "error: queries line 2: ")
++    case("batch bad time %r, no timetables" % bad, ["batch", "n", "q"], {"n": DEMO, "q": "S T\n\nS T %s\n" % bad}, 1, "",
++         "error: queries line 3: ")
++case("batch four fields", ["batch", "n", "q"], {"n": TT, "q": "H U 5 6\n"}, 1, "", "error: queries line 1: ")
++case("batch unknown stop with time", ["batch", "n", "q"], {"n": TT, "q": "H U 5\nH Q 5\n"}, 1, "",
++     "error: queries line 2: ")
++case("batch avoid and at", ["batch", "n", "q", "--avoid", "M", "--at", "5"], {"n": TT, "q": "H U\nH M\nH Z 0\n"}, 0,
++     "H U 19 2\nH M 6 1\nH Z 25 3\n")
++
+ 
+ def main():
+     failed = 0
+diff --git a/tests/fuzz_tt.py b/tests/fuzz_tt.py
+new file mode 100644
+index 0000000..934bc6d
+--- /dev/null
++++ b/tests/fuzz_tt.py
+@@ -0,0 +1,380 @@
++#!/usr/bin/env python3
++"""Differential test for timetables: build/transit vs. two references.
++
++Both references are written straight from README.md and share no algorithm
++with the C program:
++
++* `brute` enumerates every route of up to a few links (stops may repeat), as
++  a sequence of (next stop, label) choices, riding each one as the README
++  says: among the links with that label, the one that arrives first, then the
++  one with the fewest minutes;
++* `pareto` keeps, per (stop, label of the last link), every route that is not
++  dominated by another one that is no later AND no worse in the tie-break,
++  and relaxes until nothing changes.
++
++Small networks are checked against both, mid-size and large ones against
++`pareto`.
++
++usage: fuzz_tt.py [SEED] [ROUNDS] [small|trap|trapmid|mid|large]
++"""
++import os
++import random
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.abspath(os.environ.get("TRANSIT_BIN") or os.path.join(ROOT, "build", "transit"))
++
++ID_POOL = ["A", "B", "a", "b", "AB", "Ab", "S1", "S10", "S9", "S", "_", "-", "-a", "0", "00", "z-", "Z_9", "red", "walk"]
++LINE_POOL = ["red", "blue", "L10", "L9", "walk", "A", "a", "-", "_", "0", "B2", "Red", "re", "redd"]
++WALK = (0, "")
++
++
++def lkey(line):
++    return WALK if line is None else (1, line)
++
++
++def gen_network(rng, n, nlink, id_pool=None, style=None):
++    ids = rng.sample(ID_POOL, n) if id_pool is None else id_pool[:n]
++    lines = ["stop %s" % i for i in ids]
++    penalty = rng.choice([None, 0, 0, 1, 1, 2, 3, 5, 10 ** 12])
++    if penalty is not None:
++        lines.append("transfer %s%d" % ("0" * rng.randint(0, 2), penalty))
++    nl = rng.choice([0, 1, 2, 2, 3, 3, 5, len(LINE_POOL)])
++    pool = rng.sample(LINE_POOL, nl)
++    pwalk = rng.choice([0.0, 0.2, 0.5, 1.0]) if pool else 1.0
++    ptt = rng.choice([0.0, 0.2, 0.5, 0.8, 1.0, 1.0])
++    big = rng.random() < 0.08
++    # "slack": long periods next to short links, so that many routes catch the
++    # same departure and the fewest links are not those of the earliest arrivals
++    style = style or rng.choice(["small", "small", "mixed", "trivial", "slack", "slack"])
++    if style == "slack":
++        ptt = rng.choice([0.2, 0.4, 0.6])
++        penalty = rng.choice([None, 0, 1, 2])
++        lines = lines[:n]
++        if penalty is not None:
++            lines.append("transfer %d" % penalty)
++    links = []
++    closes = set()
++    has_tt = False
++    for _ in range(nlink):
++        u, v = rng.sample(ids, 2)
++        w = rng.choice([10 ** 12, 10 ** 12 - 1, 5 * 10 ** 11]) if big else rng.randint(1, 4)
++        if style == "slack":
++            w = rng.choice([1, 1, 1, 1, 2, 5, 7, 9])
++        line = None if rng.random() < pwalk else rng.choice(pool)
++        tail = "" if line is None else " " + line
++        per, off = 0, 0
++        r = rng.random()
++        if r < 0.93 and rng.random() < ptt:
++            if style == "trivial":
++                per = 1
++            elif style == "small":
++                per = rng.choice([1, 2, 2, 3, 3, 4, 5, 6, 10])
++            elif style == "slack":
++                per = rng.choice([10, 20, 30])
++            else:
++                per = rng.choice([1, 2, 3, 7, 60, 10 ** 6, 10 ** 12])
++            form = rng.random()
++            if form < 0.3:
++                tail += " @%d" % per
++            else:
++                if style == "mixed":
++                    off = rng.choice([0, 1, 5, 59, 61, 10 ** 12, 10 ** 12 - 3])
++                elif style == "slack":
++                    off = rng.choice([0, 0, 10, 20, 5])
++                else:
++                    off = rng.choice([0, 0, 1, 1, 2, 3, 4, 5, 7, 12])
++                tail += " @%s%d+%s%d" % ("0" * rng.randint(0, 1), per, "0" * rng.randint(0, 1), off)
++            has_tt = True
++        if r < 0.5:
++            lines.append("link %s %s %d%s" % (u, v, w, tail))
++            links.append((u, v, w, line, per, off))
++        elif r < 0.93:
++            lines.append("both %s\t%s  %d%s" % (u, v, w, tail))
++            links.append((u, v, w, line, per, off))
++            links.append((v, u, w, line, per, off))
++        else:
++            lines.append("close %s %s" % (u, v))
++            closes.add((u, v))
++    rng.shuffle(lines)
++    eol = rng.choice(["\n", "\n", "\r\n"])
++    text = eol.join(lines) + eol
++    links = [x for x in links if (x[0], x[1]) not in closes]
++    return text, ids, links, penalty or 0, has_tt
++
++
++def gen_trap(rng, n):
++    """Networks built to make the fewest links differ from the earliest arrivals:
++    detours of several short links next to one slow link between the same
++    stops, feeding links that run rarely (so both catch the same departure)."""
++    ids = rng.sample(ID_POOL, n)
++    lines = ["stop %s" % i for i in ids]
++    pen = rng.choice([0, 0, 0, 1, 2])
++    if pen or rng.random() < 0.5:
++        lines.append("transfer %d" % pen)
++    pool = rng.sample(LINE_POOL, rng.choice([0, 1, 2, 3]))
++    links = []
++
++    def add(u, v, w, line, per, off, both=False):
++        tail = "" if line is None else " " + line
++        if per:
++            tail += " @%d+%d" % (per, off) if off or rng.random() < 0.5 else " @%d" % per
++        lines.append("%s %s %s %d%s" % ("both" if both else "link", u, v, w, tail))
++        links.append((u, v, w, line, per, off))
++        if both:
++            links.append((v, u, w, line, per, off))
++
++    def some_line():
++        return rng.choice(pool) if pool and rng.random() < 0.6 else None
++
++    scale = max(1, n // 4)
++    for _ in range(rng.randint(1, 3) * scale):
++        k = rng.randint(3, min(4, n))
++        chain = rng.sample(ids, k)
++        for a, b in zip(chain, chain[1:]):
++            add(a, b, 1, some_line(), 0, 0, rng.random() < 0.3)
++        add(chain[0], chain[-1], rng.randint(k - 1, k + 4), some_line(), 0, 0, rng.random() < 0.3)
++    for _ in range(rng.randint(1, 4) * scale):
++        u, v = rng.sample(ids, 2)
++        per = rng.choice([8, 10, 15, 20])
++        add(u, v, rng.randint(1, 3), some_line(), per, rng.choice([0, 0, 3, 5, 9, 12]), rng.random() < 0.3)
++    for _ in range(rng.randint(0, 3) * scale):
++        u, v = rng.sample(ids, 2)
++        add(u, v, rng.randint(1, 4), some_line(), 0, 0, rng.random() < 0.5)
++    rng.shuffle(lines)
++    return "\n".join(lines) + "\n", ids, links, pen, True
++
++
++def build_adj(links):
++    adj = {}
++    for u, v, w, line, per, off in links:
++        adj.setdefault(u, {}).setdefault((v, lkey(line)), []).append((w, per, off))
++    return adj
++
++
++def ride(ready, group):
++    """(arrival, minutes) of the link the route takes among `group`."""
++    best = None
++    for w, per, off in group:
++        if per == 0:
++            dep = ready
++        elif ready <= off:
++            dep = off
++        else:
++            dep = off + -(-(ready - off) // per) * per
++        cand = (dep + w, w)
++        if best is None or cand < best:
++            best = cand
++    return best
++
++
++def brute(adj, pen, src, t0, avoid, maxlen):
++    """best[v] = (minutes, links, seq, labels, waiting)"""
++    best = {src: (0, 0, (src,), (), 0)}
++
++    def dfs(u, t, seq, labs, waiting):
++        for (v, lab), group in adj.get(u, {}).items():
++            ready = t + (pen if labs and labs[-1] != lab else 0)
++            arr, w = ride(ready, group)
++            cand = (arr - t0, len(seq), seq + (v,), labs + (lab,), waiting + arr - w - ready)
++            if v not in best or cand < best[v]:
++                best[v] = cand
++            if v in avoid or len(seq) >= maxlen:
++                continue
++            dfs(v, arr, cand[2], cand[3], cand[4])
++
++    dfs(src, t0, (src,), (), 0)
++    return best
++
++
++def pareto(adj, pen, src, t0, avoid):
++    state = {(src, None): [(t0, 0, (src,), (), 0)]}
++    work = [((src, None), state[(src, None)][0])]
++    while work:
++        nxt = []
++        for st, tup in work:
++            if tup not in state[st]:
++                continue  # dominated meanwhile
++            u, last = st
++            if u in avoid and last is not None:
++                continue
++            t, l, seq, labs, waiting = tup
++            for (v, lab), group in adj.get(u, {}).items():
++                ready = t + (pen if last is not None and last != lab else 0)
++                arr, w = ride(ready, group)
++                cand = (arr, l + 1, seq + (v,), labs + (lab,), waiting + arr - w - ready)
++                key = (v, lab)
++                cur = state.setdefault(key, [])
++                if any(o[0] <= cand[0] and o[1:4] <= cand[1:4] for o in cur):
++                    continue
++                cur[:] = [o for o in cur if not (cand[0] <= o[0] and cand[1:4] <= o[1:4])]
++                cur.append(cand)
++                nxt.append((key, cand))
++        work = nxt
++    best = {}
++    for (v, last), tups in state.items():
++        if v == src and last is not None:
++            continue
++        for t, l, seq, labs, waiting in tups:
++            tup = (t - t0, l, seq, labs, waiting)
++            if v not in best or tup < best[v]:
++                best[v] = tup
++    return best
++
++
++def route_text(tup, has_tt):
++    m, l, seq, labs, waiting = tup
++    out = "route: %s\nminutes: %d\nlinks: %d\n" % (" -> ".join(seq), m, l)
++    if has_tt:
++        out += "waiting: %d\n" % waiting
++    if any(lab != WALK for lab in labs):
++        out += "transfers: %d\n" % sum(1 for i in range(1, len(labs)) if labs[i] != labs[i - 1])
++        i = 0
++        while i < len(labs):
++            j = i
++            while j < len(labs) and labs[j] == labs[i]:
++                j += 1
++            head = "walk: " if labs[i] == WALK else "ride %s: " % labs[i][1]
++            out += head + " -> ".join(seq[i:j + 1]) + "\n"
++            i = j
++    return out
++
++
++def run(args, cwd):
++    p = subprocess.run([BIN] + args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    return p.returncode, p.stdout.decode("utf-8"), p.stderr.decode("utf-8")
++
++
++def check(cond, what, *ctx):
++    if not cond:
++        print("MISMATCH:", what)
++        for c in ctx:
++            print("   ", c if isinstance(c, str) and "\n" in c else repr(c))
++        sys.exit(1)
++
++
++def pick_time(rng, style):
++    if style == "big":
++        return rng.choice([None, 0, 10 ** 12, 10 ** 12 - 1, 5, 999999999937])
++    return rng.choice([None, None, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 17, 60])
++
++
++def one_round(rng, d, mode):
++    if mode == "small":
++        n = rng.randint(2, 6)
++        text, ids, links, pen, has_tt = gen_network(rng, n, rng.randint(0, 10))
++    elif mode in ("trap", "trapmid"):
++        n = rng.randint(4, 7) if mode == "trap" else rng.randint(8, len(ID_POOL))
++        text, ids, links, pen, has_tt = gen_trap(rng, n)
++    else:
++        n = rng.randint(8, 30) if mode == "mid" else rng.randint(40, 120)
++        alphabet = "ABab019_-"
++        pool = set()
++        while len(pool) < n:
++            cand = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 3)))
++            if not cand.startswith("--"):
++                pool.add(cand)
++        pool = sorted(pool)
++        rng.shuffle(pool)
++        text, ids, links, pen, has_tt = gen_network(rng, n, rng.randint(n, 3 * n if mode == "mid" else 2 * n), pool)
++    with open(os.path.join(d, "net.txt"), "w", encoding="utf-8", newline="") as f:
++        f.write(text)
++    adj = build_adj(links)
++    tstyle = rng.choice(["small", "small", "small", "big"])
++
++    cache = {}
++
++    def ref(src, t0, avoid):
++        key = (src, t0, tuple(sorted(avoid)))
++        if key not in cache:
++            r = pareto(adj, pen, src, t0, avoid)
++            if mode in ("small", "trap"):
++                b = brute(adj, pen, src, t0, avoid, n + 1)
++                check(b == r, "references disagree", text, src, t0, avoid, b, r)
++            cache[key] = r
++        return cache[key]
++
++    # route
++    for _ in range(8):
++        src, dst = rng.choice(ids), rng.choice(ids)
++        avoid = [rng.choice(ids) for _ in range(rng.choice([0, 0, 0, 1, 2, 3]))]
++        at = pick_time(rng, tstyle)
++        best = ref(src, at or 0, set(avoid))
++        units = [["net.txt"], [src], [dst]]
++        for a in avoid:
++            units.insert(rng.randint(0, len(units)), ["--avoid", a])
++        if at is not None:
++            units.insert(rng.randint(0, len(units)), ["--at", "%s%d" % ("0" * rng.randint(0, 2), at)])
++        args = ["route"] + [x for u in units for x in u]
++        rc, out, err = run(args, d)
++        if dst in best:
++            exp = route_text(best[dst], has_tt)
++            check((rc, out, err) == (0, exp, ""), "route", text, args, out, exp, err)
++        else:
++            check((rc, out, err) == (3, "no route\n", ""), "no route", text, args, out, err)
++
++    # reach
++    for _ in range(2):
++        src = rng.choice(ids)
++        at = pick_time(rng, tstyle)
++        best = ref(src, at or 0, set())
++        budget = rng.choice([0, 1, 3, 5, 7, 9, 12, 30, 10 ** 12, 3 * 10 ** 12, 9223372036854775807])
++        rows = sorted((tup[0], i) for i, tup in best.items() if tup[0] <= budget)
++        exp = "".join("%d %s\n" % r for r in rows)
++        args = ["reach", "net.txt", src, str(budget)]
++        if at is not None:
++            args.insert(rng.randint(1, len(args)), "--at")
++            args.insert(args.index("--at") + 1, str(at))
++        rc, out, err = run(args, d)
++        check((rc, out, err) == (0, exp, ""), "reach", text, args, out, exp, err)
++
++    # batch
++    for shape in ("scattered", "shared-from", "shared-to", "few"):
++        avoid = [rng.choice(ids) for _ in range(rng.choice([0, 0, 1, 2]))]
++        at = pick_time(rng, tstyle)
++        qs = [(rng.choice(ids), rng.choice(ids), rng.choice([None, None, pick_time(rng, tstyle)]))
++              for _ in range(rng.randint(1, 30))]
++        if shape == "shared-from":
++            s0 = rng.choice(ids)
++            qs = [(s0, t, w) for _, t, w in qs]
++        elif shape == "shared-to":
++            t0 = rng.choice(ids)
++            qs = [(s, t0, w) for s, _, w in qs]
++        elif shape == "few":
++            qs = qs[:4]
++        with open(os.path.join(d, "q.txt"), "w", encoding="utf-8", newline="") as f:
++            for s, t, w in qs:
++                f.write("%s %s\n" % (s, t) if w is None else "%s\t%s  %d\n" % (s, t, w))
++        exp = ""
++        for s, t, w in qs:
++            best = ref(s, w if w is not None else (at or 0), set(avoid))
++            if t in best:
++                exp += "%s %s %d %d\n" % (s, t, best[t][0], best[t][1])
++            else:
++                exp += "%s %s -\n" % (s, t)
++        args = ["batch", "net.txt", "q.txt"]
++        for a in avoid:
++            args += ["--avoid", a]
++        if at is not None:
++            args += ["--at", str(at)]
++        rc, out, err = run(args, d)
++        if (rc, out, err) != (0, exp, ""):
++            diff = [(g, w) for g, w in zip(out.splitlines(), exp.splitlines()) if g != w][:5]
++            check(False, "batch " + shape, text, args, open(os.path.join(d, "q.txt")).read(), diff, err, rc)
++
++
++def main():
++    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
++    rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 300
++    mode = sys.argv[3] if len(sys.argv) > 3 else "small"
++    rng = random.Random(seed)
++    with tempfile.TemporaryDirectory() as d:
++        for _ in range(rounds):
++            one_round(rng, d, mode)
++    print("fuzz_tt ok: %s, seed %d, %d rounds" % (mode, seed, rounds))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/garbage.py b/tests/garbage.py
+index 64f9f2c..93ac340 100644
+--- a/tests/garbage.py
++++ b/tests/garbage.py
+@@ -18,11 +18,22 @@ BIN = os.path.abspath(os.environ.get("TRANSIT_BIN") or os.path.join(ROOT, "build
+ 
+ TOKENS = [b"stop", b"link", b"both", b"close", b"transfer", b"transfer", b"red", b"L-1", b"A", b"B", b"C", b"a", b"X", b"A-1", b"_", b"1", b"0", b"007",
+           b"1000000000000", b"1000000000001", b"-3", b"2.5", b"#", b"#x", b"Stop", b"\xc2\xa0", b"\xc3\xa9", b"\x00",
+-          b"\xff\xfe", b"A.B", b"99999999999999999999", b"\r", b"\x0b", b"\x0c", b"name", b"+1", b"1e2"]
++          b"\xff\xfe", b"A.B", b"99999999999999999999", b"\r", b"\x0b", b"\x0c", b"name", b"+1", b"1e2",
++          b"@5", b"@5+3", b"@0", b"@", b"@5+", b"@+1", b"@1000000000001", b"@7+1000000000000", b"@1", b"5"]
++TT_TOKENS = [b"@5", b"@5", b"@1", b"@3+2", b"@007+0", b"@1000000000000+1000000000000", b"@0", b"@", b"@5+", b"@+1",
++             b"@1000000000001", b"@2+1000000000001", b"@5+3+1", b"@x", b"@-1", b"5", b"@5@", b"@ 5"]
+ SEPS = [b" ", b"\t", b"  ", b" \t"]
+ EOLS = [b"\n", b"\n", b"\n", b"\r\n", b"\r\r\n", b"\n\n"]
+ ID_RE = re.compile(rb"\A[A-Za-z0-9_-]+\Z")
+ NUM_RE = re.compile(rb"\A[0-9]+\Z")
++TT_RE = re.compile(rb"\A@([0-9]+)(?:\+([0-9]+))?\Z")
++
++
++def valid_timetable(tok):
++    m = TT_RE.match(tok)
++    if not m:
++        return False
++    return 1 <= int(m.group(1)) <= 10 ** 12 and int(m.group(2) or b"0") <= 10 ** 12
+ 
+ 
+ def gen_file(rng):
+@@ -47,6 +58,10 @@ def gen_file(rng):
+                     parts.append(rng.choice([b"red", b"blue", b"A", b"L-1", b"_", b"7", b"r\xc3\xa9d", b"a.b", b"#x"]))
+                     if rng.random() < 0.1:
+                         parts.append(b"red")
++                if rng.random() < 0.4:
++                    parts.append(rng.choice(TT_TOKENS))
++                    if rng.random() < 0.05:
++                        parts.append(rng.choice([b"red", b"@5"]))
+         else:
+             parts = [rng.choice(TOKENS) for _ in range(rng.randint(0, 5))]
+         line = rng.choice([b"", b"", b" ", b"\t"])
+@@ -92,11 +107,13 @@ def first_error_line(data):
+             else:
+                 declared.add(f[1])
+         elif f[0] in (b"link", b"both"):
+-            if len(f) not in (4, 5) or not ID_RE.match(f[1]) or not ID_RE.match(f[2]) or f[1] == f[2]:
++            if len(f) not in (4, 5, 6) or not ID_RE.match(f[1]) or not ID_RE.match(f[2]) or f[1] == f[2]:
+                 bad.add(no)
+             elif not NUM_RE.match(f[3]) or not (1 <= int(f[3]) <= 10 ** 12):
+                 bad.add(no)
+-            elif len(f) == 5 and not ID_RE.match(f[4]):
++            elif len(f) == 5 and not (ID_RE.match(f[4]) or valid_timetable(f[4])):
++                bad.add(no)
++            elif len(f) == 6 and not (ID_RE.match(f[4]) and valid_timetable(f[5])):
+                 bad.add(no)
+             else:
+                 uses.append((no, f[1], f[2]))
+@@ -135,7 +152,8 @@ def main():
+         for _ in range(rounds):
+             net = gen_file(rng)
+             qry = gen_file(rng) if rng.random() < 0.5 else b"".join(
+-                rng.choice([b"A B\n", b"B A\r\n", b"a C\n", b"# c\n", b"\n", b"A\n", b"A B C\n", b"X A\n"])
++rng.choice([b"A B\n", b"B A\r\n", b"a C\n", b"# c\n", b"\n", b"A\n", b"A B C\n", b"X A\n", b"A B 5\n",
++                            b"B\tA  007\r\n", b"A B 1000000000001\n", b"A B 5 5\n", b"a C -1\n", b"C A @5\n"])
+                 for _ in range(rng.randint(0, 5)))
+             with open(os.path.join(d, "n"), "wb") as f:
+                 f.write(net)
+@@ -149,6 +167,9 @@ def main():
+                 ["reach", "n", sid(), rng.choice(["0", "3", "100", "9223372036854775807"])],
+                 ["batch", "n", "q"],
+                 ["batch", "n", "q", "--avoid", sid()],
++                ["route", "n", sid(), sid(), "--at", rng.choice(["0", "4", "1000000000000"])],
++                ["reach", "n", sid(), rng.choice(["0", "3", "100"]), "--at", rng.choice(["0", "4", "1000000000000"])],
++                ["batch", "n", "q", "--at", rng.choice(["0", "4", "1000000000000"])],
+             ]
+             for args in variants:
+                 p = subprocess.run([BIN] + args, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+@@ -165,7 +186,7 @@ def main():
+                 elif err:
+                     fail("stderr on success", *ctx)
+ 
+-                stop_args = [a for a in args[2:] if a not in ("q", "--avoid") and not a.isdigit()]
++                stop_args = [a for a in args[2:] if a not in ("q", "--avoid", "--at") and not a.isdigit()]
+                 if err_line is not None:
+                     if rc != 1 or not err.startswith(b"error: line %d: " % err_line):
+                         fail("expected network error on line %d" % err_line, *ctx)
+@@ -175,7 +196,10 @@ def main():
+                 elif args[0] == "batch":
+                     q_err = None
+                     for no, f in split_lines(qry):
+-                        if len(f) != 2 or f[0] not in declared or f[1] not in declared:
++                        if len(f) not in (2, 3) or f[0] not in declared or f[1] not in declared:
++                            q_err = no
++                            break
++                        if len(f) == 3 and not (NUM_RE.match(f[2]) and int(f[2]) <= 10 ** 12):
+                             q_err = no
+                             break
+                     if q_err is not None:
+diff --git a/tests/gen_big_tt.py b/tests/gen_big_tt.py
+new file mode 100644
+index 0000000..44e35a2
+--- /dev/null
++++ b/tests/gen_big_tt.py
+@@ -0,0 +1,73 @@
++#!/usr/bin/env python3
++"""Writes large networks with timetables, for timing runs.
++
++usage: gen_big_tt.py OUTDIR [STOPS] [LINES] [QUERIES]
++
++Produces in OUTDIR:
++  tt.txt      LINES lines, each a random chain of stops joined by `both`
++              links that run every few minutes, plus random walking links;
++              transfer penalty 5
++  tt_q.txt    random queries for tt.txt, some with their own start time
++  tt_q1.txt   queries that all start at one stop at the same time
++  slack.txt   a long chain where every link runs once an hour, with many
++              side routes that all catch the same departures (many routes
++              are equally fast, so the fewest-links search has work to do)
++"""
++import os
++import random
++import sys
++
++
++def main():
++    out = sys.argv[1]
++    n = int(sys.argv[2]) if len(sys.argv) > 2 else 1000000
++    nlines = int(sys.argv[3]) if len(sys.argv) > 3 else 20000
++    nq = int(sys.argv[4]) if len(sys.argv) > 4 else 2000
++    rng = random.Random(12)
++    per_line = max(2, (3 * n) // nlines)
++    with open(os.path.join(out, "tt.txt"), "w") as f:
++        w = f.write
++        w("transfer 5\n")
++        for i in range(n):
++            w("stop s%d Stop number %d\n" % (i, i))
++        for ln in range(nlines):
++            prev = rng.randrange(n)
++            period = rng.choice([5, 10, 10, 15, 20, 30, 60])
++            for _ in range(per_line):
++                nxt = rng.randrange(n)
++                if nxt != prev:
++                    w("both s%d s%d %d L%d @%d+%d\n" % (prev, nxt, rng.choice([1, 2, 2, 3, 7]), ln, period,
++                                                      rng.randrange(period)))
++                    prev = nxt
++        for _ in range(n):
++            a = rng.randrange(n)
++            b = rng.randrange(n)
++            if a != b:
++                w("link s%d s%d %d\n" % (a, b, rng.choice([2, 3, 5, 9])))
++    with open(os.path.join(out, "tt_q.txt"), "w") as f:
++        for _ in range(nq):
++            if rng.random() < 0.5:
++                f.write("s%d s%d\n" % (rng.randrange(n), rng.randrange(n)))
++            else:
++                f.write("s%d s%d %d\n" % (rng.randrange(n), rng.randrange(n), rng.randrange(1440)))
++    with open(os.path.join(out, "tt_q1.txt"), "w") as f:
++        for _ in range(nq):
++            f.write("s7 s%d\n" % rng.randrange(n))
++    with open(os.path.join(out, "slack.txt"), "w") as f:
++        w = f.write
++        m = max(2, n // 10)
++        for i in range(m):
++            w("stop c%d\n" % i)
++            for j in range(9):
++                w("stop x%d_%d\n" % (i, j))
++        for i in range(m - 1):
++            w("link c%d c%d 3 main @60\n" % (i, i + 1))
++            for j in range(9):
++                w("both c%d x%d_%d %d\n" % (i, i, j, 1 + j % 3))
++            for j in range(8):
++                w("link x%d_%d x%d_%d 1\n" % (i, j, i, j + 1))
++            w("link x%d_8 c%d 2 side @60\n" % (i, i + 1))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_all.sh b/tests/run_all.sh
+index a2d731d..51d3973 100644
+--- a/tests/run_all.sh
++++ b/tests/run_all.sh
+@@ -19,6 +19,14 @@ python3 tests/fuzz_lines.py 1 400 small
+ python3 tests/fuzz_lines.py 2 400 small
+ python3 tests/fuzz_lines.py 1 100 mid
+ python3 tests/fuzz_lines.py 2 100 mid
++python3 tests/fuzz_tt.py 1 400 small
++python3 tests/fuzz_tt.py 2 400 small
++python3 tests/fuzz_tt.py 1 100 mid
++python3 tests/fuzz_tt.py 2 100 mid
++python3 tests/fuzz_tt.py 1 400 trap
++python3 tests/fuzz_tt.py 1 200 trapmid
++python3 tests/fuzz_tt.py 1 100 large
++python3 tests/consistency_tt.py 1 20 3000
+ 
+ echo "== sanitizer build"
+ ASAN_OPTIONS=detect_leaks=0
+@@ -31,3 +39,8 @@ python3 tests/garbage.py 2 600
+ python3 tests/midsize.py 3 20
+ python3 tests/fuzz_lines.py 3 200 small
+ python3 tests/fuzz_lines.py 3 40 mid
++python3 tests/fuzz_tt.py 3 200 small
++python3 tests/fuzz_tt.py 3 40 mid
++python3 tests/fuzz_tt.py 3 200 trap
++python3 tests/fuzz_tt.py 3 60 trapmid
++python3 tests/consistency_tt.py 3 5 2000

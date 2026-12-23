@@ -1,0 +1,1581 @@
+ build/ember   | Bin 0 -> 30784 bytes
+ src/main.c    | 499 ++++++++++++++++++++++++++++++++++++++++++++++++----------
+ tests/edge.py | 206 ++++++++++++++++++++++++
+ tests/fuzz.py | 169 +++++++++++++++++++-
+ tests/ref.py  | 183 +++++++++++++++++----
+ 5 files changed, 934 insertions(+), 123 deletions(-)
+
+diff --git a/build/ember b/build/ember
+new file mode 100755
+index 0000000..b34d191
+Binary files /dev/null and b/build/ember differ
+diff --git a/src/main.c b/src/main.c
+index 6f90a56..c4c16ec 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -6,6 +6,8 @@
+  * syntax errors does the VM run it. Neither the parser nor the VM recurses on
+  * the C stack, so nesting depth and call depth are bounded only by the heap
+  * (and by the language's own 10000-call limit).
++ *
++ * A value is an integer or a reference-counted, immutable UTF-8 string.
+  */
+ #include <inttypes.h>
+ #include <stdint.h>
+@@ -35,17 +37,73 @@ static void *xrealloc(void *p, size_t n) {
+         }                                                            \
+     } while (0)
+ 
++/* --------------------------------------------------------------- values */
++
++#define MAX_STRLEN 1000000 /* code points an operation may produce */
++
++typedef struct {
++    size_t ref;
++    size_t len; /* bytes */
++    size_t ncp; /* code points */
++    unsigned char data[];
++} Str;
++
++typedef struct {
++    Str *s; /* NULL: the value is the integer i */
++    int64_t i;
++} Value;
++
++static Str *str_alloc(size_t len, size_t ncp) {
++    Str *r = (Str *)xrealloc(NULL, sizeof(Str) + len + 1);
++    r->ref = 1;
++    r->len = len;
++    r->ncp = ncp;
++    return r;
++}
++
++static inline void str_release(Str *s) {
++    if (--s->ref == 0) free(s);
++}
++
++static inline void release(Value v) {
++    if (v.s) str_release(v.s);
++}
++
++static Str *empty_str; /* shared "" */
++
++/*
++ * Length in bytes of the character at s (avail >= 1 bytes remain): a
++ * well-formed UTF-8 sequence is one character, any other byte is one
++ * character by itself.
++ */
++static size_t utf8_unit(const unsigned char *s, size_t avail) {
++    unsigned char c = s[0];
++    if (c < 0xC2 || c > 0xF4) return 1;
++    if (c < 0xE0) return (avail >= 2 && (s[1] & 0xC0) == 0x80) ? 2 : 1;
++    if (c < 0xF0) {
++        if (avail < 3 || (s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80) return 1;
++        if (c == 0xE0 && s[1] < 0xA0) return 1; /* overlong */
++        if (c == 0xED && s[1] >= 0xA0) return 1; /* surrogate */
++        return 3;
++    }
++    if (avail < 4 || (s[1] & 0xC0) != 0x80 || (s[2] & 0xC0) != 0x80 || (s[3] & 0xC0) != 0x80)
++        return 1;
++    if (c == 0xF0 && s[1] < 0x90) return 1; /* overlong */
++    if (c == 0xF4 && s[1] >= 0x90) return 1; /* above U+10FFFF */
++    return 4;
++}
++
+ /* -------------------------------------------------------------- symbols */
+ 
+-enum { B_NONE, B_ABS, B_MIN, B_MAX, B_GCD };
+-enum { G_NONE, G_INT, G_FN };
++enum { B_NONE, B_ABS, B_MIN, B_MAX, B_GCD, B_LEN, B_STR, B_INT };
++enum { G_NONE, G_VAL, G_FN };
+ 
+ typedef struct {
+     const unsigned char *name;
+     size_t len;
+     int builtin;  /* B_* */
+     int kind;     /* G_*: current global binding */
+-    int64_t val;  /* when G_INT */
++    Value val;    /* when G_VAL */
+     int fn;       /* when G_FN: index into fns */
+     int pgen;     /* parameter generation stamp */
+     int pidx;     /* parameter index when pgen is current */
+@@ -91,7 +149,8 @@ static int intern(const unsigned char *s, size_t n) {
+     sy->len = n;
+     sy->builtin = B_NONE;
+     sy->kind = G_NONE;
+-    sy->val = 0;
++    sy->val.s = NULL;
++    sy->val.i = 0;
+     sy->fn = -1;
+     sy->pgen = 0;
+     sy->pidx = 0;
+@@ -107,19 +166,21 @@ static void add_builtin(const char *name, int which) {
+ /* ---------------------------------------------------------------- lexer */
+ 
+ enum {
+-    T_END, T_INT, T_NAME,
++    T_END, T_INT, T_STR, T_NAME,
+     T_LET, T_FN, T_PRINT, T_IF, T_THEN, T_ELSE, T_AND, T_OR, T_NOT,
+     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_POW,
+     T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
+     T_ASSIGN, T_LPAREN, T_RPAREN, T_COMMA,
+     T_BAD,   /* a character that is not part of any token */
+-    T_BIGINT /* integer literal out of range */
++    T_BIGINT, /* integer literal out of range */
++    T_BADESC, /* string literal with a bad escape; positioned at the backslash */
++    T_OPENSTR /* string literal without a closing quote */
+ };
+ 
+ typedef struct {
+     int type;
+     int line, col;
+-    int64_t val; /* T_INT */
++    int64_t val; /* T_INT; T_STR: index into strconsts */
+     int sym;     /* T_NAME */
+ } Tok;
+ 
+@@ -127,9 +188,15 @@ static const unsigned char *src;
+ static size_t srclen;
+ static size_t lpos;       /* next byte to read */
+ static size_t lstart;     /* offset of the current line's first byte */
++static size_t lextra;     /* bytes minus characters in the line's tokens so far */
+ static int lline = 1;     /* current line number */
+ static Tok tok;           /* current token */
+ 
++static Str **strconsts;   /* string literals; never freed */
++static size_t nstrconsts, capstrconsts;
++static unsigned char *strbuf;
++static size_t capstrbuf;
++
+ static const struct {
+     const char *word;
+     int type;
+@@ -142,9 +209,11 @@ static const struct {
+ /*
+  * Reads the next token into `tok`. Producing T_END consumes the line
+  * terminator (and any comment), so afterwards the lexer stands at the start
+- * of the next line. Columns are byte offsets, which equal code point counts
+- * here: a non-ASCII byte outside a comment is itself the first error on its
+- * line, and nothing after a comment is ever given a position.
++ * of the next line. Columns count code points: outside comments only string
++ * literals may hold multi-byte characters, and `lextra` accumulates how many
++ * bytes they take beyond one per character. A non-ASCII byte anywhere else is
++ * itself the first error on its line, and nothing after a comment is ever
++ * given a position.
+  */
+ static void advance(void) {
+     const unsigned char *s = src;
+@@ -153,7 +222,7 @@ static void advance(void) {
+     while (p < n && (s[p] == ' ' || s[p] == '\t')) p++;
+ 
+     tok.line = lline;
+-    tok.col = (int)(p - lstart) + 1;
++    tok.col = (int)(p - lstart - lextra) + 1;
+     tok.val = 0;
+     tok.sym = -1;
+ 
+@@ -172,11 +241,62 @@ static void advance(void) {
+             p++;
+             lline++;
+             lstart = p;
++            lextra = 0;
+         }
+         lpos = p;
+         return;
+     }
+ 
++    if (c == '"') {
++        size_t q = p + 1, len = 0, ncp = 0, extra = 0;
++        for (;;) {
++            if (q >= n || s[q] == '\n' || (s[q] == '\r' && q + 1 < n && s[q + 1] == '\n')) {
++                tok.type = T_OPENSTR; /* reported at the opening quote */
++                lpos = p;
++                return;
++            }
++            unsigned char ch = s[q];
++            if (ch == '"') {
++                q++;
++                break;
++            }
++            GROW(strbuf, capstrbuf, len + 4, unsigned char);
++            if (ch == '\\') {
++                unsigned char e = (q + 1 < n) ? s[q + 1] : 0;
++                unsigned char out;
++                if (e == '"') out = '"';
++                else if (e == '\\') out = '\\';
++                else if (e == 'n') out = '\n';
++                else if (e == 't') out = '\t';
++                else {
++                    tok.type = T_BADESC;
++                    tok.col = (int)(q - lstart - lextra - extra) + 1;
++                    lpos = p;
++                    return;
++                }
++                strbuf[len++] = out;
++                ncp++;
++                q += 2;
++                continue;
++            }
++            size_t u = utf8_unit(s + q, n - q);
++            memcpy(strbuf + len, s + q, u);
++            len += u;
++            extra += u - 1;
++            ncp++;
++            q += u;
++        }
++        Str *str = str_alloc(len, ncp);
++        if (len) memcpy(str->data, strbuf, len);
++        GROW(strconsts, capstrconsts, nstrconsts + 1, Str *);
++        strconsts[nstrconsts] = str;
++        tok.type = T_STR;
++        tok.val = (int64_t)nstrconsts++;
++        lextra += extra;
++        lpos = q;
++        return;
++    }
++
+     if (c >= '0' && c <= '9') {
+         uint64_t v = 0;
+         int big = 0;
+@@ -248,6 +368,7 @@ static void advance(void) {
+ 
+ enum {
+     OP_PUSH,    /* push v */
++    OP_PUSHS,   /* push string literal a */
+     OP_LOADG,   /* push global a */
+     OP_LOADL,   /* push parameter a */
+     OP_FAIL,    /* runtime error a (E_*) */
+@@ -266,13 +387,15 @@ enum {
+ };
+ 
+ enum {
+-    E_OVERFLOW, E_DIVZERO, E_NEGEXP, E_UNDEF, E_NOTVALUE, E_NOTFN, E_ARGS, E_DEPTH
++    E_OVERFLOW, E_DIVZERO, E_NEGEXP, E_UNDEF, E_NOTVALUE, E_NOTFN, E_ARGS, E_DEPTH,
++    E_TYPE, E_NEGREP, E_TOOLONG, E_BADINT
+ };
+ 
+ static const char *const errmsg[] = {
+     "integer overflow", "division by zero", "negative exponent", "undefined name",
+     "not a value",      "not a function",   "wrong number of arguments",
+-    "recursion limit",
++    "recursion limit",  "type error",       "negative repeat count",
++    "string too long",  "invalid integer",
+ };
+ 
+ typedef struct {
+@@ -330,6 +453,8 @@ static void add_stmt(int type, int sym, int entry, int n) {
+ static void syntax_error(const Tok *t, const char *msg) {
+     if (t->type == T_BAD) msg = "unexpected character";
+     else if (t->type == T_BIGINT) msg = "integer literal too large";
++    else if (t->type == T_BADESC) msg = "invalid escape in string literal";
++    else if (t->type == T_OPENSTR) msg = "unterminated string literal";
+     fprintf(stderr, "error: %d:%d: %s\n", t->line, t->col, msg);
+     exit(1);
+ }
+@@ -426,6 +551,11 @@ static void parse_expr(void) {
+                 advance();
+                 break;
+             }
++            if (t.type == T_STR) {
++                emit(OP_PUSHS, (int)t.val, 0, t.line, t.col);
++                advance();
++                break;
++            }
+             if (t.type == T_NAME) {
+                 Sym *sy = &syms[t.sym];
+                 int is_param = in_fn && sy->pgen == cur_gen;
+@@ -564,7 +694,7 @@ static void parse_expr(void) {
+             if (e->kind == K_IF_COND) {
+                 if (t.type != T_THEN) syntax_error(&t, "expected 'then'");
+                 e->kind = K_IF_THEN;
+-                e->a = emit(OP_JZ, 0, 0, t.line, t.col);
++                e->a = emit(OP_JZ, 0, 0, e->line, e->col); /* errors point at "if" */
+                 advance();
+                 allow = 0;
+                 break;
+@@ -687,7 +817,7 @@ typedef struct {
+     size_t base; /* stack index of the first argument */
+ } Frame;
+ 
+-static int64_t *vstack;
++static Value *vstack;
+ static size_t vsp, capvstack;
+ static Frame frames[MAX_DEPTH];
+ static int depth;
+@@ -720,73 +850,253 @@ static uint64_t magnitude(int64_t x) {
+     return x < 0 ? (uint64_t)0 - (uint64_t)x : (uint64_t)x;
+ }
+ 
+-static int64_t call_builtin(const Ins *i, const int64_t *args, int argc) {
++static inline Value int_value(int64_t x) {
++    Value v;
++    v.s = NULL;
++    v.i = x;
++    return v;
++}
++
++static inline Value str_value(Str *s) {
++    Value v;
++    v.s = s;
++    v.i = 0;
++    return v;
++}
++
++/* Returns a new reference to s. */
++static inline Value str_share(Str *s) {
++    s->ref++;
++    return str_value(s);
++}
++
++/* Formats v in decimal at the end of buf; returns the first character. */
++#define INT_BUF 24
++static char *format_int(int64_t v, char *buf) {
++    char *p = buf + INT_BUF;
++    uint64_t m = magnitude(v);
++    do {
++        *--p = (char)('0' + m % 10);
++        m /= 10;
++    } while (m);
++    if (v < 0) *--p = '-';
++    return p;
++}
++
++/* int(s): [+-] digits, nothing else, value in range. */
++static int parse_int(const Str *s, int64_t *out) {
++    const unsigned char *p = s->data, *end = s->data + s->len;
++    int neg = 0;
++    if (p < end && (*p == '+' || *p == '-')) {
++        neg = *p == '-';
++        p++;
++    }
++    if (p == end) return 0;
++    uint64_t limit = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
++    uint64_t v = 0;
++    for (; p < end; p++) {
++        if (*p < '0' || *p > '9') return 0;
++        unsigned d = (unsigned)(*p - '0');
++        if (v > (limit - d) / 10) return 0;
++        v = v * 10 + d;
++    }
++    *out = neg ? (int64_t)((uint64_t)0 - v) : (int64_t)v;
++    return 1;
++}
++
++/* Returns an owned value; the arguments stay owned by the caller. */
++static Value call_builtin(const Ins *i, const Value *args, int argc) {
+     switch (i->a) {
+     case B_ABS:
+         if (argc != 1) runtime_error(i, E_ARGS);
+-        if (args[0] == INT64_MIN) runtime_error(i, E_OVERFLOW);
+-        return args[0] < 0 ? -args[0] : args[0];
+-    case B_MIN: {
+-        if (argc < 1) runtime_error(i, E_ARGS);
+-        int64_t m = args[0];
+-        for (int k = 1; k < argc; k++)
+-            if (args[k] < m) m = args[k];
+-        return m;
+-    }
++        if (args[0].s) runtime_error(i, E_TYPE);
++        if (args[0].i == INT64_MIN) runtime_error(i, E_OVERFLOW);
++        return int_value(args[0].i < 0 ? -args[0].i : args[0].i);
++    case B_MIN:
+     case B_MAX: {
+         if (argc < 1) runtime_error(i, E_ARGS);
+-        int64_t m = args[0];
+-        for (int k = 1; k < argc; k++)
+-            if (args[k] > m) m = args[k];
+-        return m;
++        for (int k = 0; k < argc; k++)
++            if (args[k].s) runtime_error(i, E_TYPE);
++        int64_t m = args[0].i;
++        if (i->a == B_MIN) {
++            for (int k = 1; k < argc; k++)
++                if (args[k].i < m) m = args[k].i;
++        } else {
++            for (int k = 1; k < argc; k++)
++                if (args[k].i > m) m = args[k].i;
++        }
++        return int_value(m);
+     }
+-    default: { /* B_GCD */
++    case B_GCD: {
+         if (argc != 2) runtime_error(i, E_ARGS);
+-        uint64_t a = magnitude(args[0]), b = magnitude(args[1]);
++        if (args[0].s || args[1].s) runtime_error(i, E_TYPE);
++        uint64_t a = magnitude(args[0].i), b = magnitude(args[1].i);
+         while (b) {
+             uint64_t t = a % b;
+             a = b;
+             b = t;
+         }
+         if (a > (uint64_t)INT64_MAX) runtime_error(i, E_OVERFLOW);
+-        return (int64_t)a;
++        return int_value((int64_t)a);
++    }
++    case B_LEN:
++        if (argc != 1) runtime_error(i, E_ARGS);
++        if (!args[0].s) runtime_error(i, E_TYPE);
++        return int_value((int64_t)args[0].s->ncp);
++    case B_STR: {
++        if (argc != 1) runtime_error(i, E_ARGS);
++        if (args[0].s) return str_share(args[0].s);
++        char buf[INT_BUF];
++        char *p = format_int(args[0].i, buf);
++        size_t len = (size_t)(buf + INT_BUF - p);
++        Str *r = str_alloc(len, len);
++        memcpy(r->data, p, len);
++        return str_value(r);
++    }
++    default: { /* B_INT */
++        if (argc != 1) runtime_error(i, E_ARGS);
++        if (!args[0].s) return args[0];
++        int64_t v = 0;
++        if (!parse_int(args[0].s, &v)) runtime_error(i, E_BADINT);
++        return int_value(v);
++    }
++    }
++}
++
++/* <0, 0, >0: code point order, which for UTF-8 is byte order. */
++static int str_compare(const Str *a, const Str *b) {
++    size_t n = a->len < b->len ? a->len : b->len;
++    int c = n ? memcmp(a->data, b->data, n) : 0;
++    if (c) return c;
++    return a->len < b->len ? -1 : a->len > b->len;
++}
++
++/*
++ * A binary operator with at least one string operand. Consumes both operands
++ * and returns an owned result.
++ */
++static Value binop_str(const Ins *i, Value a, Value b) {
++    Value r;
++    switch (i->op) {
++    case OP_ADD:
++        if (!a.s || !b.s) runtime_error(i, E_TYPE);
++        if (a.s->ncp + b.s->ncp > MAX_STRLEN) runtime_error(i, E_TOOLONG);
++        if (b.s->len == 0) {
++            r = str_share(a.s);
++        } else if (a.s->len == 0) {
++            r = str_share(b.s);
++        } else {
++            Str *s = str_alloc(a.s->len + b.s->len, a.s->ncp + b.s->ncp);
++            memcpy(s->data, a.s->data, a.s->len);
++            memcpy(s->data + a.s->len, b.s->data, b.s->len);
++            r = str_value(s);
++        }
++        break;
++    case OP_MUL: {
++        if (a.s && b.s) runtime_error(i, E_TYPE);
++        Str *src_ = a.s ? a.s : b.s;
++        int64_t count = a.s ? b.i : a.i;
++        if (count < 0) runtime_error(i, E_NEGREP);
++        if (src_->ncp != 0 && (uint64_t)count > MAX_STRLEN / src_->ncp)
++            runtime_error(i, E_TOOLONG);
++        if (count == 0 || src_->len == 0) {
++            r = str_share(empty_str);
++        } else if (count == 1) {
++            r = str_share(src_);
++        } else {
++            size_t unit = src_->len, total = unit * (size_t)count;
++            Str *s = str_alloc(total, src_->ncp * (size_t)count);
++            memcpy(s->data, src_->data, unit);
++            size_t done = unit;
++            while (done < total) {
++                size_t chunk = done < total - done ? done : total - done;
++                memcpy(s->data + done, s->data, chunk);
++                done += chunk;
++            }
++            r = str_value(s);
++        }
++        break;
++    }
++    case OP_EQ:
++    case OP_NE: {
++        int eq = a.s && b.s && a.s->len == b.s->len &&
++                 (a.s->len == 0 || memcmp(a.s->data, b.s->data, a.s->len) == 0);
++        r = int_value(i->op == OP_EQ ? eq : !eq);
++        break;
+     }
++    case OP_LT:
++    case OP_LE:
++    case OP_GT:
++    case OP_GE: {
++        if (!a.s || !b.s) runtime_error(i, E_TYPE);
++        int c = str_compare(a.s, b.s);
++        r = int_value(i->op == OP_LT ? c < 0 : i->op == OP_LE ? c <= 0 : i->op == OP_GT ? c > 0 : c >= 0);
++        break;
++    }
++    default: /* OP_SUB, OP_DIV, OP_MOD, OP_POW */
++        runtime_error(i, E_TYPE);
++        r = int_value(0);
++        break;
+     }
++    release(a);
++    release(b);
++    return r;
+ }
+ 
+ /* Runs a statement's code from pc until its OP_HALT; results stay on vstack. */
+ static void run(int pc) {
+-    int64_t *st = vstack;
++    Value *st = vstack;
+     size_t sp = 0, cap = capvstack;
+     size_t base = 0;
+ 
+ #define ROOM()                                         \
+     do {                                               \
+         if (sp == cap) {                               \
+-            GROW(vstack, capvstack, sp + 1, int64_t);  \
++            GROW(vstack, capvstack, sp + 1, Value);    \
+             st = vstack;                               \
+             cap = capvstack;                           \
+         }                                              \
+     } while (0)
+ 
++/* Both operands are evaluated; any string among them takes the slow path. */
++#define STRINGS()                                               \
++    if (st[sp - 2].s || st[sp - 1].s) {                         \
++        st[sp - 2] = binop_str(i, st[sp - 2], st[sp - 1]);      \
++        sp--;                                                   \
++        break;                                                  \
++    }
++
++/* The top of the stack is used as a condition. */
++#define CONDITION()                                             \
++    if (st[sp - 1].s) runtime_error(i, E_TYPE)
++
+     for (;;) {
+         const Ins *i = &code[pc++];
+         switch (i->op) {
+         case OP_PUSH:
+             ROOM();
+-            st[sp++] = i->v;
++            st[sp].s = NULL;
++            st[sp++].i = i->v;
++            break;
++        case OP_PUSHS:
++            ROOM();
++            st[sp++] = str_share(strconsts[i->a]);
+             break;
+         case OP_LOADG: {
+             const Sym *sy = &syms[i->a];
+-            if (sy->kind != G_INT) runtime_error(i, sy->kind == G_NONE ? E_UNDEF : E_NOTVALUE);
++            if (sy->kind != G_VAL) runtime_error(i, sy->kind == G_NONE ? E_UNDEF : E_NOTVALUE);
+             ROOM();
++            if (sy->val.s) sy->val.s->ref++;
+             st[sp++] = sy->val;
+             break;
+         }
+-        case OP_LOADL:
++        case OP_LOADL: {
+             ROOM();
+-            st[sp++] = st[base + (size_t)i->a];
++            Value v = st[base + (size_t)i->a];
++            if (v.s) v.s->ref++;
++            st[sp++] = v;
+             break;
++        }
+         case OP_FAIL:
+             runtime_error(i, i->a);
+             break;
+@@ -809,9 +1119,9 @@ static void run(int pc) {
+             break;
+         }
+         case OP_RET: {
+-            int64_t r = st[sp - 1];
++            Value r = st[sp - 1];
++            for (size_t k = base; k + 1 < sp; k++) release(st[k]);
+             sp = base;
+-            ROOM();
+             st[sp++] = r;
+             depth--;
+             pc = frames[depth].ret;
+@@ -820,49 +1130,56 @@ static void run(int pc) {
+         }
+         case OP_CALLB: {
+             size_t argc = (size_t)i->b;
+-            int64_t r = call_builtin(i, st + sp - argc, i->b);
++            Value r = call_builtin(i, st + sp - argc, i->b);
++            for (size_t k = sp - argc; k < sp; k++) release(st[k]);
+             sp -= argc;
+             ROOM();
+             st[sp++] = r;
+             break;
+         }
+         case OP_ADD: {
+-            int64_t b = st[--sp], a = st[sp - 1];
++            STRINGS();
++            int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b) runtime_error(i, E_OVERFLOW);
+-            st[sp - 1] = a + b;
++            st[sp - 1].i = a + b;
+             break;
+         }
+         case OP_SUB: {
+-            int64_t b = st[--sp], a = st[sp - 1];
++            STRINGS();
++            int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b < 0 ? a > INT64_MAX + b : a < INT64_MIN + b) runtime_error(i, E_OVERFLOW);
+-            st[sp - 1] = a - b;
++            st[sp - 1].i = a - b;
+             break;
+         }
+         case OP_MUL: {
+-            int64_t b = st[--sp], a = st[sp - 1], r;
++            STRINGS();
++            int64_t b = st[--sp].i, a = st[sp - 1].i, r;
+             if (mul_overflow(a, b, &r)) runtime_error(i, E_OVERFLOW);
+-            st[sp - 1] = r;
++            st[sp - 1].i = r;
+             break;
+         }
+         case OP_DIV: {
+-            int64_t b = st[--sp], a = st[sp - 1];
++            STRINGS();
++            int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b == 0) runtime_error(i, E_DIVZERO);
+             if (b == -1) {
+                 if (a == INT64_MIN) runtime_error(i, E_OVERFLOW);
+-                st[sp - 1] = -a;
++                st[sp - 1].i = -a;
+             } else {
+-                st[sp - 1] = a / b;
++                st[sp - 1].i = a / b;
+             }
+             break;
+         }
+         case OP_MOD: {
+-            int64_t b = st[--sp], a = st[sp - 1];
++            STRINGS();
++            int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b == 0) runtime_error(i, E_DIVZERO);
+-            st[sp - 1] = (b == -1) ? 0 : a % b;
++            st[sp - 1].i = (b == -1) ? 0 : a % b;
+             break;
+         }
+         case OP_POW: {
+-            int64_t b = st[--sp], a = st[sp - 1], r = 1;
++            STRINGS();
++            int64_t b = st[--sp].i, a = st[sp - 1].i, r = 1;
+             if (b < 0) runtime_error(i, E_NEGEXP);
+             if (a == 0) {
+                 r = (b == 0);
+@@ -875,39 +1192,45 @@ static void run(int pc) {
+                 while (b-- > 0)
+                     if (mul_overflow(r, a, &r)) runtime_error(i, E_OVERFLOW);
+             }
+-            st[sp - 1] = r;
++            st[sp - 1].i = r;
+             break;
+         }
+         case OP_NEG:
+-            if (st[sp - 1] == INT64_MIN) runtime_error(i, E_OVERFLOW);
+-            st[sp - 1] = -st[sp - 1];
++            if (st[sp - 1].s) runtime_error(i, E_TYPE);
++            if (st[sp - 1].i == INT64_MIN) runtime_error(i, E_OVERFLOW);
++            st[sp - 1].i = -st[sp - 1].i;
+             break;
+-        case OP_EQ: sp--; st[sp - 1] = st[sp - 1] == st[sp]; break;
+-        case OP_NE: sp--; st[sp - 1] = st[sp - 1] != st[sp]; break;
+-        case OP_LT: sp--; st[sp - 1] = st[sp - 1] < st[sp]; break;
+-        case OP_LE: sp--; st[sp - 1] = st[sp - 1] <= st[sp]; break;
+-        case OP_GT: sp--; st[sp - 1] = st[sp - 1] > st[sp]; break;
+-        case OP_GE: sp--; st[sp - 1] = st[sp - 1] >= st[sp]; break;
++        case OP_EQ: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i == st[sp].i; break;
++        case OP_NE: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i != st[sp].i; break;
++        case OP_LT: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i < st[sp].i; break;
++        case OP_LE: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i <= st[sp].i; break;
++        case OP_GT: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i > st[sp].i; break;
++        case OP_GE: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i >= st[sp].i; break;
+         case OP_NOT:
+-            st[sp - 1] = st[sp - 1] == 0;
++            CONDITION();
++            st[sp - 1].i = st[sp - 1].i == 0;
+             break;
+         case OP_BOOL:
+-            st[sp - 1] = st[sp - 1] != 0;
++            CONDITION();
++            st[sp - 1].i = st[sp - 1].i != 0;
+             break;
+         case OP_ANDJ:
+-            if (st[sp - 1] == 0) pc = i->a;
++            CONDITION();
++            if (st[sp - 1].i == 0) pc = i->a;
+             else sp--;
+             break;
+         case OP_ORJ:
+-            if (st[sp - 1] != 0) {
+-                st[sp - 1] = 1;
++            CONDITION();
++            if (st[sp - 1].i != 0) {
++                st[sp - 1].i = 1;
+                 pc = i->a;
+             } else {
+                 sp--;
+             }
+             break;
+         case OP_JZ:
+-            if (st[--sp] == 0) pc = i->a;
++            CONDITION();
++            if (st[--sp].i == 0) pc = i->a;
+             break;
+         case OP_JMP:
+             pc = i->a;
+@@ -918,39 +1241,43 @@ static void run(int pc) {
+         }
+     }
+ #undef ROOM
++#undef STRINGS
++#undef CONDITION
+ }
+ 
+ /* --------------------------------------------------------------- output */
+ 
+-static void write_int(int64_t v) {
+-    char buf[24];
+-    char *p = buf + sizeof buf;
+-    uint64_t m = magnitude(v);
+-    do {
+-        *--p = (char)('0' + m % 10);
+-        m /= 10;
+-    } while (m);
+-    if (v < 0) *--p = '-';
+-    fwrite(p, 1, (size_t)(buf + sizeof buf - p), stdout);
++static void write_value(Value v) {
++    if (v.s) {
++        if (v.s->len) fwrite(v.s->data, 1, v.s->len, stdout);
++        return;
++    }
++    char buf[INT_BUF];
++    char *p = format_int(v.i, buf);
++    fwrite(p, 1, (size_t)(buf + INT_BUF - p), stdout);
+ }
+ 
+ static void execute(void) {
+     for (size_t k = 0; k < nstmts; k++) {
+         const Stmt *s = &stmts[k];
++        Sym *sy = s->sym >= 0 ? &syms[s->sym] : NULL;
+         if (s->type == S_FN) {
+-            syms[s->sym].kind = G_FN;
+-            syms[s->sym].fn = s->n;
++            if (sy->kind == G_VAL) release(sy->val);
++            sy->kind = G_FN;
++            sy->fn = s->n;
+             continue;
+         }
+         depth = 0;
+         run(s->entry);
+         if (s->type == S_LET) {
+-            syms[s->sym].kind = G_INT;
+-            syms[s->sym].val = vstack[0];
++            if (sy->kind == G_VAL) release(sy->val);
++            sy->kind = G_VAL;
++            sy->val = vstack[0];
+         } else {
+             for (int j = 0; j < s->n; j++) {
+                 if (j) putc(' ', stdout);
+-                write_int(vstack[j]);
++                write_value(vstack[j]);
++                release(vstack[j]);
+             }
+             putc('\n', stdout);
+         }
+@@ -998,13 +1325,17 @@ int main(int argc, char **argv) {
+     add_builtin("min", B_MIN);
+     add_builtin("max", B_MAX);
+     add_builtin("gcd", B_GCD);
++    add_builtin("len", B_LEN);
++    add_builtin("str", B_STR);
++    add_builtin("int", B_INT);
++    empty_str = str_alloc(0, 0);
+ 
+     while (lpos < srclen) parse_line();
+ 
+     static char outbuf[1 << 16];
+     setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
+ 
+-    GROW(vstack, capvstack, 1024, int64_t);
++    GROW(vstack, capvstack, 1024, Value);
+     execute();
+ 
+     if (fflush(stdout) != 0) return 1;
+diff --git a/tests/edge.py b/tests/edge.py
+index c291c78..fa60526 100644
+--- a/tests/edge.py
++++ b/tests/edge.py
+@@ -182,12 +182,218 @@ CASES = [
+     ("print 1\x00\n", "", 1, "error: 1:8:"),
+     ("print \u00a0 1\n", "", 1, "error: 1:7:"),
+     ("print x\u00e9\n", "", 1, "error: 1:8:"),
++    # ---- strings: literals and lexical errors
++    ('let name = "Ada"\nprint "hi, " + name + "!", len(name), "-" * 5\n'
++     'print "tab:\\tquote:\\" n=" + str(42)\nprint "n=" + 42\n',
++     'hi, Ada! 3 -----\ntab:\tquote:" n=42\n', 1, "error: 4:12: type error"),
++    ('print "a#b" # c "\nprint "x\\\\y", "l1\\nl2", "", "#"#"\n', 'a#b\nx\\y l1\nl2  #\n', 0, None),
++    ('print "a\\\\b\\"c\\td\\ne"\n', 'a\\b"c\td\ne\n', 0, None),
++    ('print "a\\qb"\n', "", 1, "error: 1:9:"),
++    ('print "\u00e9\U0001f600\\q"\n', "", 1, "error: 1:10:"),
++    ('print "abc\n', "", 1, "error: 1:7:"),
++    ('print "abc', "", 1, "error: 1:7:"),
++    ('print "abc\\\n', "", 1, "error: 1:11:"),
++    ('print "abc\\', "", 1, "error: 1:11:"),
++    ('print "abc\\"\n', "", 1, "error: 1:7:"),
++    ('print "abc\\\\"\n', "abc\\\n", 0, None),
++    ('print "abc\\\\\\"\n', "", 1, "error: 1:7:"),
++    ('print "\n', "", 1, "error: 1:7:"),
++    ('print 1 + "a\\x" + "b\n', "", 1, "error: 1:13:"),
++    ('print 1 + "ab" + "c\\\n', "", 1, "error: 1:20:"),
++    ('print "ok", "open # not a comment\n', "", 1, "error: 1:13:"),
++    ('print "a" "b"\n', "", 1, "error: 1:11:"),
++    ('print "a" 1\n', "", 1, "error: 1:11:"),
++    ('print 1 2 "abc\n', "", 1, "error: 1:9:"),
++    ('print "a"x\n', "", 1, "error: 1:10:"),
++    ('print x"a"\n', "", 1, "error: 1:8:"),
++    ('print "a"(1)\n', "", 1, "error: 1:10:"),
++    ('let "a" = 1\n', "", 1, "error: 1:5:"),
++    ('"a"\n', "", 1, "error: 1:1:"),
++    ('print \'a\'\n', "", 1, "error: 1:7:"),
++    ('print "a\\\'b"\n', "", 1, "error: 1:9:"),
++    ('print "a\\rb"\n', "", 1, "error: 1:9:"),
++    ('print "a\\0b"\n', "", 1, "error: 1:9:"),
++    ('print "a\\ b"\n', "", 1, "error: 1:9:"),
++    ('print "a\\\tb"\n', "", 1, "error: 1:9:"),
++    ('print "a\\\u00e9"\n', "", 1, "error: 1:9:"),
++    ('print "a\\N"\n', "", 1, "error: 1:9:"),
++    ('print 1\nprint "a\r\nprint 2\n', "", 1, "error: 2:7:"),
++    ('print "a\\\r\nprint 2\n', "", 1, "error: 1:9:"),
++    ('print "a"\r\nprint "b"\r\n', "a\nb\n", 0, None),
++    ('print "a\rb", len("a\rb")\n', "a\rb 3\n", 0, None),
++    ('print "a\tb", len("a\tb"), "a\x00b", len("a\x00b")\n', "a\tb 3 a\x00b 3\n", 0, None),
++    ('print "\u00e9", "\U0001f600", "\u4e2d\u6587", len("\u00e9"), len("\U0001f600"), len("\u4e2d\u6587a")\n',
++     "\u00e9 \U0001f600 \u4e2d\u6587 1 1 3\n", 0, None),
++    # columns count code points after a non-ASCII literal
++    ('print "\u00e9", 1/0\n', "", 1, "error: 1:13: division by zero"),
++    ('print "\U0001f600\u4e2d" + 1\n', "", 1, "error: 1:12: type error"),
++    ('print "\U0001f600" +\n', "", 1, "error: 1:12:"),
++    ('print "\U0001f600" + # c\n', "", 1, "error: 1:13:"),
++    ('print "\u00e9" $\n', "", 1, "error: 1:11:"),
++    ('print "\u00e9" \u00e9\n', "", 1, "error: 1:11:"),
++    ('print "\u00e9\u00e9", "\u4e2d", nope\n', "", 1, "error: 1:18: undefined name"),
++    ('print "\u00e9\u00e9" "\u4e2d\n', "", 1, "error: 1:12:"),
++    ('print "\u00e9\u00e9" + "\u4e2d\n', "", 1, "error: 1:14:"),
++    ('print "\u00e9\u00e9" + "\u4e2d\\q\n', "", 1, "error: 1:16:"),
++    ('let s = "\u00e9"\nprint s + 1\n', "", 1, "error: 2:9: type error"),
++    # ---- strings: operators
++    ('print "ab" + "cd", "" + "", "a" + "", "" + "b", len("ab" + "cd")\n', "abcd  a b 4\n", 0, None),
++    ('print "ab" * 3, 3 * "ab", "ab" * 0, 0 * "ab", "ab" * 1, len("\u00e9" * 4)\n', "ababab ababab   ab 4\n", 0, None),
++    ('print "a" * 2 + "b", "a" + "b" * 2, 2 * "a" * 2, "x" * 2 ** 3\n', "aab abb aaaa xxxxxxxx\n", 0, None),
++    ('print "a" * -1\n', "", 1, "error: 1:11: negative repeat count"),
++    ('print -1 * "a"\n', "", 1, "error: 1:10: negative repeat count"),
++    ('print "" * -1\n', "", 1, "error: 1:10: negative repeat count"),
++    ('print (-9223372036854775807 - 1) * "a"\n', "", 1, "error: 1:34: negative repeat count"),
++    ('print "" * 9223372036854775807, 9223372036854775807 * "", len("" * 5)\n', "  0\n", 0, None),
++    ('print len("a" * 1000000), len("ab" * 500000), len(1000 * ("\u00e9" * 1000))\n', "1000000 1000000 1000000\n", 0, None),
++    ('print "a" * 1000001\n', "", 1, "error: 1:11: string too long"),
++    ('print 500001 * "ab"\n', "", 1, "error: 1:14: string too long"),
++    ('print "ab" * 9223372036854775807\n', "", 1, "error: 1:12: string too long"),
++    ('print "abc" * 3074457345618258603\n', "", 1, "error: 1:13: string too long"),
++    ('let s = "a" * 1000000\nprint len(s + "")\nprint s + "b"\n', "1000000\n", 1, "error: 3:9: string too long"),
++    ('let s = "\u00e9" * 500000\nprint len(s + s)\nprint len(s + s + "")\nprint s + s + "\u00e9"\n',
++     "1000000\n1000000\n", 1, "error: 4:13: string too long"),
++    ('print "a" + 1\n', "", 1, "error: 1:11: type error"),
++    ('print 1 + "a"\n', "", 1, "error: 1:9: type error"),
++    ('print "a" * "b"\n', "", 1, "error: 1:11: type error"),
++    ('print "a" - "b"\n', "", 1, "error: 1:11: type error"),
++    ('print "a" - 1\n', "", 1, "error: 1:11: type error"),
++    ('print 6 / "a"\n', "", 1, "error: 1:9: type error"),
++    ('print "a" / 0\n', "", 1, "error: 1:11: type error"),
++    ('print "a" % 2\n', "", 1, "error: 1:11: type error"),
++    ('print 0 % "a"\n', "", 1, "error: 1:9: type error"),
++    ('print "a" ** 2\n', "", 1, "error: 1:11: type error"),
++    ('print 2 ** "a"\n', "", 1, "error: 1:9: type error"),
++    ('print "a" ** -1\n', "", 1, "error: 1:11: type error"),
++    ('print -"a"\n', "", 1, "error: 1:7: type error"),
++    ('print - -"a"\n', "", 1, "error: 1:9: type error"),
++    ('print -"a" ** 2\n', "", 1, "error: 1:12: type error"),
++    # both operands are evaluated before the type check
++    ('print "a" + (1/0)\n', "", 1, "error: 1:15: division by zero"),
++    ('print "a" - nope\n', "", 1, "error: 1:13: undefined name"),
++    ('print (1 + "a") + (1/0)\n', "", 1, "error: 1:10: type error"),
++    ('print "a" < (1/0)\n', "", 1, "error: 1:15: division by zero"),
++    # ---- strings: comparisons
++    ('print 1 == "1", 1 != "1", "1" == 1, "1" != 1, "a" == "a", "a" != "a", "" == "", "a" == "ab", "" == 0\n',
++     "0 1 0 1 1 0 1 0 0\n", 0, None),
++    ('print "ab" < "abc", "Z" < "a", "" < "a", "a" < "", "b" > "abc", "a" <= "a", "a" >= "b", "abc" > "ab"\n',
++     "1 1 1 0 1 1 0 1\n", 0, None),
++    ('print "\u00e9" > "z", "\U0001f600" > "\u00e9", "\U0001f600" > "\uffff", "\u4e2d" < "\u00e9", "a\u00e9" < "a\u00e9b"\n',
++     "1 1 1 0 1\n", 0, None),
++    ('print "a" + "b" == "ab", "a" * 2 == "aa", "10" < "9", "abc" >= "abc", "abc" <= "abd"\n', "1 1 1 1 1\n", 0, None),
++    ('print "a" < 1\n', "", 1, "error: 1:11: type error"),
++    ('print 1 < "a"\n', "", 1, "error: 1:9: type error"),
++    ('print "a" <= 1\n', "", 1, "error: 1:11: type error"),
++    ('print 1 > "a"\n', "", 1, "error: 1:9: type error"),
++    ('print "a" >= 1\n', "", 1, "error: 1:11: type error"),
++    ('print "a" == "a" == 1\n', "", 1, "error: 1:18:"),
++    ('print ("a" == "a") == 1, not "a" == "b"\n', "1 1\n", 0, None),
++    # ---- strings: conditions
++    ('print not "x"\n', "", 1, "error: 1:7: type error"),
++    ('print not ""\n', "", 1, "error: 1:7: type error"),
++    ('print not not "x"\n', "", 1, "error: 1:11: type error"),
++    ('print "x" and 1\n', "", 1, "error: 1:11: type error"),
++    ('print 1 and "x"\n', "", 1, "error: 1:9: type error"),
++    ('print "x" or 1\n', "", 1, "error: 1:11: type error"),
++    ('print 0 or "x"\n', "", 1, "error: 1:9: type error"),
++    ('print 0 and "x", 1 or "x", 0 and nope, 1 or nope\n', "0 1 0 1\n", 0, None),
++    ('print "x" and (1/0)\n', "", 1, "error: 1:11: type error"),
++    ('print "x" or (1/0)\n', "", 1, "error: 1:11: type error"),
++    ('print 1 and 2 and "x"\n', "", 1, "error: 1:15: type error"),
++    ('print 0 or 0 or "x"\n', "", 1, "error: 1:14: type error"),
++    ('print 0 and 1 or "x"\n', "", 1, "error: 1:15: type error"),
++    ('print if "yes" then 1 else 0\n', "", 1, "error: 1:7: type error"),
++    ('print 1 + (if "" then 1 else 0)\n', "", 1, "error: 1:12: type error"),
++    ('print if 1 then "y" else 1/0, if 0 then 1/0 else "n", if 1 then "a" else 2\n', "y n a\n", 0, None),
++    ('print if if 1 then "s" else 0 then 1 else 2\n', "", 1, "error: 1:7: type error"),
++    ('print if 1 then if "s" then 1 else 2 else 3\n', "", 1, "error: 1:17: type error"),
++    ('print "a" < "b" and "c" < "d", "a" == 1 or "b" != 2\n', "1 1\n", 0, None),
++    # ---- strings: built-ins
++    ('print len(""), len("abc"), len("a\\n\\t\\"\\\\"), len(str(-12)), len("ab" * 3 + "c")\n', "0 3 5 3 7\n", 0, None),
++    ('print len(1)\n', "", 1, "error: 1:7: type error"),
++    ('print len()\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print len("a", "b")\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print len(1, 2)\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print str(), 1\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print str(1, 2)\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print int()\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print int("1", "2")\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print 1 + len(1/0)\n', "", 1, "error: 1:16: division by zero"),
++    ('print abs("a")\n', "", 1, "error: 1:7: type error"),
++    ('print abs("a", "b")\n', "", 1, "error: 1:7: wrong number of arguments"),
++    ('print min("a")\n', "", 1, "error: 1:7: type error"),
++    ('print min(1, "a")\n', "", 1, "error: 1:7: type error"),
++    ('print 1 + max("a", 1)\n', "", 1, "error: 1:11: type error"),
++    ('print max("a", "b")\n', "", 1, "error: 1:7: type error"),
++    ('print gcd("a", 1)\n', "", 1, "error: 1:7: type error"),
++    ('print gcd(4, "a")\n', "", 1, "error: 1:7: type error"),
++    ('print gcd("a")\n', "", 1, "error: 1:7: wrong number of arguments"),
++    (MIN + 'print str(5) + "!", str(-5), str("x"), str(0), str(m), str(9223372036854775807), str(str(1)), str("") + "|"\n',
++     "5! -5 x 0 -9223372036854775808 9223372036854775807 1 |\n", 0, None),
++    ('print str(7) + str(8), str(1 + 2) * 2, len(str(-100)), str(007), str("a") == "a", str(1) == 1\n',
++     "78 33 4 7 1 0\n", 0, None),
++    ('print int("123") + 1, int(-5), int("+5"), int("-0"), int("+0"), int("007"), int("-007"), int(int("3"))\n',
++     "124 -5 5 0 0 7 -7 3\n", 0, None),
++    ('print int("9223372036854775807"), int("-9223372036854775808"), int("+9223372036854775807"), '
++     'int("0000000000000000000000000000000000009223372036854775807"), int("-00000000000000000000000000")\n',
++     "9223372036854775807 -9223372036854775808 9223372036854775807 9223372036854775807 0\n", 0, None),
++    ('print int(str(-9223372036854775807 - 1)), int("1" + "2") * 2, int("-" + "7")\n',
++     "-9223372036854775808 24 -7\n", 0, None),
++    ('print -int("-9223372036854775808")\n', "", 1, "error: 1:7: integer overflow"),
++] + [('print 1\nprint 0 + int("%s")\n' % bad, "1\n", 1, "error: 2:11: invalid integer") for bad in (
++    "", "+", "-", " 5", "5 ", "1 2", "1_0", "0x10", "1.0", "1e3", "--1", "+-1", "-+1", "1-", "1+", "abc",
++    "12x", "x12", "9223372036854775808", "-9223372036854775809", "+9223372036854775808",
++    "99999999999999999999999999999999", "-99999999999999999999999999999999", "18446744073709551616",
++    "18446744073709551617", "\uff11", "\u0661", "1\\n", "\\t1", "\u00e9", "1\x00", "\u22121", "0b1", "1,000")
++] + [
++    # ---- strings: names, functions, statements
++    ('let s = "x"\nprint s()\n', "", 1, "error: 2:7: not a function"),
++    ('let s = "x"\nprint s(1/0)\n', "", 1, "error: 2:7: not a function"),
++    ('let len = 1\n', "", 1, "error: 1:5:"),
++    ('let str = "a"\n', "", 1, "error: 1:5:"),
++    ('fn int(x) = x\n', "", 1, "error: 1:4:"),
++    ('fn f(a, str) = a\n', "", 1, "error: 1:9:"),
++    ('fn f(len) = 1\n', "", 1, "error: 1:6:"),
++    ('print len\n', "", 1, "error: 1:7: not a value"),
++    ('print 1 + str\n', "", 1, "error: 1:11: not a value"),
++    ('print int + 1\n', "", 1, "error: 1:7: not a value"),
++    ('let Len = "a"\nlet strs = "b"\nlet int_ = "c"\nprint Len + strs + int_\n', "abc\n", 0, None),
++    ('let s = "a"\nlet s = s + "b"\nlet s = s * 2\nprint s, len(s)\nfn s() = "f"\nprint s()\nlet s = 3\nprint s\n',
++     "abab 4\nf\n3\n", 0, None),
++    ('fn f() = "f"\nlet f = f() + "!"\nprint f\nprint f()\n', "f!\n", 1, "error: 4:7: not a function"),
++    ('fn d(x) = x + x\nprint d("ab"), d(2), d(d("\u00e9"))\nprint d("a") + d(1)\n', "abab 4 \u00e9\u00e9\u00e9\u00e9\n", 1,
++     "error: 3:14: type error"),
++    ('fn f(x) = x + 1\nprint f(1)\nprint f("a")\n', "2\n", 1, "error: 1:13: type error"),
++    ('fn pick(c, a, b) = if c then a else b\nprint pick(1, "y", 2), pick(0, "y", 2), pick("c", 1, 2)\n', "", 1,
++     "error: 1:20: type error"),
++    ('fn f(x) = g\nlet g = "late"\nprint f(0)\nlet g = "later"\nprint f(0)\n', "late\nlater\n", 0, None),
++    ('print "a", "b" + 1, "c"\nprint "never"\n', "", 1, "error: 1:16: type error"),
++    ('print "a", 1, "", 2\nprint ""\nprint "", ""\nprint "x\\n"\n', "a 1  2\n\n \nx\n\n", 0, None),
++    ('fn b(n, acc) = if n == 0 then acc else b(n - 1, acc + "x")\nprint len(b(9999, "")), b(3, "") == "xxx"\n',
++     "9999 1\n", 0, None),
++    ('fn b(n) = if n == 0 then "" else "x" + b(n - 1)\nprint len(b(9999))\nprint len(b(10000))\n',
++     "9999\n", 1, "error: 1:40: recursion limit"),
++    ('fn dbl(n, s) = if n == 0 then s else dbl(n - 1, s + s)\nprint len(dbl(18, "ab"))\nprint len(dbl(20, "a"))\n',
++     "524288\n", 1, "error: 1:51: string too long"),
++    # every call builds and drops a megabyte: memory must be reclaimed
++    ('fn f(n) = if n == 0 then len("x" * 1000000) else f(n - 1) + f(n - 1)\nprint f(12)\n', "4096000000\n", 0, None),
++    ('fn f(n, s) = if n == 0 then len(s) else f(n - 1, s + "") + f(n - 1, "y" * 999999 + "z")\nprint f(11, "")\n',
++     "2047000000\n", 0, None),
++    ('fn cnt(s, n) = if n == 0 then 0 else (s == "a" * 1000) + cnt(s, n - 1)\nprint cnt("a" * 1000, 9000)\n',
++     "9000\n", 0, None),
+ ]
+ 
+ 
+ def gen_big():
+     cases = []
+     n = 1000
++    cases.append(('print len("' + "\u00e9" * 1000000 + '"), 1/0\n', "", 1, "error: 1:1000017: division by zero"))
++    cases.append(('let s = "' + "a" * 1000001 + '"\nprint len(s)\nprint s + ""\n', "1000001\n", 1,
++                  "error: 3:9: string too long"))
++    cases.append(("print " + " + ".join('"s%d"' % i for i in range(10000)) + ' == "x"\n', "0\n", 0, None))
++    cases.append(("print len(" + "str(" * 3000 + "7" + ")" * 3000 + ")\n", "1\n", 0, None))
++    cases.append(("print " + "(" * 1000 + '"p"' + ")" * 1000 + ' + "q"\n', "pq\n", 0, None))
++    cases.append(("".join('let v%d = "%d"\n' % (i, i) for i in range(5000)) + "print v0 + v4999\n", "04999\n", 0, None))
+     cases.append(("print " + "(" * n + "7" + ")" * n + "\n", "7\n", 0, None))
+     cases.append(("print " + "-" * n + "7, " + "- " * 1001 + "7\n", "7 -7\n", 0, None))
+     cases.append(("print " + "not " * n + "7, " + "not " * 1001 + "7\n", "1 0\n", 0, None))
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 4a3338a..31f0561 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -24,8 +24,59 @@ NAMES = ["a", "b", "c", "f", "g", "h", "x", "y", "n", "abs", "min", "max", "gcd"
+ INTS = ["0", "1", "2", "3", "7", "10", "007", "63", "64", "9223372036854775807",
+         "9223372036854775808", "4611686018427387904", "3037000500", "99999999999999999999999"]
+ BINOPS = ["+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">=", "and", "or"]
++STRS = ['""', '"a"', '"ab"', '"abc"', '"b"', '"Z"', '"\u00e9"', '"\U0001f600x"', '"a#b"', '"x y"',
++        '"12"', '"-7"', '"+5"', '"0012"', '" 1"', '"1 "', '"+"', '"-"', '"1x"', '"--1"',
++        '"9223372036854775807"', '"9223372036854775808"', '"-9223372036854775808"',
++        '"-9223372036854775809"', '"000000000000000000000000000000042"',
++        '"l1\\nl2"', '"t\\tt"', '"q\\"q"', '"b\\\\b"', '"\u4e2d\u6587"', '"\u00e9\u00e8"', '"ab\rcd"']
++BADSTRS = ['"abc', '"a\\qb"', '"a\\', '"\u00e9\u00e9\\x"', '"\\"', '"a\\ b"', '"', '\\', '"a" "b"',
++           '"\u00e9\U0001f600" $', '"\u00e9" "', '"\u4e2d\\n\\z']
++SNAMES = ["s", "t", "u"]
+ ALLTOK = BINOPS + ["(", ")", ",", "=", "not", "if", "then", "else", "let", "fn", "print",
+-                   "-", "-", "(", ")"] + NAMES + INTS
++                   "-", "-", "(", ")"] + NAMES + INTS + STRS + SNAMES + ["len", "str", "int"]
++STRINGS = 0.5  # share of programs that use strings at all; set per program
++
++
++def gen_str(r, depth):
++    """Token list for an expression that (mostly) evaluates to a string."""
++    d = depth - 1
++    k = r.random()
++    if depth <= 0 or k < 0.35:
++        return [r.choice(STRS)] if r.random() < 0.7 else [r.choice(SNAMES)]
++    if k < 0.55:
++        return gen_str(r, d) + ["+"] + gen_str(r, d)
++    if k < 0.70:
++        cnt = [r.choice(["0", "1", "2", "3", "7", "-1", "1000001", "500001", "9223372036854775807",
++                         "a", "n", "c"])]
++        if cnt[0].startswith("-"):
++            cnt = ["(", "-", cnt[0][1:], ")"]
++        s = gen_str(r, d)
++        if len(s) > 1:
++            s = ["("] + s + [")"]
++        return s + ["*"] + cnt if r.random() < 0.6 else cnt + ["*"] + s
++    if k < 0.78:
++        return ["str", "("] + (gen_str(r, d) if r.random() < 0.3 else gen_expr(r, d, NAMES[:9])) + [")"]
++    if k < 0.86:
++        return ["(", "if"] + gen_expr(r, d, NAMES[:9]) + ["then"] + gen_str(r, d) + ["else"] + gen_str(r, d) + [")"]
++    if k < 0.93:
++        return [r.choice(["cat", "rep"]), "("] + gen_str(r, d) + [","] + (
++            gen_str(r, d) if r.random() < 0.5 else [r.choice(["0", "2", "3", "n"])]) + [")"]
++    return ["("] + gen_str(r, d) + [")"]
++
++
++def gen_from_str(r, depth):
++    """Token list for an integer-valued atom built from strings."""
++    d = depth - 1
++    k = r.random()
++    if k < 0.3:
++        return ["len", "("] + gen_str(r, d) + [")"]
++    if k < 0.55:
++        return ["int", "("] + gen_str(r, d) + [")"]
++    if k < 0.9:
++        return (["("] + gen_str(r, d) + [r.choice(["==", "!=", "<", "<=", ">", ">="])]
++                + (gen_str(r, d) if r.random() < 0.85 else gen_expr(r, d, NAMES[:9], 5)) + [")"])
++    return [r.choice(["len", "str", "int", "abs", "gcd", "min"]), "("] + gen_str(r, d) + (
++        [",", "1"] if r.random() < 0.2 else []) + [")"]
+ 
+ 
+ MUTATE = float(sys.argv[3]) if len(sys.argv) > 3 else 0.12
+@@ -70,6 +121,13 @@ def gen_expr(r, depth, names, level=0):
+         if depth > 0 and r.random() < 0.1:
+             toks += ["**"] + gen_expr(r, d, names, 7)
+         return toks
++    if r.random() < STRINGS:
++        k = r.random()
++        if k < 0.5:
++            return gen_from_str(r, depth)
++        if k < 0.8:
++            return ["("] + gen_str(r, min(depth, 3)) + [")"]
++        return [r.choice(STRS + SNAMES)]
+     k = r.random()
+     if k < 0.35:
+         if r.random() < 0.004:
+@@ -99,6 +157,16 @@ def gen_line(r):
+     if k < 0.06:
+         return []
+     names = NAMES[:9] if r.random() < 0.6 else NAMES[:13]
++    if STRINGS and r.random() < 0.3:
++        # statements whose expression is a string
++        if k < 0.4:
++            return ["let", r.choice(SNAMES + ["a", "len"] if r.random() < 0.1 else SNAMES), "="] + gen_str(r, 4)
++        if k < 0.5:
++            return ["fn", r.choice(["cat", "rep", "f"]), "(", "x", ",", "y", ")", "="] + gen_str(r, 3)
++        toks = ["print"] + gen_str(r, 4)
++        while r.random() < 0.4:
++            toks += [","] + (gen_str(r, 3) if r.random() < 0.6 else gen_expr(r, 3, names))
++        return toks
+     if k < 0.30:
+         return ["let", r.choice(NAMES[:9] if r.random() < 0.95 else NAMES), "="] + gen_expr(r, 4, names)
+     if k < 0.55:
+@@ -131,8 +199,10 @@ def mutate(r, toks):
+         elif k < 0.9 and len(toks) > 1:
+             i = r.randrange(len(toks) - 1)
+             toks[i], toks[i + 1] = toks[i + 1], toks[i]
+-        else:
++        elif r.random() < 0.5:
+             toks.insert(r.randint(0, len(toks)), r.choice(["$", "é", "!", "\r", "\u4e2d", "@", ".", "&"]))
++        else:
++            toks.insert(r.randint(0, len(toks)), r.choice(BADSTRS))
+     return toks
+ 
+ 
+@@ -163,12 +233,102 @@ def render(r, toks):
+     return "".join(out)
+ 
+ 
++CLEAN_STRS = [s for s in STRS if s not in ('"9223372036854775808"', '"-9223372036854775809"')]
++NUMSTRS = ['"12"', '"-7"', '"+5"', '"0012"', '"9223372036854775807"', '"-9223372036854775808"',
++           '"000000000000000000000000000000042"', '"-0"', '"+0"']
++
++
++def clean_int(r, depth, slip):
++    """A well-typed integer expression over the full prelude (fully parenthesised);
++    with probability `slip` per node a string expression is used instead."""
++    if r.random() < slip:
++        return clean_str(r, depth, 0)
++    d = depth - 1
++    k = r.random()
++    if depth <= 0 or k < 0.2:
++        return [r.choice(["0", "1", "2", "3", "7", "10", "a", "b", "c", "n"])]
++    if k < 0.35:
++        return ["("] + clean_int(r, d, slip) + [r.choice(["+", "-", "*", "+", "-", "*", "/", "%"])] + clean_int(r, d, slip) + [")"]
++    if k < 0.45:
++        return ["("] + clean_int(r, d, slip) + [r.choice(["==", "!=", "<", "<=", ">", ">="])] + clean_int(r, d, slip) + [")"]
++    if k < 0.60:
++        return ["("] + clean_str(r, d, slip) + [r.choice(["==", "!=", "<", "<=", ">", ">="])] + clean_str(r, d, slip) + [")"]
++    if k < 0.65:
++        l, rr = clean_str(r, d, slip), clean_int(r, d, slip)
++        if r.random() < 0.5:
++            l, rr = rr, l
++        return ["("] + l + [r.choice(["==", "!="])] + rr + [")"]
++    if k < 0.75:
++        return ["len", "("] + clean_str(r, d, slip) + [")"]
++    if k < 0.80:
++        return ["int", "("] + ([r.choice(NUMSTRS)] if r.random() < 0.6 else
++                               ["str", "("] + clean_int(r, d, slip) + [")"]) + [")"]
++    if k < 0.84:
++        return ["(", "not"] + clean_int(r, d, slip) + [")"]
++    if k < 0.90:
++        return ["("] + clean_int(r, d, slip) + [r.choice(["and", "or"])] + clean_int(r, d, slip) + [")"]
++    if k < 0.95:
++        return ["(", "if"] + clean_int(r, d, slip) + ["then"] + clean_int(r, d, slip) + ["else"] + clean_int(r, d, slip) + [")"]
++    return [r.choice(["min", "max", "gcd"]), "("] + clean_int(r, d, slip) + [","] + clean_int(r, d, slip) + [")"]
++
++
++def clean_str(r, depth, slip):
++    if r.random() < slip:
++        return clean_int(r, depth, 0)
++    d = depth - 1
++    k = r.random()
++    if depth <= 0 or k < 0.25:
++        return [r.choice(CLEAN_STRS)] if r.random() < 0.7 else [r.choice(["s", "t"])]
++    if k < 0.50:
++        return ["("] + clean_str(r, d, slip) + ["+"] + clean_str(r, d, slip) + [")"]
++    if k < 0.65:
++        cnt = [r.choice(["0", "1", "2", "3"])] if r.random() < 0.8 else clean_int(r, d, slip)
++        s = clean_str(r, d, slip)
++        return ["("] + (s + ["*"] + cnt if r.random() < 0.5 else cnt + ["*"] + s) + [")"]
++    if k < 0.75:
++        return ["str", "("] + (clean_int(r, d, slip) if r.random() < 0.7 else clean_str(r, d, slip)) + [")"]
++    if k < 0.85:
++        return ["(", "if"] + clean_int(r, d, slip) + ["then"] + clean_str(r, d, slip) + ["else"] + clean_str(r, d, slip) + [")"]
++    if k < 0.93:
++        return ["cat", "("] + clean_str(r, d, slip) + [","] + clean_str(r, d, slip) + [")"]
++    return ["rep", "("] + clean_str(r, d, slip) + [",", r.choice(["0", "1", "2", "5"]), ")"]
++
++
++def gen_clean_program(r):
++    """Mostly well-typed string-heavy programs, so evaluation gets deep before
++    (or without) failing."""
++    lines = ["let a = 3", "let b = -7", "let c = 0", "let n = 5", 'let s = "ab"',
++             'let t = "\u00e9\U0001f600"', "fn cat(x, y) = x + y", "fn rep(x, k) = x * k"]
++    slip = r.choice([0, 0, 0.01, 0.04])
++    for _ in range(r.randint(1, 6)):
++        k = r.random()
++        if k < 0.15:
++            toks = ["let", r.choice(["s", "t"]), "="] + clean_str(r, 4, slip)
++        elif k < 0.25:
++            toks = ["let", r.choice(["a", "b", "c", "n"]), "="] + clean_int(r, 4, slip)
++        else:
++            toks = ["print"]
++            for j in range(r.randint(1, 4)):
++                if j:
++                    toks.append(",")
++                toks += clean_str(r, 4, slip) if r.random() < 0.6 else clean_int(r, 4, slip)
++        lines.append(render(r, toks))
++    return ("\n".join(lines) + "\n").encode("utf-8")
++
++
+ def gen_program(r):
++    global STRINGS
++    if r.random() < 0.3:
++        return gen_clean_program(r)
++    STRINGS = r.choice([0, 0, 0.05, 0.15, 0.3, 0.6])
+     lines = []
+     if r.random() < 0.7:
+         lines += ["let a = 3", "let b = -7", "let c = 0", "fn f(x) = x * 2 - 1",
+                   "fn g(x, y) = if x < y then x else g(x - y, y + 1)",
+                   "fn h() = 9223372036854775807", "let n = 5"][:r.randint(1, 7)]
++    if STRINGS and r.random() < 0.8:
++        lines += ['let s = "ab"', 'let t = "\u00e9\U0001f600"', "fn cat(x, y) = x + y",
++                  "fn rep(x, k) = x * k", 'let u = "x" * 400000'][:r.randint(1, 5)]
+     for _ in range(r.randint(1, 8)):
+         toks = gen_line(r)
+         if r.random() < MUTATE:
+@@ -227,7 +387,8 @@ def main():
+             is_syntax = werr is not None and wout == "" and not any(
+                 m in werr for m in ("integer overflow", "division by zero", "negative exponent",
+                                     "undefined name", "not a value", "not a function",
+-                                    "wrong number of arguments", "recursion limit"))
++                                    "wrong number of arguments", "recursion limit", "type error",
++                                    "negative repeat count", "string too long", "invalid integer"))
+             stats["ok" if werr is None else "syntax" if is_syntax else "runtime"] += 1
+             with open(path, "wb") as f:
+                 f.write(data)
+@@ -237,7 +398,7 @@ def main():
+                 print("TIMEOUT", repr(data))
+                 bad += 1
+                 continue
+-            gout = p.stdout.decode()
++            gout = p.stdout.decode("utf-8", errors="surrogateescape")
+             gerr = p.stderr.decode().rstrip("\n") or None
+             if (gout != wout or p.returncode != wcode
+                     or normalise(gerr, is_syntax) != normalise(werr, is_syntax)):
+diff --git a/tests/ref.py b/tests/ref.py
+index f84a8cb..a20e7a0 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -3,15 +3,22 @@
+ README grammar and rules. Slow and recursive on purpose; it exists only to be
+ compared against build/ember (see fuzz.py).
+ 
++Values are Python ints and strs (a str is a sequence of code points, which is
++exactly the README's model); functions are (params, body) tuples.
++
+ run(data: bytes) -> (stdout: str, exit_code: int, stderr_line: str | None)
+ """
++import math
+ import sys
+ 
+ MAXV = 9223372036854775807
+ MINV = -9223372036854775808
++MAXLEN = 1000000
+ KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not"}
+-BUILTINS = {"abs", "min", "max", "gcd"}
++BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int"}
+ SYMBOLS = ["**", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ","]
++ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
++DIGITS = "0123456789"
+ 
+ 
+ class SyntaxErr(Exception):
+@@ -35,8 +42,31 @@ def split_lines(text):
+     return [l[:-1] if l.endswith("\r") else l for l in lines[:-1]] + lines[-1:]
+ 
+ 
++def read_string(line, i):
++    """line[i] is the opening quote. Returns (kind, value, col, next index)."""
++    n = len(line)
++    j = i + 1
++    out = []
++    while True:
++        if j >= n:
++            return ("bad", "unterminated string", i + 1, n)
++        c = line[j]
++        if c == '"':
++            return ("str", "".join(out), i + 1, j + 1)
++        if c == "\\":
++            if j + 1 < n and line[j + 1] in ESCAPES:
++                out.append(ESCAPES[line[j + 1]])
++                j += 2
++                continue
++            return ("bad", "bad escape", j + 1, n)
++        out.append(c)
++        j += 1
++
++
+ def tokenize(line, lineno):
+-    """Returns a list of (kind, value, col); always ends with ('end', None, col)."""
++    """Returns a list of (kind, value, col); always ends with ('end', None, col).
++    A 'bad' token is a lexical error at its column; the parser reports it when
++    (and only when) it gets there, which keeps errors in left-to-right order."""
+     toks = []
+     i, n = 0, len(line)
+     while True:
+@@ -46,13 +76,16 @@ def tokenize(line, lineno):
+             toks.append(("end", None, i + 1))
+             return toks
+         c = line[i]
+-        if c in "0123456789":
++        if c in DIGITS:
+             j = i
+-            while j < n and line[j] in "0123456789":
++            while j < n and line[j] in DIGITS:
+                 j += 1
+             v = int(line[i:j])
+             toks.append(("int" if v <= MAXV else "bad", v, i + 1))
+             i = j
++        elif c == '"':
++            kind, value, col, i = read_string(line, i)
++            toks.append((kind, value, col))
+         elif c.isascii() and (c.isalpha() or c == "_"):
+             j = i
+             while j < n and line[j].isascii() and (line[j].isalnum() or line[j] == "_"):
+@@ -140,41 +173,45 @@ class Parser:
+ 
+     def expr(self):
+         if self.kind == "if":
++            pos = self.pos()
+             self.i += 1
+             c = self.expr()
+             self.take("then")
+             a = self.expr()
+             self.take("else")
+             b = self.expr()
+-            return ("if", c, a, b)
++            return ("if", c, a, b, pos)
+         return self.or_()
+ 
+     def or_(self):
+         l = self.and_()
+         while self.kind == "or":
++            pos = self.pos()
+             self.i += 1
+-            l = ("or", l, self.and_())
++            l = ("or", l, self.and_(), pos)
+         return l
+ 
+     def and_(self):
+         l = self.not_()
+         while self.kind == "and":
++            pos = self.pos()
+             self.i += 1
+-            l = ("and", l, self.not_())
++            l = ("and", l, self.not_(), pos)
+         return l
+ 
+     def not_(self):
+         if self.kind == "not":
++            pos = self.pos()
+             self.i += 1
+-            return ("not", self.not_())
++            return ("not", self.not_(), pos)
+         return self.compare()
+ 
+     def compare(self):
+         l = self.sum()
+         if self.kind in ("==", "!=", "<", "<=", ">", ">="):
+-            op = self.kind
++            op, pos = self.kind, self.pos()
+             self.i += 1
+-            return ("cmp", op, l, self.sum())
++            return ("cmp", op, l, self.sum(), pos)
+         return l
+ 
+     def sum(self):
+@@ -211,6 +248,8 @@ class Parser:
+     def atom(self):
+         if self.kind == "int":
+             return ("int", self.take("int")[1])
++        if self.kind == "str":
++            return ("str", self.take("str")[1])
+         if self.kind == "name":
+             pos = self.pos()
+             name = self.take("name")[1]
+@@ -239,6 +278,31 @@ def check(v, pos):
+     return v
+ 
+ 
++def is_int(v):
++    return isinstance(v, int)
++
++
++def is_str(v):
++    return isinstance(v, str)
++
++
++def cond(v, pos):
++    """The value of a condition; a string is a type error at the keyword."""
++    if not is_int(v):
++        raise RuntimeErr(pos, "type error")
++    return v != 0
++
++
++def parse_int(s):
++    body = s[1:] if s[:1] in ("+", "-") else s
++    if not body or any(ch not in DIGITS for ch in body):
++        return None
++    v = int(body)
++    if s[0] == "-":
++        v = -v
++    return v if MINV <= v <= MAXV else None
++
++
+ class Interp:
+     def __init__(self):
+         self.globals = {}
+@@ -246,7 +310,7 @@ class Interp:
+ 
+     def ev(self, n, env):
+         k = n[0]
+-        if k == "int":
++        if k == "int" or k == "str":
+             return n[1]
+         if k == "name":
+             name, pos = n[1], n[2]
+@@ -257,32 +321,62 @@ class Interp:
+             if name not in self.globals:
+                 raise RuntimeErr(pos, "undefined name")
+             g = self.globals[name]
+-            if not isinstance(g, int):
++            if isinstance(g, tuple):
+                 raise RuntimeErr(pos, "not a value")
+             return g
+         if k == "neg":
+-            return check(-self.ev(n[1], env), n[2])
++            v = self.ev(n[1], env)
++            if not is_int(v):
++                raise RuntimeErr(n[2], "type error")
++            return check(-v, n[2])
+         if k == "not":
+-            return 1 if self.ev(n[1], env) == 0 else 0
++            return 0 if cond(self.ev(n[1], env), n[2]) else 1
+         if k == "and":
+-            if self.ev(n[1], env) == 0:
++            if not cond(self.ev(n[1], env), n[3]):
+                 return 0
+-            return 1 if self.ev(n[2], env) != 0 else 0
++            return 1 if cond(self.ev(n[2], env), n[3]) else 0
+         if k == "or":
+-            if self.ev(n[1], env) != 0:
++            if cond(self.ev(n[1], env), n[3]):
+                 return 1
+-            return 1 if self.ev(n[2], env) != 0 else 0
++            return 1 if cond(self.ev(n[2], env), n[3]) else 0
+         if k == "if":
+-            return self.ev(n[2], env) if self.ev(n[1], env) != 0 else self.ev(n[3], env)
++            if cond(self.ev(n[1], env), n[4]):
++                return self.ev(n[2], env)
++            return self.ev(n[3], env)
+         if k == "cmp":
++            op, pos = n[1], n[4]
+             a, b = self.ev(n[2], env), self.ev(n[3], env)
+-            op = n[1]
+-            r = {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
++            same = is_int(a) == is_int(b)
++            if op == "==":
++                return 1 if same and a == b else 0
++            if op == "!=":
++                return 0 if same and a == b else 1
++            if not same:
++                raise RuntimeErr(pos, "type error")
++            if is_str(a):
++                # code point order, spelled out rather than trusting str <
++                ka, kb = [ord(ch) for ch in a], [ord(ch) for ch in b]
++            else:
++                ka, kb = a, b
++            r = {"<": ka < kb, "<=": ka <= kb, ">": ka > kb, ">=": ka >= kb}[op]
+             return 1 if r else 0
+         if k == "bin":
+             op, pos = n[1], n[4]
+             a = self.ev(n[2], env)
+             b = self.ev(n[3], env)
++            if is_str(a) or is_str(b):
++                if op == "+" and is_str(a) and is_str(b):
++                    if len(a) + len(b) > MAXLEN:
++                        raise RuntimeErr(pos, "string too long")
++                    return a + b
++                if op == "*" and is_str(a) != is_str(b):
++                    s, c = (a, b) if is_str(a) else (b, a)
++                    if c < 0:
++                        raise RuntimeErr(pos, "negative repeat count")
++                    if len(s) * c > MAXLEN:
++                        raise RuntimeErr(pos, "string too long")
++                    return s * c
++                raise RuntimeErr(pos, "type error")
+             if op == "+":
+                 return check(a + b, pos)
+             if op == "-":
+@@ -313,22 +407,11 @@ class Interp:
+                 if name not in self.globals:
+                     raise RuntimeErr(pos, "undefined name")
+                 f = self.globals[name]
+-                if isinstance(f, int):
++                if not isinstance(f, tuple):
+                     raise RuntimeErr(pos, "not a function")
+             vals = [self.ev(a, env) for a in args]
+             if f is None:
+-                if name == "abs":
+-                    if len(vals) != 1:
+-                        raise RuntimeErr(pos, "wrong number of arguments")
+-                    return check(abs(vals[0]), pos)
+-                if name in ("min", "max"):
+-                    if not vals:
+-                        raise RuntimeErr(pos, "wrong number of arguments")
+-                    return min(vals) if name == "min" else max(vals)
+-                if len(vals) != 2:
+-                    raise RuntimeErr(pos, "wrong number of arguments")
+-                import math
+-                return check(math.gcd(vals[0], vals[1]), pos)
++                return self.builtin(name, vals, pos)
+             params, body = f
+             if len(params) != len(vals):
+                 raise RuntimeErr(pos, "wrong number of arguments")
+@@ -341,6 +424,36 @@ class Interp:
+                 self.depth -= 1
+         raise AssertionError(k)
+ 
++    def builtin(self, name, vals, pos):
++        if name in ("min", "max"):
++            if not vals:
++                raise RuntimeErr(pos, "wrong number of arguments")
++        elif len(vals) != (2 if name == "gcd" else 1):
++            raise RuntimeErr(pos, "wrong number of arguments")
++        if name in ("abs", "min", "max", "gcd") and not all(is_int(v) for v in vals):
++            raise RuntimeErr(pos, "type error")
++        if name == "abs":
++            return check(abs(vals[0]), pos)
++        if name == "min":
++            return min(vals)
++        if name == "max":
++            return max(vals)
++        if name == "gcd":
++            return check(math.gcd(vals[0], vals[1]), pos)
++        v = vals[0]
++        if name == "len":
++            if not is_str(v):
++                raise RuntimeErr(pos, "type error")
++            return len(v)
++        if name == "str":
++            return v if is_str(v) else str(v)
++        if is_int(v):
++            return v
++        r = parse_int(v)
++        if r is None:
++            raise RuntimeErr(pos, "invalid integer")
++        return r
++
+ 
+ def run(data):
+     text = data.decode("utf-8", errors="surrogateescape")
+@@ -378,7 +491,7 @@ if __name__ == "__main__":
+     t.start()
+     t.join()
+     out, code, err = res[0]
+-    sys.stdout.write(out)
++    sys.stdout.buffer.write(out.encode("utf-8", errors="surrogateescape"))
+     if err:
+         sys.stderr.write(err + "\n")
+     sys.exit(code)

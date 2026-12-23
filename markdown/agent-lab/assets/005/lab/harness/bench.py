@@ -40,25 +40,33 @@ def generator(project, phase: int) -> Path:
     raise SystemExit(f"no phase-{phase} benchmark input for {project.id}")
 
 
-def bench_input(project, phase: int) -> tuple[Path, bytes, Path]:
+def bench_spec(project) -> dict:
+    """How to run the benchmark: 003's bench.json (arguments, stdin file or null). This lab's
+    own phase-1 inputs (stash only) use the same arguments and stdin file as 003's."""
+    return json.loads((project.path / "bench" / "bench.json").read_text())
+
+
+def bench_input(project, phase: int) -> tuple[Path, bytes, Path, dict]:
     folder = BENCH_ROOT / "_input" / f"{project.id}-p{phase}"
     reference = project.path / "reference" / f"phase{phase}" / "main.py"
     expected = folder / "_expected.out"
+    spec = bench_spec(project)
     if not expected.exists():
         folder.mkdir(parents=True, exist_ok=True)
         subprocess.run(["python3", str(generator(project, phase)), str(folder)], check=True)
-        expected.write_bytes(run_timed(["python3", str(reference)], folder)["stdout"])
-    return folder, expected.read_bytes(), reference
+        expected.write_bytes(run_timed(["python3", str(reference)], folder, spec)["stdout"])
+    return folder, expected.read_bytes(), reference, spec
 
 
-def run_timed(command: list[str], folder: Path) -> dict:
+def run_timed(command: list[str], folder: Path, spec: dict) -> dict:
     timing = folder / "_time.txt"
 
     def cap() -> None:
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT, MEMORY_LIMIT))
 
-    stdin = (folder / "commands.txt").read_bytes()
-    proc = subprocess.Popen(["/usr/bin/time", "-f", "%e %M", "-o", str(timing), *command],
+    stdin = (folder / spec["stdin"]).read_bytes() if spec.get("stdin") else b""
+    proc = subprocess.Popen(["/usr/bin/time", "-f", "%e %M", "-o", str(timing), *command,
+                             *spec["args"]],
                             cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, preexec_fn=cap, start_new_session=True)
     try:
@@ -72,10 +80,10 @@ def run_timed(command: list[str], folder: Path) -> dict:
             "exit": proc.returncode, "stdout": stdout}
 
 
-def measure(command: list[str], folder: Path, expected: bytes) -> dict:
+def measure(command: list[str], folder: Path, expected: bytes, spec: dict) -> dict:
     runs = []
     for _ in range(REPEATS):
-        runs.append(run_timed(command, folder))
+        runs.append(run_timed(command, folder, spec))
         if runs[-1]["timeout"]:
             return {"timeout": True, "correct": False}
     return {"timeout": False, "wall_s": statistics.median(r["wall_s"] for r in runs),
@@ -113,11 +121,11 @@ def main() -> None:
     parser.add_argument("--rerun", action="store_true")
     args = parser.parse_args()
     project = next(p for p in load_projects() if p.id == args.project)
-    folder, expected, reference = bench_input(project, args.phase)
+    folder, expected, reference, spec = bench_input(project, args.phase)
     out_file = RESULTS / f"_bench-{project.id}-p{args.phase}.json"
     results = json.loads(out_file.read_text()) if out_file.exists() else {}
     if args.rerun or "reference" not in results:
-        results["reference"] = measure(["python3", str(reference)], folder, expected)
+        results["reference"] = measure(["python3", str(reference)], folder, expected, spec)
         out_file.write_text(json.dumps(results, indent=2))
     print(f"reference: {results['reference']}", flush=True)
     for label, run_dir, builder in programs(project, args.phase, args.models):
@@ -132,7 +140,7 @@ def main() -> None:
             archive.extractall(work, filter="data")
         command = builder(work)
         results[label] = ({"built": False} if command is None
-                          else {"built": True, **measure(command, folder, expected)})
+                          else {"built": True, **measure(command, folder, expected, spec)})
         out_file.write_text(json.dumps(results, indent=2))
         print(f"{label}: {results[label]}", flush=True)
         shutil.rmtree(work, ignore_errors=True)

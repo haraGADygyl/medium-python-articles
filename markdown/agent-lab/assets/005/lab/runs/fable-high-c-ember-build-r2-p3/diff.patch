@@ -1,0 +1,2130 @@
+ build/ember   | Bin 0 -> 43664 bytes
+ src/main.c    | 867 ++++++++++++++++++++++++++++++++++++++++++++++++++--------
+ tests/edge.py | 350 +++++++++++++++++++++++-
+ tests/fuzz.py | 225 ++++++++++++++-
+ tests/ref.py  | 149 ++++++++--
+ 5 files changed, 1444 insertions(+), 147 deletions(-)
+
+diff --git a/build/ember b/build/ember
+new file mode 100755
+index 0000000..d424181
+Binary files /dev/null and b/build/ember differ
+diff --git a/src/main.c b/src/main.c
+index c4c16ec..f0d30a9 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -7,9 +7,11 @@
+  * the C stack, so nesting depth and call depth are bounded only by the heap
+  * (and by the language's own 10000-call limit).
+  *
+- * A value is an integer or a reference-counted, immutable UTF-8 string.
++ * A value is an integer, a reference-counted immutable UTF-8 string, or a
++ * reference-counted immutable list (a window onto shared storage).
+  */
+ #include <inttypes.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -39,37 +41,121 @@ static void *xrealloc(void *p, size_t n) {
+ 
+ /* --------------------------------------------------------------- values */
+ 
+-#define MAX_STRLEN 1000000 /* code points an operation may produce */
++#define MAX_STRLEN 1000000  /* code points an operation may produce */
++#define MAX_LISTLEN 1000000 /* elements an operation may produce */
+ 
++enum { O_STR, O_LIST };
++
++/* Header of every heap value; both kinds are immutable and reference counted. */
+ typedef struct {
+     size_t ref;
+-    size_t len; /* bytes */
+-    size_t ncp; /* code points */
+-    unsigned char data[];
+-} Str;
++    int kind; /* O_* */
++} Obj;
+ 
+ typedef struct {
+-    Str *s; /* NULL: the value is the integer i */
++    Obj *o; /* NULL: the value is the integer i */
+     int64_t i;
+ } Value;
+ 
++#define IS_STR(v) ((v).o != NULL && (v).o->kind == O_STR)
++#define IS_LIST(v) ((v).o != NULL && (v).o->kind == O_LIST)
++#define AS_STR(v) ((Str *)(v).o)
++#define AS_LIST(v) ((List *)(v).o)
++
++typedef struct {
++    Obj h;
++    size_t len;  /* bytes */
++    size_t ncp;  /* code points */
++    size_t *idx; /* lazily built: byte offset of every 64th code point */
++    unsigned char data[];
++} Str;
++
++/*
++ * Storage shared by lists. Slots [lo, hi) of `items` are in use and never
++ * change once written; the buffer only ever grows, at either end. A list is a
++ * window onto a buffer, so slicing rarely copies, and adding elements to a
++ * list whose window touches the matching end of its buffer writes them in
++ * place: building a list one element at a time costs amortised constant time
++ * and space per element even while every intermediate list stays alive.
++ *
++ * Windows address slots by a logical index that survives regrowth: the
++ * physical index is logical + shift.
++ *
++ * Invariant: no value stored in a buffer leads back (through nested lists) to
++ * a window onto that same buffer, so plain reference counting reclaims
++ * everything. In-place growth is refused when it could break this.
++ */
++typedef struct {
++    size_t ref; /* windows onto this buffer */
++    Value *items;
++    size_t cap, lo, hi;
++    ptrdiff_t shift;
++    int has_lists; /* some slot holds a list */
++} LBuf;
++
++typedef struct {
++    Obj h;
++    LBuf *buf;     /* NULL exactly when len == 0 */
++    ptrdiff_t off; /* logical index of the first element */
++    size_t len;
++} List;
++
+ static Str *str_alloc(size_t len, size_t ncp) {
+     Str *r = (Str *)xrealloc(NULL, sizeof(Str) + len + 1);
+-    r->ref = 1;
++    r->h.ref = 1;
++    r->h.kind = O_STR;
+     r->len = len;
+     r->ncp = ncp;
++    r->idx = NULL;
+     return r;
+ }
+ 
+-static inline void str_release(Str *s) {
+-    if (--s->ref == 0) free(s);
++static inline void str_free(Str *s) {
++    free(s->idx);
++    free(s);
++}
++
++static LBuf **freeq; /* buffers waiting to be torn down */
++static size_t nfreeq, capfreeq;
++
++/* Frees an object whose count reached zero. Iterative: lists nest deeply. */
++static void obj_free(Obj *o) {
++    if (o->kind == O_STR) {
++        str_free((Str *)o);
++        return;
++    }
++    LBuf *b = ((List *)o)->buf;
++    free(o);
++    if (!b || --b->ref) return;
++    GROW(freeq, capfreeq, nfreeq + 1, LBuf *);
++    freeq[nfreeq++] = b;
++    while (nfreeq) {
++        b = freeq[--nfreeq];
++        for (size_t k = b->lo; k < b->hi; k++) {
++            Obj *e = b->items[k].o;
++            if (!e || --e->ref) continue;
++            if (e->kind == O_STR) {
++                str_free((Str *)e);
++                continue;
++            }
++            LBuf *c = ((List *)e)->buf;
++            free(e);
++            if (c && --c->ref == 0) {
++                GROW(freeq, capfreeq, nfreeq + 1, LBuf *);
++                freeq[nfreeq++] = c;
++            }
++        }
++        free(b->items);
++        free(b);
++    }
+ }
+ 
+ static inline void release(Value v) {
+-    if (v.s) str_release(v.s);
++    if (v.o && --v.o->ref == 0) obj_free(v.o);
+ }
+ 
+-static Str *empty_str; /* shared "" */
++static Str *empty_str;   /* shared "" */
++static List *empty_list; /* shared [] */
+ 
+ /*
+  * Length in bytes of the character at s (avail >= 1 bytes remain): a
+@@ -95,7 +181,7 @@ static size_t utf8_unit(const unsigned char *s, size_t avail) {
+ 
+ /* -------------------------------------------------------------- symbols */
+ 
+-enum { B_NONE, B_ABS, B_MIN, B_MAX, B_GCD, B_LEN, B_STR, B_INT };
++enum { B_NONE, B_ABS, B_MIN, B_MAX, B_GCD, B_LEN, B_STR, B_INT, B_PUSH, B_SLICE, B_RANGE };
+ enum { G_NONE, G_VAL, G_FN };
+ 
+ typedef struct {
+@@ -149,7 +235,7 @@ static int intern(const unsigned char *s, size_t n) {
+     sy->len = n;
+     sy->builtin = B_NONE;
+     sy->kind = G_NONE;
+-    sy->val.s = NULL;
++    sy->val.o = NULL;
+     sy->val.i = 0;
+     sy->fn = -1;
+     sy->pgen = 0;
+@@ -170,7 +256,7 @@ enum {
+     T_LET, T_FN, T_PRINT, T_IF, T_THEN, T_ELSE, T_AND, T_OR, T_NOT,
+     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_POW,
+     T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
+-    T_ASSIGN, T_LPAREN, T_RPAREN, T_COMMA,
++    T_ASSIGN, T_LPAREN, T_RPAREN, T_COMMA, T_LBRACKET, T_RBRACKET,
+     T_BAD,   /* a character that is not part of any token */
+     T_BIGINT, /* integer literal out of range */
+     T_BADESC, /* string literal with a bad escape; positioned at the backslash */
+@@ -343,6 +429,8 @@ static void advance(void) {
+     case '(': type = T_LPAREN; break;
+     case ')': type = T_RPAREN; break;
+     case ',': type = T_COMMA; break;
++    case '[': type = T_LBRACKET; break;
++    case ']': type = T_RBRACKET; break;
+     case '*':
+         if (c2 == '*') { type = T_POW; len = 2; } else type = T_STAR;
+         break;
+@@ -375,6 +463,8 @@ enum {
+     OP_CHECKFN, /* global a must be bound to a function */
+     OP_CALL,    /* call global a with b arguments */
+     OP_CALLB,   /* call built-in a with b arguments */
++    OP_MKLIST,  /* replace the top a values by a list of them */
++    OP_INDEX,   /* x i -> x[i] */
+     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW, OP_NEG,
+     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+     OP_NOT, OP_BOOL,
+@@ -388,14 +478,15 @@ enum {
+ 
+ enum {
+     E_OVERFLOW, E_DIVZERO, E_NEGEXP, E_UNDEF, E_NOTVALUE, E_NOTFN, E_ARGS, E_DEPTH,
+-    E_TYPE, E_NEGREP, E_TOOLONG, E_BADINT
++    E_TYPE, E_NEGREP, E_TOOLONG, E_BADINT, E_LISTLONG, E_INDEX
+ };
+ 
+ static const char *const errmsg[] = {
+     "integer overflow", "division by zero", "negative exponent", "undefined name",
+     "not a value",      "not a function",   "wrong number of arguments",
+     "recursion limit",  "type error",       "negative repeat count",
+-    "string too long",  "invalid integer",
++    "string too long",  "invalid integer",  "list too long",
++    "index out of range",
+ };
+ 
+ typedef struct {
+@@ -468,7 +559,9 @@ enum {
+     K_CALL,    /* NAME "(" args */
+     K_IF_COND, /* "if" expr */
+     K_IF_THEN, /* "then" expr; a = JZ to patch */
+-    K_IF_ELSE  /* "else" expr; a = JMP to patch */
++    K_IF_ELSE, /* "else" expr; a = JMP to patch */
++    K_LIST,    /* "[" elements */
++    K_INDEX    /* postfix "[" expr */
+ };
+ 
+ enum { P_OR = 1, P_AND, P_NOT, P_CMP, P_SUM, P_PROD, P_NEG, P_POW };
+@@ -481,7 +574,7 @@ typedef struct {
+     int op;        /* K_BIN: opcode */
+     int a;         /* jump to patch, or K_CALL: symbol / built-in id */
+     int mode;      /* K_CALL: CALL_* */
+-    int argc;      /* K_CALL: arguments completed so far */
++    int argc;      /* K_CALL, K_LIST: arguments / elements completed so far */
+     int line, col; /* position for runtime errors */
+ } PEnt;
+ 
+@@ -598,6 +691,17 @@ static void parse_expr(void) {
+                 allow = 0;
+                 continue;
+             }
++            if (t.type == T_LBRACKET) {
++                advance();
++                if (tok.type == T_RBRACKET) {
++                    emit(OP_MKLIST, 0, 0, t.line, t.col);
++                    advance();
++                    break;
++                }
++                ppush(K_LIST, 0, t.line, t.col);
++                allow = 0;
++                continue;
++            }
+             if (t.type == T_MINUS) {
+                 ppush(K_NEG, P_NEG, t.line, t.col);
+                 advance();
+@@ -622,6 +726,16 @@ static void parse_expr(void) {
+         for (;;) {
+             Tok t = tok;
+             int op = -1, prec = 0;
++
++            if (t.type == T_LBRACKET) {
++                /* Indexing applies to the postfix expression just completed,
++                   ahead of every pending operator. */
++                ppush(K_INDEX, 0, t.line, t.col);
++                advance();
++                allow = 0;
++                break; /* operand expected */
++            }
++
+             switch (t.type) {
+             case T_POW:     op = OP_POW; prec = P_POW; break;
+             case T_STAR:    op = OP_MUL; prec = P_PROD; break;
+@@ -691,6 +805,27 @@ static void parse_expr(void) {
+                 advance();
+                 continue;
+             }
++            if (e->kind == K_LIST) {
++                if (t.type == T_COMMA) {
++                    e->argc++;
++                    advance();
++                    allow = 0;
++                    break;
++                }
++                if (t.type != T_RBRACKET) syntax_error(&t, "expected ',' or ']'");
++                e->argc++;
++                emit(OP_MKLIST, e->argc, 0, e->line, e->col);
++                psp--;
++                advance();
++                continue;
++            }
++            if (e->kind == K_INDEX) {
++                if (t.type != T_RBRACKET) syntax_error(&t, "expected ']'");
++                emit(OP_INDEX, 0, 0, e->line, e->col); /* errors point at "[" */
++                psp--;
++                advance();
++                continue;
++            }
+             if (e->kind == K_IF_COND) {
+                 if (t.type != T_THEN) syntax_error(&t, "expected 'then'");
+                 e->kind = K_IF_THEN;
+@@ -852,22 +987,23 @@ static uint64_t magnitude(int64_t x) {
+ 
+ static inline Value int_value(int64_t x) {
+     Value v;
+-    v.s = NULL;
++    v.o = NULL;
+     v.i = x;
+     return v;
+ }
+ 
+-static inline Value str_value(Str *s) {
++/* Wraps a string or list, taking over the caller's reference. */
++static inline Value obj_value(void *o) {
+     Value v;
+-    v.s = s;
++    v.o = (Obj *)o;
+     v.i = 0;
+     return v;
+ }
+ 
+-/* Returns a new reference to s. */
+-static inline Value str_share(Str *s) {
+-    s->ref++;
+-    return str_value(s);
++/* Returns a new reference to a string or list. */
++static inline Value share(void *o) {
++    ((Obj *)o)->ref++;
++    return obj_value(o);
+ }
+ 
+ /* Formats v in decimal at the end of buf; returns the first character. */
+@@ -904,19 +1040,418 @@ static int parse_int(const Str *s, int64_t *out) {
+     return 1;
+ }
+ 
++/* -------------------------------------------------------------- strings */
++
++/* <0, 0, >0: code point order, which for UTF-8 is byte order. */
++static int str_compare(const Str *a, const Str *b) {
++    size_t n = a->len < b->len ? a->len : b->len;
++    int c = n ? memcmp(a->data, b->data, n) : 0;
++    if (c) return c;
++    return a->len < b->len ? -1 : a->len > b->len;
++}
++
++static int str_equal(const Str *a, const Str *b) {
++    return a->len == b->len && (a->len == 0 || memcmp(a->data, b->data, a->len) == 0);
++}
++
++#define IDX_STEP 64
++
++/*
++ * Byte offset of code point number cp (0 <= cp <= ncp). Strings of one-byte
++ * characters need no search; longer mixed ones get an index of every
++ * IDX_STEP-th code point the first time they are searched.
++ */
++static size_t str_offset(Str *s, size_t cp) {
++    if (s->len == s->ncp) return cp;
++    if (cp >= s->ncp) return s->len;
++    size_t p = 0, k = 0;
++    if (s->ncp > 4 * IDX_STEP) {
++        if (!s->idx) {
++            size_t n = s->ncp / IDX_STEP + 1;
++            s->idx = (size_t *)xrealloc(NULL, n * sizeof(size_t));
++            size_t q = 0, c = 0;
++            for (size_t j = 0; j < n; j++) {
++                while (c < j * IDX_STEP && q < s->len) {
++                    q += utf8_unit(s->data + q, s->len - q);
++                    c++;
++                }
++                s->idx[j] = q;
++            }
++        }
++        p = s->idx[cp / IDX_STEP];
++        k = cp - cp % IDX_STEP;
++    }
++    while (k < cp && p < s->len) {
++        p += utf8_unit(s->data + p, s->len - p);
++        k++;
++    }
++    return p;
++}
++
++/* The code points [a, b) of s, 0 <= a < b <= ncp, as an owned value. */
++static Value str_slice(Str *s, size_t a, size_t b) {
++    if (a == 0 && b == s->ncp) return share(s);
++    size_t pa = str_offset(s, a), pb;
++    if (b - a == 1 && s->len != s->ncp)
++        pb = pa < s->len ? pa + utf8_unit(s->data + pa, s->len - pa) : pa;
++    else
++        pb = str_offset(s, b);
++    if (pb < pa) pb = pa;
++    Str *r = str_alloc(pb - pa, b - a);
++    if (pb > pa) memcpy(r->data, s->data + pa, pb - pa);
++    return obj_value(r);
++}
++
++/* ---------------------------------------------------------------- lists */
++
++static inline Value *list_items(const List *l) {
++    return l->buf->items + (l->off + l->buf->shift);
++}
++
++/* An empty buffer with room for cap values. */
++static LBuf *lbuf_new(size_t cap) {
++    LBuf *b = (LBuf *)xrealloc(NULL, sizeof(LBuf));
++    b->ref = 0;
++    b->items = (Value *)xrealloc(NULL, cap * sizeof(Value));
++    b->cap = cap;
++    b->lo = b->hi = 0;
++    b->shift = 0;
++    b->has_lists = 0;
++    return b;
++}
++
++/* A new list (one reference) showing len slots of b from logical index off. */
++static List *list_window(LBuf *b, ptrdiff_t off, size_t len) {
++    List *l = (List *)xrealloc(NULL, sizeof(List));
++    l->h.ref = 1;
++    l->h.kind = O_LIST;
++    l->buf = b;
++    l->off = off;
++    l->len = len;
++    b->ref++;
++    return l;
++}
++
++/* Copies n values into slots of b, taking a reference to each. */
++static void lbuf_store(LBuf *b, Value *dst, const Value *src, size_t n) {
++    int lists = 0;
++    for (size_t k = 0; k < n; k++) {
++        Value v = src[k];
++        if (v.o) {
++            v.o->ref++;
++            if (v.o->kind == O_LIST) lists = 1;
++        }
++        dst[k] = v;
++    }
++    if (lists) b->has_lists = 1;
++}
++
++/* Makes room for n more values after slot hi. */
++static void lbuf_room_back(LBuf *b, size_t n) {
++    if (b->hi + n <= b->cap) return;
++    size_t cap = b->cap * 2;
++    if (cap < b->hi + n) cap = b->hi + n;
++    if (cap < 8) cap = 8;
++    b->items = (Value *)xrealloc(b->items, cap * sizeof(Value));
++    b->cap = cap;
++}
++
++/* Makes room for n more values before slot lo. */
++static void lbuf_room_front(LBuf *b, size_t n) {
++    if (b->lo >= n) return;
++    size_t used = b->hi - b->lo;
++    size_t front = used > n ? used : n;
++    if (front < 8) front = 8;
++    size_t cap = front + (b->cap - b->lo);
++    Value *items = (Value *)xrealloc(NULL, cap * sizeof(Value));
++    memcpy(items + front, b->items + b->lo, used * sizeof(Value));
++    free(b->items);
++    b->items = items;
++    b->cap = cap;
++    b->shift += (ptrdiff_t)front - (ptrdiff_t)b->lo;
++    b->lo = front;
++    b->hi = front + used;
++}
++
++/*
++ * May list l (non-empty) grow in place at the back / front of its buffer?
++ * Its window must touch that end, and must not be a small remnant of a large
++ * buffer (which growing would keep alive for ever; copying such a remnant
++ * out is cheap, and amortised over the removals that made it small).
++ */
++static int grows_back(const List *l) {
++    const LBuf *b = l->buf;
++    size_t used = b->hi - b->lo;
++    return (size_t)(l->off + b->shift) + l->len == b->hi && (used <= 32 || l->len >= used / 2);
++}
++
++static int grows_front(const List *l) {
++    const LBuf *b = l->buf;
++    size_t used = b->hi - b->lo;
++    return (size_t)(l->off + b->shift) == b->lo && (used <= 32 || l->len >= used / 2);
++}
++
++#define REF_BUDGET 64
++
++/*
++ * Could storing v in buffer t make t reachable from itself? A list keeps its
++ * whole buffer alive, not just its window, so the search follows every slot
++ * of every buffer it meets. It is bounded: when the budget runs out the
++ * answer is a cautious yes.
++ */
++static int value_may_ref(Value v, const LBuf *t, int *budget) {
++    if (!IS_LIST(v)) return 0;
++    const LBuf *b = AS_LIST(v)->buf;
++    if (!b) return 0;
++    if (b == t) return 1;
++    if (!b->has_lists) return 0;
++    for (size_t k = b->lo; k < b->hi; k++) {
++        if (--*budget < 0) return 1;
++        if (value_may_ref(b->items[k], t, budget)) return 1;
++    }
++    return 0;
++}
++
++/* The same question for storing the elements of non-empty list l in t. */
++static int elems_may_ref(const List *l, const LBuf *t, int *budget) {
++    if (l->buf == t) return 0; /* stored in t already: covered by the invariant */
++    if (!l->buf->has_lists) return 0;
++    const Value *p = list_items(l);
++    for (size_t k = 0; k < l->len; k++) {
++        if (--*budget < 0) return 1;
++        if (value_may_ref(p[k], t, budget)) return 1;
++    }
++    return 0;
++}
++
++/* a with v added at the end; the result holds its own reference to v. */
++static List *list_push(const List *a, Value v) {
++    LBuf *b = a->buf;
++    int budget = REF_BUDGET;
++    if (b && grows_back(a) && !value_may_ref(v, b, &budget)) {
++        lbuf_room_back(b, 1);
++        lbuf_store(b, b->items + b->hi, &v, 1);
++        b->hi++;
++        return list_window(b, a->off, a->len + 1);
++    }
++    LBuf *n = lbuf_new(a->len + 1);
++    if (a->len) lbuf_store(n, n->items, list_items(a), a->len);
++    lbuf_store(n, n->items + a->len, &v, 1);
++    n->hi = a->len + 1;
++    return list_window(n, 0, n->hi);
++}
++
++/* a followed by b; both non-empty. */
++static List *list_concat(const List *a, const List *b) {
++    LBuf *ba = a->buf, *bb = b->buf;
++    int budget = REF_BUDGET;
++    int can_a = grows_back(a) && !elems_may_ref(b, ba, &budget);
++    budget = REF_BUDGET;
++    int can_b = grows_front(b) && !elems_may_ref(a, bb, &budget);
++
++    if (can_a && (!can_b || b->len <= a->len)) {
++        lbuf_room_back(ba, b->len);
++        lbuf_store(ba, ba->items + ba->hi, list_items(b), b->len);
++        ba->hi += b->len;
++        return list_window(ba, a->off, a->len + b->len);
++    }
++    if (can_b) {
++        lbuf_room_front(bb, a->len);
++        lbuf_store(bb, bb->items + bb->lo - a->len, list_items(a), a->len);
++        bb->lo -= a->len;
++        return list_window(bb, b->off - (ptrdiff_t)a->len, a->len + b->len);
++    }
++    LBuf *n = lbuf_new(a->len + b->len);
++    lbuf_store(n, n->items, list_items(a), a->len);
++    lbuf_store(n, n->items + a->len, list_items(b), b->len);
++    n->hi = a->len + b->len;
++    return list_window(n, 0, n->hi);
++}
++
++/*
++ * The n >= 1 elements of a from position start. Normally a window onto a's
++ * storage; a small part of large storage is copied out instead, so that it
++ * does not keep the rest alive.
++ */
++static List *list_slice(const List *a, size_t start, size_t n) {
++    LBuf *b = a->buf;
++    size_t used = b->hi - b->lo;
++    if (used <= 32 || n >= used / 2) return list_window(b, a->off + (ptrdiff_t)start, n);
++    LBuf *c = lbuf_new(n);
++    lbuf_store(c, c->items, list_items(a) + start, n);
++    c->hi = n;
++    return list_window(c, 0, n);
++}
++
++/* a repeated count times; a non-empty, count >= 2. */
++static List *list_repeat(const List *a, size_t count) {
++    size_t unit = a->len, total = unit * count;
++    LBuf *n = lbuf_new(total);
++    const Value *src = list_items(a);
++    for (size_t k = 0; k < unit; k++) {
++        Value v = src[k];
++        if (v.o) {
++            v.o->ref += count;
++            if (v.o->kind == O_LIST) n->has_lists = 1;
++        }
++        n->items[k] = v;
++    }
++    size_t done = unit;
++    while (done < total) {
++        size_t chunk = done < total - done ? done : total - done;
++        memcpy(n->items + done, n->items, chunk * sizeof(Value));
++        done += chunk;
++    }
++    n->hi = total;
++    return list_window(n, 0, total);
++}
++
++/* The integers first, first + 1, ...: count >= 1 of them. */
++static List *list_range(int64_t first, size_t count) {
++    LBuf *n = lbuf_new(count);
++    for (size_t k = 0; k < count; k++) {
++        n->items[k].o = NULL;
++        n->items[k].i = first + (int64_t)k;
++    }
++    n->hi = count;
++    return list_window(n, 0, count);
++}
++
++/* ------------------------------------------------- walking nested lists */
++
++/* Explicit stack for walking lists inside lists without C recursion. */
++typedef struct {
++    const Value *pa, *pb; /* next elements (pb: second list, when comparing) */
++    size_t n;             /* elements left */
++} Walk;
++
++static Walk *wstack;
++static size_t capwstack;
++
++/* Equality as == defines it: same kind and same contents. */
++static int values_equal(Value a, Value b) {
++    size_t sp = 0;
++    for (;;) {
++        if (!a.o || !b.o) {
++            if (a.o || b.o || a.i != b.i) return 0;
++        } else if (a.o != b.o) {
++            if (a.o->kind != b.o->kind) return 0;
++            if (a.o->kind == O_STR) {
++                if (!str_equal(AS_STR(a), AS_STR(b))) return 0;
++            } else {
++                const List *x = AS_LIST(a), *y = AS_LIST(b);
++                if (x->len != y->len) return 0;
++                /* the same window of the same buffer needs no walk */
++                if (x->len && !(x->buf == y->buf && x->off == y->off)) {
++                    GROW(wstack, capwstack, sp + 1, Walk);
++                    wstack[sp].pa = list_items(x);
++                    wstack[sp].pb = list_items(y);
++                    wstack[sp].n = x->len;
++                    sp++;
++                }
++            }
++        }
++        for (;;) {
++            if (sp == 0) return 1;
++            Walk *w = &wstack[sp - 1];
++            if (w->n == 0) {
++                sp--;
++                continue;
++            }
++            a = *w->pa++;
++            b = *w->pb++;
++            w->n--;
++            break;
++        }
++    }
++}
++
++/* Where the text of a value goes: a stream, a buffer, or nowhere (measuring). */
++typedef struct {
++    FILE *f;
++    unsigned char *out;
++    size_t bytes, ncp; /* written so far (not kept for a stream) */
++} Sink;
++
++static inline void sink_put(Sink *s, const void *p, size_t n, size_t ncp) {
++    if (s->f) {
++        fwrite(p, 1, n, s->f);
++        return;
++    }
++    if (s->out) memcpy(s->out + s->bytes, p, n);
++    s->bytes += n;
++    s->ncp += ncp;
++}
++
++/*
++ * Produces the text `print` writes for v. Gives up and returns 0 as soon as
++ * more than `limit` code points have been produced (buffer and measuring
++ * sinks only); otherwise returns 1.
++ */
++static int render(Value v, Sink *s, size_t limit) {
++    size_t sp = 0;
++    for (;;) {
++        if (!v.o) {
++            char buf[INT_BUF];
++            char *p = format_int(v.i, buf);
++            size_t n = (size_t)(buf + INT_BUF - p);
++            sink_put(s, p, n, n);
++        } else if (v.o->kind == O_STR) {
++            const Str *str = AS_STR(v);
++            if (str->len) sink_put(s, str->data, str->len, str->ncp);
++        } else {
++            const List *l = AS_LIST(v);
++            if (l->len) {
++                sink_put(s, "[", 1, 1);
++                GROW(wstack, capwstack, sp + 1, Walk);
++                wstack[sp].pa = list_items(l);
++                wstack[sp].pb = NULL;
++                wstack[sp].n = l->len - 1;
++                v = *wstack[sp].pa++;
++                sp++;
++                continue;
++            }
++            sink_put(s, "[]", 2, 2);
++        }
++        for (;;) {
++            if (sp == 0) return s->ncp <= limit;
++            Walk *w = &wstack[sp - 1];
++            if (w->n == 0) {
++                sink_put(s, "]", 1, 1);
++                sp--;
++                continue;
++            }
++            sink_put(s, ", ", 2, 2);
++            v = *w->pa++;
++            w->n--;
++            break;
++        }
++        if (s->ncp > limit) return 0;
++    }
++}
++
++/* ------------------------------------------------------------ built-ins */
++
++/* slice(): turns a bound into a position between 0 and len. */
++static size_t clamp_bound(int64_t x, size_t len) {
++    if (x < 0) x += (int64_t)len;
++    if (x < 0) return 0;
++    return (uint64_t)x > len ? len : (size_t)x;
++}
++
+ /* Returns an owned value; the arguments stay owned by the caller. */
+ static Value call_builtin(const Ins *i, const Value *args, int argc) {
+     switch (i->a) {
+     case B_ABS:
+         if (argc != 1) runtime_error(i, E_ARGS);
+-        if (args[0].s) runtime_error(i, E_TYPE);
++        if (args[0].o) runtime_error(i, E_TYPE);
+         if (args[0].i == INT64_MIN) runtime_error(i, E_OVERFLOW);
+         return int_value(args[0].i < 0 ? -args[0].i : args[0].i);
+     case B_MIN:
+     case B_MAX: {
+         if (argc < 1) runtime_error(i, E_ARGS);
+         for (int k = 0; k < argc; k++)
+-            if (args[k].s) runtime_error(i, E_TYPE);
++            if (args[k].o) runtime_error(i, E_TYPE);
+         int64_t m = args[0].i;
+         if (i->a == B_MIN) {
+             for (int k = 1; k < argc; k++)
+@@ -929,7 +1464,7 @@ static Value call_builtin(const Ins *i, const Value *args, int argc) {
+     }
+     case B_GCD: {
+         if (argc != 2) runtime_error(i, E_ARGS);
+-        if (args[0].s || args[1].s) runtime_error(i, E_TYPE);
++        if (args[0].o || args[1].o) runtime_error(i, E_TYPE);
+         uint64_t a = magnitude(args[0].i), b = magnitude(args[1].i);
+         while (b) {
+             uint64_t t = a % b;
+@@ -941,86 +1476,139 @@ static Value call_builtin(const Ins *i, const Value *args, int argc) {
+     }
+     case B_LEN:
+         if (argc != 1) runtime_error(i, E_ARGS);
+-        if (!args[0].s) runtime_error(i, E_TYPE);
+-        return int_value((int64_t)args[0].s->ncp);
++        if (!args[0].o) runtime_error(i, E_TYPE);
++        if (args[0].o->kind == O_STR) return int_value((int64_t)AS_STR(args[0])->ncp);
++        return int_value((int64_t)AS_LIST(args[0])->len);
+     case B_STR: {
+         if (argc != 1) runtime_error(i, E_ARGS);
+-        if (args[0].s) return str_share(args[0].s);
+-        char buf[INT_BUF];
+-        char *p = format_int(args[0].i, buf);
+-        size_t len = (size_t)(buf + INT_BUF - p);
+-        Str *r = str_alloc(len, len);
+-        memcpy(r->data, p, len);
+-        return str_value(r);
++        if (!args[0].o) {
++            char buf[INT_BUF];
++            char *p = format_int(args[0].i, buf);
++            size_t len = (size_t)(buf + INT_BUF - p);
++            Str *r = str_alloc(len, len);
++            memcpy(r->data, p, len);
++            return obj_value(r);
++        }
++        if (args[0].o->kind == O_STR) return share(args[0].o);
++        /* a list: measure first, so that a text too long is never built */
++        Sink measure = {NULL, NULL, 0, 0};
++        if (!render(args[0], &measure, MAX_STRLEN)) runtime_error(i, E_TOOLONG);
++        Str *r = str_alloc(measure.bytes, measure.ncp);
++        Sink fill = {NULL, r->data, 0, 0};
++        render(args[0], &fill, SIZE_MAX);
++        return obj_value(r);
+     }
+-    default: { /* B_INT */
++    case B_INT: {
+         if (argc != 1) runtime_error(i, E_ARGS);
+-        if (!args[0].s) return args[0];
++        if (!args[0].o) return args[0];
++        if (args[0].o->kind != O_STR) runtime_error(i, E_TYPE);
+         int64_t v = 0;
+-        if (!parse_int(args[0].s, &v)) runtime_error(i, E_BADINT);
++        if (!parse_int(AS_STR(args[0]), &v)) runtime_error(i, E_BADINT);
+         return int_value(v);
+     }
++    case B_PUSH: {
++        if (argc != 2) runtime_error(i, E_ARGS);
++        if (!IS_LIST(args[0])) runtime_error(i, E_TYPE);
++        const List *l = AS_LIST(args[0]);
++        if (l->len >= MAX_LISTLEN) runtime_error(i, E_LISTLONG);
++        return obj_value(list_push(l, args[1]));
++    }
++    case B_SLICE: {
++        if (argc != 3) runtime_error(i, E_ARGS);
++        if (!args[0].o || args[1].o || args[2].o) runtime_error(i, E_TYPE);
++        if (args[0].o->kind == O_STR) {
++            Str *s = AS_STR(args[0]);
++            size_t a = clamp_bound(args[1].i, s->ncp), b = clamp_bound(args[2].i, s->ncp);
++            if (a >= b) return share(empty_str);
++            return str_slice(s, a, b);
++        }
++        List *l = AS_LIST(args[0]);
++        size_t a = clamp_bound(args[1].i, l->len), b = clamp_bound(args[2].i, l->len);
++        if (a >= b) return share(empty_list);
++        if (a == 0 && b == l->len) return share(l);
++        return obj_value(list_slice(l, a, b - a));
++    }
++    default: { /* B_RANGE */
++        if (argc != 2) runtime_error(i, E_ARGS);
++        if (args[0].o || args[1].o) runtime_error(i, E_TYPE);
++        if (args[0].i >= args[1].i) return share(empty_list);
++        uint64_t count = (uint64_t)args[1].i - (uint64_t)args[0].i;
++        if (count > MAX_LISTLEN) runtime_error(i, E_LISTLONG);
++        return obj_value(list_range(args[0].i, (size_t)count));
++    }
+     }
+ }
+ 
+-/* <0, 0, >0: code point order, which for UTF-8 is byte order. */
+-static int str_compare(const Str *a, const Str *b) {
+-    size_t n = a->len < b->len ? a->len : b->len;
+-    int c = n ? memcmp(a->data, b->data, n) : 0;
+-    if (c) return c;
+-    return a->len < b->len ? -1 : a->len > b->len;
+-}
++/* ------------------------------------------------------------ operators */
+ 
+ /*
+- * A binary operator with at least one string operand. Consumes both operands
+- * and returns an owned result.
++ * A binary operator with at least one string or list operand. Consumes both
++ * operands and returns an owned result.
+  */
+-static Value binop_str(const Ins *i, Value a, Value b) {
++static Value binop_obj(const Ins *i, Value a, Value b) {
+     Value r;
+     switch (i->op) {
+     case OP_ADD:
+-        if (!a.s || !b.s) runtime_error(i, E_TYPE);
+-        if (a.s->ncp + b.s->ncp > MAX_STRLEN) runtime_error(i, E_TOOLONG);
+-        if (b.s->len == 0) {
+-            r = str_share(a.s);
+-        } else if (a.s->len == 0) {
+-            r = str_share(b.s);
++        if (!a.o || !b.o || a.o->kind != b.o->kind) runtime_error(i, E_TYPE);
++        if (a.o->kind == O_STR) {
++            const Str *x = AS_STR(a), *y = AS_STR(b);
++            if (x->ncp + y->ncp > MAX_STRLEN) runtime_error(i, E_TOOLONG);
++            if (y->len == 0) {
++                r = share(a.o);
++            } else if (x->len == 0) {
++                r = share(b.o);
++            } else {
++                Str *s = str_alloc(x->len + y->len, x->ncp + y->ncp);
++                memcpy(s->data, x->data, x->len);
++                memcpy(s->data + x->len, y->data, y->len);
++                r = obj_value(s);
++            }
+         } else {
+-            Str *s = str_alloc(a.s->len + b.s->len, a.s->ncp + b.s->ncp);
+-            memcpy(s->data, a.s->data, a.s->len);
+-            memcpy(s->data + a.s->len, b.s->data, b.s->len);
+-            r = str_value(s);
++            const List *x = AS_LIST(a), *y = AS_LIST(b);
++            if (x->len + y->len > MAX_LISTLEN) runtime_error(i, E_LISTLONG);
++            if (y->len == 0) r = share(a.o);
++            else if (x->len == 0) r = share(b.o);
++            else r = obj_value(list_concat(x, y));
+         }
+         break;
+     case OP_MUL: {
+-        if (a.s && b.s) runtime_error(i, E_TYPE);
+-        Str *src_ = a.s ? a.s : b.s;
+-        int64_t count = a.s ? b.i : a.i;
++        if (a.o && b.o) runtime_error(i, E_TYPE);
++        Obj *o = a.o ? a.o : b.o;
++        int64_t count = a.o ? b.i : a.i;
+         if (count < 0) runtime_error(i, E_NEGREP);
+-        if (src_->ncp != 0 && (uint64_t)count > MAX_STRLEN / src_->ncp)
+-            runtime_error(i, E_TOOLONG);
+-        if (count == 0 || src_->len == 0) {
+-            r = str_share(empty_str);
+-        } else if (count == 1) {
+-            r = str_share(src_);
+-        } else {
+-            size_t unit = src_->len, total = unit * (size_t)count;
+-            Str *s = str_alloc(total, src_->ncp * (size_t)count);
+-            memcpy(s->data, src_->data, unit);
+-            size_t done = unit;
+-            while (done < total) {
+-                size_t chunk = done < total - done ? done : total - done;
+-                memcpy(s->data + done, s->data, chunk);
+-                done += chunk;
++        if (o->kind == O_STR) {
++            const Str *src_ = (const Str *)o;
++            if (src_->ncp != 0 && (uint64_t)count > MAX_STRLEN / src_->ncp)
++                runtime_error(i, E_TOOLONG);
++            if (count == 0 || src_->len == 0) {
++                r = share(empty_str);
++            } else if (count == 1) {
++                r = share(o);
++            } else {
++                size_t unit = src_->len, total = unit * (size_t)count;
++                Str *s = str_alloc(total, src_->ncp * (size_t)count);
++                memcpy(s->data, src_->data, unit);
++                size_t done = unit;
++                while (done < total) {
++                    size_t chunk = done < total - done ? done : total - done;
++                    memcpy(s->data + done, s->data, chunk);
++                    done += chunk;
++                }
++                r = obj_value(s);
+             }
+-            r = str_value(s);
++        } else {
++            const List *l = (const List *)o;
++            if (l->len != 0 && (uint64_t)count > MAX_LISTLEN / l->len)
++                runtime_error(i, E_LISTLONG);
++            if (count == 0 || l->len == 0) r = share(empty_list);
++            else if (count == 1) r = share(o);
++            else r = obj_value(list_repeat(l, (size_t)count));
+         }
+         break;
+     }
+     case OP_EQ:
+     case OP_NE: {
+-        int eq = a.s && b.s && a.s->len == b.s->len &&
+-                 (a.s->len == 0 || memcmp(a.s->data, b.s->data, a.s->len) == 0);
++        int eq = values_equal(a, b);
+         r = int_value(i->op == OP_EQ ? eq : !eq);
+         break;
+     }
+@@ -1028,8 +1616,8 @@ static Value binop_str(const Ins *i, Value a, Value b) {
+     case OP_LE:
+     case OP_GT:
+     case OP_GE: {
+-        if (!a.s || !b.s) runtime_error(i, E_TYPE);
+-        int c = str_compare(a.s, b.s);
++        if (!IS_STR(a) || !IS_STR(b)) runtime_error(i, E_TYPE);
++        int c = str_compare(AS_STR(a), AS_STR(b));
+         r = int_value(i->op == OP_LT ? c < 0 : i->op == OP_LE ? c <= 0 : i->op == OP_GT ? c > 0 : c >= 0);
+         break;
+     }
+@@ -1058,42 +1646,42 @@ static void run(int pc) {
+         }                                              \
+     } while (0)
+ 
+-/* Both operands are evaluated; any string among them takes the slow path. */
+-#define STRINGS()                                               \
+-    if (st[sp - 2].s || st[sp - 1].s) {                         \
+-        st[sp - 2] = binop_str(i, st[sp - 2], st[sp - 1]);      \
++/* Both operands are evaluated; a string or list among them takes the slow path. */
++#define OBJECTS()                                               \
++    if (st[sp - 2].o || st[sp - 1].o) {                         \
++        st[sp - 2] = binop_obj(i, st[sp - 2], st[sp - 1]);      \
+         sp--;                                                   \
+         break;                                                  \
+     }
+ 
+ /* The top of the stack is used as a condition. */
+ #define CONDITION()                                             \
+-    if (st[sp - 1].s) runtime_error(i, E_TYPE)
++    if (st[sp - 1].o) runtime_error(i, E_TYPE)
+ 
+     for (;;) {
+         const Ins *i = &code[pc++];
+         switch (i->op) {
+         case OP_PUSH:
+             ROOM();
+-            st[sp].s = NULL;
++            st[sp].o = NULL;
+             st[sp++].i = i->v;
+             break;
+         case OP_PUSHS:
+             ROOM();
+-            st[sp++] = str_share(strconsts[i->a]);
++            st[sp++] = share(strconsts[i->a]);
+             break;
+         case OP_LOADG: {
+             const Sym *sy = &syms[i->a];
+             if (sy->kind != G_VAL) runtime_error(i, sy->kind == G_NONE ? E_UNDEF : E_NOTVALUE);
+             ROOM();
+-            if (sy->val.s) sy->val.s->ref++;
++            if (sy->val.o) sy->val.o->ref++;
+             st[sp++] = sy->val;
+             break;
+         }
+         case OP_LOADL: {
+             ROOM();
+             Value v = st[base + (size_t)i->a];
+-            if (v.s) v.s->ref++;
++            if (v.o) v.o->ref++;
+             st[sp++] = v;
+             break;
+         }
+@@ -1137,29 +1725,72 @@ static void run(int pc) {
+             st[sp++] = r;
+             break;
+         }
++        case OP_MKLIST: {
++            size_t n = (size_t)i->a;
++            if (n == 0) {
++                ROOM();
++                st[sp++] = share(empty_list);
++                break;
++            }
++            if (n > MAX_LISTLEN) runtime_error(i, E_LISTLONG);
++            /* the elements move from the stack into the list */
++            LBuf *b = lbuf_new(n);
++            memcpy(b->items, st + sp - n, n * sizeof(Value));
++            b->hi = n;
++            for (size_t k = 0; k < n; k++) {
++                if (IS_LIST(b->items[k])) {
++                    b->has_lists = 1;
++                    break;
++                }
++            }
++            sp -= n;
++            st[sp++] = obj_value(list_window(b, 0, n));
++            break;
++        }
++        case OP_INDEX: {
++            Value x = st[sp - 2], ix = st[sp - 1], r;
++            if (!x.o || ix.o) runtime_error(i, E_TYPE);
++            int64_t k = ix.i;
++            if (x.o->kind == O_STR) {
++                Str *s = AS_STR(x);
++                if (k < 0) k += (int64_t)s->ncp;
++                if (k < 0 || (uint64_t)k >= s->ncp) runtime_error(i, E_INDEX);
++                r = str_slice(s, (size_t)k, (size_t)k + 1);
++            } else {
++                const List *l = AS_LIST(x);
++                if (k < 0) k += (int64_t)l->len;
++                if (k < 0 || (uint64_t)k >= l->len) runtime_error(i, E_INDEX);
++                r = list_items(l)[k];
++                if (r.o) r.o->ref++;
++            }
++            release(x);
++            sp--;
++            st[sp - 1] = r;
++            break;
++        }
+         case OP_ADD: {
+-            STRINGS();
++            OBJECTS();
+             int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b) runtime_error(i, E_OVERFLOW);
+             st[sp - 1].i = a + b;
+             break;
+         }
+         case OP_SUB: {
+-            STRINGS();
++            OBJECTS();
+             int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b < 0 ? a > INT64_MAX + b : a < INT64_MIN + b) runtime_error(i, E_OVERFLOW);
+             st[sp - 1].i = a - b;
+             break;
+         }
+         case OP_MUL: {
+-            STRINGS();
++            OBJECTS();
+             int64_t b = st[--sp].i, a = st[sp - 1].i, r;
+             if (mul_overflow(a, b, &r)) runtime_error(i, E_OVERFLOW);
+             st[sp - 1].i = r;
+             break;
+         }
+         case OP_DIV: {
+-            STRINGS();
++            OBJECTS();
+             int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b == 0) runtime_error(i, E_DIVZERO);
+             if (b == -1) {
+@@ -1171,14 +1802,14 @@ static void run(int pc) {
+             break;
+         }
+         case OP_MOD: {
+-            STRINGS();
++            OBJECTS();
+             int64_t b = st[--sp].i, a = st[sp - 1].i;
+             if (b == 0) runtime_error(i, E_DIVZERO);
+             st[sp - 1].i = (b == -1) ? 0 : a % b;
+             break;
+         }
+         case OP_POW: {
+-            STRINGS();
++            OBJECTS();
+             int64_t b = st[--sp].i, a = st[sp - 1].i, r = 1;
+             if (b < 0) runtime_error(i, E_NEGEXP);
+             if (a == 0) {
+@@ -1196,16 +1827,16 @@ static void run(int pc) {
+             break;
+         }
+         case OP_NEG:
+-            if (st[sp - 1].s) runtime_error(i, E_TYPE);
++            if (st[sp - 1].o) runtime_error(i, E_TYPE);
+             if (st[sp - 1].i == INT64_MIN) runtime_error(i, E_OVERFLOW);
+             st[sp - 1].i = -st[sp - 1].i;
+             break;
+-        case OP_EQ: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i == st[sp].i; break;
+-        case OP_NE: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i != st[sp].i; break;
+-        case OP_LT: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i < st[sp].i; break;
+-        case OP_LE: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i <= st[sp].i; break;
+-        case OP_GT: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i > st[sp].i; break;
+-        case OP_GE: STRINGS(); sp--; st[sp - 1].i = st[sp - 1].i >= st[sp].i; break;
++        case OP_EQ: OBJECTS(); sp--; st[sp - 1].i = st[sp - 1].i == st[sp].i; break;
++        case OP_NE: OBJECTS(); sp--; st[sp - 1].i = st[sp - 1].i != st[sp].i; break;
++        case OP_LT: OBJECTS(); sp--; st[sp - 1].i = st[sp - 1].i < st[sp].i; break;
++        case OP_LE: OBJECTS(); sp--; st[sp - 1].i = st[sp - 1].i <= st[sp].i; break;
++        case OP_GT: OBJECTS(); sp--; st[sp - 1].i = st[sp - 1].i > st[sp].i; break;
++        case OP_GE: OBJECTS(); sp--; st[sp - 1].i = st[sp - 1].i >= st[sp].i; break;
+         case OP_NOT:
+             CONDITION();
+             st[sp - 1].i = st[sp - 1].i == 0;
+@@ -1241,23 +1872,14 @@ static void run(int pc) {
+         }
+     }
+ #undef ROOM
+-#undef STRINGS
++#undef OBJECTS
+ #undef CONDITION
+ }
+ 
+ /* --------------------------------------------------------------- output */
+ 
+-static void write_value(Value v) {
+-    if (v.s) {
+-        if (v.s->len) fwrite(v.s->data, 1, v.s->len, stdout);
+-        return;
+-    }
+-    char buf[INT_BUF];
+-    char *p = format_int(v.i, buf);
+-    fwrite(p, 1, (size_t)(buf + INT_BUF - p), stdout);
+-}
+-
+ static void execute(void) {
++    Sink out = {stdout, NULL, 0, 0};
+     for (size_t k = 0; k < nstmts; k++) {
+         const Stmt *s = &stmts[k];
+         Sym *sy = s->sym >= 0 ? &syms[s->sym] : NULL;
+@@ -1276,7 +1898,7 @@ static void execute(void) {
+         } else {
+             for (int j = 0; j < s->n; j++) {
+                 if (j) putc(' ', stdout);
+-                write_value(vstack[j]);
++                render(vstack[j], &out, SIZE_MAX);
+                 release(vstack[j]);
+             }
+             putc('\n', stdout);
+@@ -1328,7 +1950,16 @@ int main(int argc, char **argv) {
+     add_builtin("len", B_LEN);
+     add_builtin("str", B_STR);
+     add_builtin("int", B_INT);
++    add_builtin("push", B_PUSH);
++    add_builtin("slice", B_SLICE);
++    add_builtin("range", B_RANGE);
+     empty_str = str_alloc(0, 0);
++    empty_list = (List *)xrealloc(NULL, sizeof(List));
++    empty_list->h.ref = 1;
++    empty_list->h.kind = O_LIST;
++    empty_list->buf = NULL;
++    empty_list->off = 0;
++    empty_list->len = 0;
+ 
+     while (lpos < srclen) parse_line();
+ 
+diff --git a/tests/edge.py b/tests/edge.py
+index fa60526..7973be1 100644
+--- a/tests/edge.py
++++ b/tests/edge.py
+@@ -2,6 +2,7 @@
+ """Hand-written edge cases for build/ember. Each case: program bytes, expected
+ stdout, expected exit code, expected stderr prefix (None = stderr empty)."""
+ import os
++import resource
+ import subprocess
+ import sys
+ import tempfile
+@@ -384,6 +385,344 @@ CASES = [
+ ]
+ 
+ 
++# ---- lists (expected values worked out by hand from the README)
++XS = "let xs = [10, 20, 30]\n"
++BIGN = "9223372036854775807"
++ACC = "fn acc(n, a) = if n == 0 then a else acc(n - 1, push(a, n))\n"
++PRE = "fn pre(n, a) = if n == 0 then a else pre(n - 1, [n] + a)\n"
++NEST = "fn nest(n, a) = if n == 0 then a else nest(n - 1, [a])\n"
++
++LIST_CASES = [
++    # printing
++    ('print [1, "a b", [2, []]]\n', "[1, a b, [2, []]]\n", 0, None),
++    ('print [], [[]], [[], []], [""], ["", ""], [[""]]\n', "[] [[]] [[], []] [] [, ] [[]]\n", 0, None),
++    ("print [-1, 9223372036854775807, -9223372036854775807 - 1]\n",
++     "[-1, 9223372036854775807, -9223372036854775808]\n", 0, None),
++    ('print ["a\\nb", "t\\tq\\"", "\u00e9"], [007]\n', '[a\nb, t\tq", \u00e9] [7]\n', 0, None),
++    ('print [1,2,3]\t,[ 4 , [ 5 ] ] # c ]\n', "[1, 2, 3] [4, [5]]\n", 0, None),
++    ("print [if 1 then 2 else 3, 4], [1, 2][if 0 then 0 else 1], [1 == 1, not 0, 1 and 2]\n",
++     "[2, 4] 2 [1, 1, 1]\n", 0, None),
++    ("print [1, 2, 1/0]\nprint 2\n", "", 1, "error: 1:15: division by zero"),
++    ("print 1, [2][5], 3\n", "", 1, "error: 1:13: index out of range"),
++    ("let a = [1, 2]\nlet b = [a, a]\nlet a = 5\nprint a, b\n", "5 [[1, 2], [1, 2]]\n", 0, None),
++    # indexing: precedence and chaining
++    ("print [1] [0], -[1, 2][0], [2, 3][1] ** 2, 2 ** [2, 3][1], -[5][0] ** 2, not [1][0]\n",
++     "1 -1 9 8 -25 0\n", 0, None),
++    ("print [1,2,3][0], [[1,2],[3]][0][1], [[[7]]][0][0][0], ([1, 2] + [3])[2], [1, 2][0] + [3][0]\n",
++     "1 2 7 3 4\n", 0, None),
++    ("fn f(x) = [x, x * 2]\nprint f(3)[1], f(3)[-2], f(f(1))[0][1], f(3)[1] * f(4)[0]\nprint f(3)[0][0]\n",
++     "6 3 2 24\n", 1, "error: 3:14: type error"),
++    ("fn f(x) = x[0]\nprint f([4]), f(\"xy\"), f([[1]])\nprint f(4)\n", "4 x [1]\n", 1, "error: 1:12: type error"),
++    ("print 2 * [1, 2][1] + [3][0] % 2, [1, 2][1] - [1, 2][0] - 1, [4][0] / [2][0], 1 < [2][0], [1][0] == [1][0]\n",
++     "5 0 2 1 1\n", 0, None),
++    # indexing: ranges
++    (XS + "print xs[0], xs[2], xs[-1], xs[-3], xs[1 + 1], xs[xs[0] - 9]\n", "10 30 30 10 30 20\n", 0, None),
++    (XS + "print xs[3]\n", "", 1, "error: 2:9: index out of range"),
++    (XS + "print xs[-4]\n", "", 1, "error: 2:9: index out of range"),
++    (XS + "print xs[%s]\n" % BIGN, "", 1, "error: 2:9: index out of range"),
++    (XS + "print xs[-%s - 1]\n" % BIGN, "", 1, "error: 2:9: index out of range"),
++    (XS + "print xs[-%s]\n" % BIGN, "", 1, "error: 2:9: index out of range"),
++    (XS + "print 1 + xs[1][0]\n", "", 1, "error: 2:16: type error"),
++    ("print [][0]\n", "", 1, "error: 1:9: index out of range"),
++    ("print [][-1]\n", "", 1, "error: 1:9: index out of range"),
++    ("print [[]][0][0]\n", "", 1, "error: 1:14: index out of range"),
++    ('print "abc"[1], "abc"[-1], "h\u00e9llo"[1], len("h\u00e9llo"[1]), "h\u00e9llo"[-4] == "\u00e9", "\U0001f600x"[0], "\U0001f600x"[1]\n',
++     "b c \u00e9 1 1 \U0001f600 x\n", 0, None),
++    ('print "abc"[0][0][0], "a\\nb"[1] == "\\n", "abc"[2] + "abc"[0], "ab"[1] * 3, len("x"[0])\n',
++     "a 1 ca bbb 1\n", 0, None),
++    ('print ""[0]\n', "", 1, "error: 1:9: index out of range"),
++    ('print "abc"[3]\n', "", 1, "error: 1:12: index out of range"),
++    ('print "abc"[-4]\n', "", 1, "error: 1:12: index out of range"),
++    ('print "\u00e9\u00e9"[2]\n', "", 1, "error: 1:11: index out of range"),
++    # indexing: type errors, and evaluation order
++    ("print 5[0]\n", "", 1, "error: 1:8: type error"),
++    ('print [1]["0"]\n', "", 1, "error: 1:10: type error"),
++    ("print [1][[0]]\n", "", 1, "error: 1:10: type error"),
++    ('print "abc"["a"]\n', "", 1, "error: 1:12: type error"),
++    ('print 5["a"]\n', "", 1, "error: 1:8: type error"),
++    ("print (1 + 2)[0]\n", "", 1, "error: 1:14: type error"),
++    ("print [1][1/0]\n", "", 1, "error: 1:12: division by zero"),
++    ("print (1/0)[0]\n", "", 1, "error: 1:9: division by zero"),
++    ("print 5[1/0]\n", "", 1, "error: 1:10: division by zero"),
++    ("print nope[0]\n", "", 1, "error: 1:7: undefined name"),
++    ("print [1][nope]\n", "", 1, "error: 1:11: undefined name"),
++    ("print len[0]\n", "", 1, "error: 1:7: not a value"),
++    ("fn f() = 1\nprint f[0]\n", "", 1, "error: 2:7: not a value"),
++    ("print [1][5][1/0]\n", "", 1, "error: 1:10: index out of range"),
++    # syntax
++    ("print 1\nprint [1, 2\n", "", 1, "error: 2:12:"),
++    ("print [1,]\n", "", 1, "error: 1:10:"),
++    ("print [,1]\n", "", 1, "error: 1:8:"),
++    ("print [1 2]\n", "", 1, "error: 1:10:"),
++    ("print xs[]\n", "", 1, "error: 1:10:"),
++    ("print xs[1,2]\n", "", 1, "error: 1:11:"),
++    ("print xs[1\n", "", 1, "error: 1:11:"),
++    ("print xs[1 # c\n", "", 1, "error: 1:12:"),
++    ("print ]\n", "", 1, "error: 1:7:"),
++    ("print (1]\n", "", 1, "error: 1:9:"),
++    ("print [1)\n", "", 1, "error: 1:9:"),
++    ("print 1 + [\n", "", 1, "error: 1:12:"),
++    ("[1]\n", "", 1, "error: 1:1:"),
++    ("print [1, # c\n", "", 1, "error: 1:11:"),
++    ("print [1]]\n", "", 1, "error: 1:10:"),
++    ("print xs[0]]\n", "", 1, "error: 1:12:"),
++    ("let xs[0] = 1\n", "", 1, "error: 1:7:"),
++    ("fn f(x)[0] = 1\n", "", 1, "error: 1:8:"),
++    ("print [1](2)\n", "", 1, "error: 1:10:"),
++    ("print 1 [2] 3\n", "", 1, "error: 1:13:"),
++    ("print [\n", "", 1, "error: 1:8:"),
++    ("print [[\n", "", 1, "error: 1:9:"),
++    ("print [1 +]\n", "", 1, "error: 1:11:"),
++    ("print [not]\n", "", 1, "error: 1:11:"),
++    ("print [1] [\n", "", 1, "error: 1:12:"),
++    ("print [\u00e9]\n", "", 1, "error: 1:8:"),
++    ('print ["\u00e9", $]\n', "", 1, "error: 1:13:"),
++    ("print [1 + if 1 then 2 else 3]\n", "", 1, "error: 1:12:"),
++    ("print [1][if 1 then 0 else 0] + if 1 then 2 else 3\n", "", 1, "error: 1:33:"),
++    ("print [1 < 2 < 3]\n", "", 1, "error: 1:14:"),
++    ("print [9223372036854775808]\n", "", 1, "error: 1:8:"),
++    ('print ["abc]\n', "", 1, "error: 1:8:"),
++    ('print ["a\\qb"]\n', "", 1, "error: 1:10:"),
++    ("let push = 1\n", "", 1, "error: 1:5:"),
++    ("let range = [1]\n", "", 1, "error: 1:5:"),
++    ("fn slice(x) = x\n", "", 1, "error: 1:4:"),
++    ("fn f(range) = 1\n", "", 1, "error: 1:6:"),
++    ("fn f(a, push) = 1\n", "", 1, "error: 1:9:"),
++    ("print 1\nlet x = [1, 2\nprint [\n", "", 1, "error: 2:14:"),
++    ("let Push = 1\nlet ranges = 2\nlet slice_ = 3\nprint Push + ranges + slice_\n", "6\n", 0, None),
++    # + and *
++    ("print [1] + [2, 3], [] + [], [1] + [], [] + [1], [[1]] + [[2]], [1] + [2] + [3]\n",
++     "[1, 2, 3] [] [1] [1] [[1], [2]] [1, 2, 3]\n", 0, None),
++    ('print [1, 2] * 2, 2 * [1, 2], [1] * 0, 0 * [1], [] * 5, 5 * [], [[1], "a"] * 2, [1] * 1\n',
++     "[1, 2, 1, 2] [1, 2, 1, 2] [] [] [] [] [[1], a, [1], a] [1]\n", 0, None),
++    ("print [1] * -1\n", "", 1, "error: 1:11: negative repeat count"),
++    ("print -1 * [1]\n", "", 1, "error: 1:10: negative repeat count"),
++    ("print [] * -1\n", "", 1, "error: 1:10: negative repeat count"),
++    ("print [1] * (-%s - 1)\n" % BIGN, "", 1, "error: 1:11: negative repeat count"),
++    ("print [] * %s, %s * [], len([[]] * 1000000)\n" % (BIGN, BIGN), "[] [] 1000000\n", 0, None),
++    ("print len([0] * 1000000), len([0, 1] * 500000), len(1000000 * [0])\n", "1000000 1000000 1000000\n", 0, None),
++    ("print len([0] * 1000001)\n", "", 1, "error: 1:15: list too long"),
++    ("print len([0, 1] * 500001)\n", "", 1, "error: 1:18: list too long"),
++    ("print [0] * %s\n" % BIGN, "", 1, "error: 1:11: list too long"),
++    ("print [0, 1, 2] * %s\n" % BIGN, "", 1, "error: 1:17: list too long"),
++    ("print len([0] * 1000000 + [1])\n", "", 1, "error: 1:25: list too long"),
++    ("print len([1] + [0] * 1000000)\n", "", 1, "error: 1:15: list too long"),
++    ("let h = [0] * 500000\nprint len(h + h)\nprint len(h + h + [1])\n", "1000000\n", 1, "error: 3:17: list too long"),
++    ("let h = [0] * 500000\nprint len([h, h, h]), len([h] * 1000000)\n", "3 1000000\n", 0, None),
++    ("print [1] + 1\n", "", 1, "error: 1:11: type error"),
++    ("print 1 + [1]\n", "", 1, "error: 1:9: type error"),
++    ('print [1] + "a"\n', "", 1, "error: 1:11: type error"),
++    ('print "a" + [1]\n', "", 1, "error: 1:11: type error"),
++    ("print [1] * [1]\n", "", 1, "error: 1:11: type error"),
++    ('print [1] * "a"\n', "", 1, "error: 1:11: type error"),
++    ('print "a" * [1]\n', "", 1, "error: 1:11: type error"),
++    ("print [1] - [1]\n", "", 1, "error: 1:11: type error"),
++    ("print [1] / 1\n", "", 1, "error: 1:11: type error"),
++    ("print [1] / 0\n", "", 1, "error: 1:11: type error"),
++    ("print 1 % [1]\n", "", 1, "error: 1:9: type error"),
++    ("print [1] ** 2\n", "", 1, "error: 1:11: type error"),
++    ("print 2 ** [1]\n", "", 1, "error: 1:9: type error"),
++    ("print 2 ** -[1]\n", "", 1, "error: 1:12: type error"),
++    ("print -[1]\n", "", 1, "error: 1:7: type error"),
++    ("print - -[]\n", "", 1, "error: 1:9: type error"),
++    ("print [1] < [2]\n", "", 1, "error: 1:11: type error"),
++    ("print [1] <= 1\n", "", 1, "error: 1:11: type error"),
++    ('print "a" > [1]\n', "", 1, "error: 1:11: type error"),
++    ("print [1] >= [1]\n", "", 1, "error: 1:11: type error"),
++    ("print [] < []\n", "", 1, "error: 1:10: type error"),
++    ("print [1] + (1/0)\n", "", 1, "error: 1:15: division by zero"),
++    ("print (1/0) + [1]\n", "", 1, "error: 1:9: division by zero"),
++    # conditions
++    ("print not [1]\n", "", 1, "error: 1:7: type error"),
++    ("print not []\n", "", 1, "error: 1:7: type error"),
++    ("print [1] and 1\n", "", 1, "error: 1:11: type error"),
++    ("print 1 and [1]\n", "", 1, "error: 1:9: type error"),
++    ("print [] or 1\n", "", 1, "error: 1:10: type error"),
++    ("print 0 or []\n", "", 1, "error: 1:9: type error"),
++    ("print if [] then 1 else 2\n", "", 1, "error: 1:7: type error"),
++    ("print 1 + (if [0] then 1 else 2)\n", "", 1, "error: 1:12: type error"),
++    ("print 0 and [1], 1 or [], if 1 then [1] else 2, if 0 then 1 else [2], len([]) == 0 and 5\n",
++     "0 1 [1] [2] 1\n", 0, None),
++    # equality
++    ('print [1, [2]] == [1, [2]], [1] != [1, 1], [1] == ["1"], [] == "", [] == 0, [1] == 1, 1 == [1], "" != []\n',
++     "1 1 0 0 0 0 0 1\n", 0, None),
++    ('print [] == [], [] != [], ["a"] == ["a"], [1, 2] == [1, 3], [[1], 2] != [[1], 2], [1] == [1, 1], [[]] == [], [[]] == [[]]\n',
++     "1 0 1 0 0 0 0 1\n", 0, None),
++    ('print [1, "a", [2, "b"]] == [1, "a", [2, "b"]], [1, "a", [2, "b"]] == [1, "a", [2, "c"]], ["\u00e9"] == ["e"], [0] == [-0]\n',
++     "1 0 0 1\n", 0, None),
++    ("let a = [1, 2, 3]\nprint a == a, a == slice(a, 0, 3), slice(a, 1, 3) == [2, 3], a != push(slice(a, 0, 2), 3), "
++     "range(1, 4) == a, a + [] == a, a * 1 == a, [a] == [[1, 2, 3]], [a, a] == [a, [1, 2, 4]]\n",
++     "1 1 1 0 1 1 1 1 0\n", 0, None),
++    ("print not [] == [], 1 + ([1] == [1]), [1] == [1] and [2] != [2]\n", "0 2 0\n", 0, None),
++    # len, str, int and the integer built-ins
++    ('print len([]), len([[1, 2]]), len([1, "abc", []]), len([[]] * 3), len("ab" + "c"), len([1] + [2])\n',
++     "0 1 3 3 3 2\n", 0, None),
++    ("print len(5)\n", "", 1, "error: 1:7: type error"),
++    ("print len([1], [2])\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ('print str([1, "a", [2]]), len(str([1, "a", [2]])), str([]) == "[]", len(str(["\u00e9"])), str([[]]) + "!", '
++     'str(["1"]) == str([1]), str([-5]), str([""])\n',
++     "[1, a, [2]] 11 1 3 [[]]! 1 [-5] []\n", 0, None),
++    ("print len(str([0] * 333333)), len(str([0] * 333332 + [10])), len(str([\"\"] * 500001))\n",
++     "", 1, "error: 1:66: string too long"),
++    ("print len(str([0] * 333333)), len(str([0] * 333332 + [10])), len(str([\"\"] * 500000))\n",
++     "999999 1000000 1000000\n", 0, None),
++    ("print 1\nprint len(str([0] * 333334))\n", "1\n", 1, "error: 2:11: string too long"),
++    ("print len(str([0] * 333332 + [100]))\n", "", 1, "error: 1:11: string too long"),
++    ('let s = "a" * 999998\nprint len(str([s])), len(str(s))\nprint len(str([s, ""]))\n', "1000000 999998\n", 1,
++     "error: 3:11: string too long"),
++    ('let s = "a" * 1000000\nprint len(str(s)), len(s)\nprint str([s])\n', "1000000 1000000\n", 1,
++     "error: 3:7: string too long"),
++    ("print int([1])\n", "", 1, "error: 1:7: type error"),
++    ('print int(["1"])\n', "", 1, "error: 1:7: type error"),
++    ("print abs([1])\n", "", 1, "error: 1:7: type error"),
++    ("print min(1, [2])\n", "", 1, "error: 1:7: type error"),
++    ("print max([2], 1)\n", "", 1, "error: 1:7: type error"),
++    ("print gcd([1], 2)\n", "", 1, "error: 1:7: type error"),
++    # push
++    ('print push([], 1), push([1], [2]), push([1, 2], "x"), push(push([], 1), 2), push([[]], []), len(push([], []))\n',
++     "[1] [1, [2]] [1, 2, x] [1, 2] [[], []] 1\n", 0, None),
++    ("print push(1, 2)\n", "", 1, "error: 1:7: type error"),
++    ('print 0 + push("a", "b")\n', "", 1, "error: 1:11: type error"),
++    ("print push([1])\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ("print push()\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ("print push([1], 2, 3)\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ("print push(1/0)\n", "", 1, "error: 1:13: division by zero"),
++    ("print push([1], 1/0, 3)\n", "", 1, "error: 1:18: division by zero"),
++    ("print push\n", "", 1, "error: 1:7: not a value"),
++    ("print 1 + slice\n", "", 1, "error: 1:11: not a value"),
++    ("print [range]\n", "", 1, "error: 1:8: not a value"),
++    ("print len(push([0] * 999999, 1))\nprint len(push([0] * 1000000, 1))\n", "1000000\n", 1,
++     "error: 2:11: list too long"),
++    # slice
++    ("let x = [1, 2, 3, 4, 5]\nprint slice(x, 1, 3), slice(x, -2, 5), slice(x, 3, 1), slice(x, -100, 100), "
++     "slice(x, 0, 0), slice(x, 5, 5), slice(x, 4, 5), slice(x, 0, -1), slice(x, -1, -2), slice(x, 2, 2), slice(x, -3, -1)\n",
++     "[2, 3] [4, 5] [] [1, 2, 3, 4, 5] [] [] [5] [1, 2, 3, 4] [] [] [3, 4]\n", 0, None),
++    ("let x = [1, 2, 3]\nprint slice(x, -%s - 1, %s), slice(x, %s, -%s - 1), slice(x, -%s, -%s), slice(x, %s, %s), "
++     "slice(x, -3, 3), slice(x, -4, 1), slice(x, 2, 4)\n" % ((BIGN,) * 8),
++     "[1, 2, 3] [] [] [] [1, 2, 3] [1] [3]\n", 0, None),
++    ('print slice("abcdef", 1, 3), slice("h\u00e9llo", 1, 3), slice("abc", -10, 10), slice("abc", 2, 2) + "|", '
++     'slice("abc", 0, -1), slice("\u00e9\U0001f600z", -2, 3), len(slice("\u00e9\U0001f600z", 0, 2)), slice("abc", 3, 3) == "", '
++     'slice("", 0, 5) == ""\n',
++     "bc \u00e9l abc | ab \U0001f600z 2 1 1\n", 0, None),
++    ("print slice([], 0, 1), slice([], -5, 5), slice([[1, 2], [3]], 1, 2), slice(slice([1, 2, 3, 4], 1, 4), 1, 3), "
++     "slice([1, 2, 3], 1, 3)[0], len(slice(range(0, 100), 10, -10))\n",
++     "[] [] [[3]] [3, 4] 2 80\n", 0, None),
++    ("print slice(5, 0, 1)\n", "", 1, "error: 1:7: type error"),
++    ('print slice([1], "a", 1)\n', "", 1, "error: 1:7: type error"),
++    ("print slice([1], 0, [1])\n", "", 1, "error: 1:7: type error"),
++    ('print slice("abc", 0, "1")\n', "", 1, "error: 1:7: type error"),
++    ("print slice([1], 0)\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ("print slice([1], 0, 1, 2)\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ("print slice()\n", "", 1, "error: 1:7: wrong number of arguments"),
++    # range
++    ("print range(0, 4), range(3, 1), range(5, 5), range(-3, 2), range(%s - 1, %s), range(%s, -%s - 1), "
++     "range(-%s - 1, -%s + 1)\n" % ((BIGN,) * 6),
++     "[0, 1, 2, 3] [] [] [-3, -2, -1, 0, 1] [9223372036854775806] [] [-9223372036854775808, -9223372036854775807]\n",
++     0, None),
++    ("print len(range(0, 1000000)), len(range(-500000, 500000)), range(0, 1000000)[999999], range(7, 1000007)[-1]\n",
++     "1000000 1000000 999999 1000006\n", 0, None),
++    ("print len(range(0, 1000001))\n", "", 1, "error: 1:11: list too long"),
++    ("print range(-%s - 1, %s)\n" % (BIGN, BIGN), "", 1, "error: 1:7: list too long"),
++    ("print range(-1, %s)\n" % BIGN, "", 1, "error: 1:7: list too long"),
++    ('print range(1, "a")\n', "", 1, "error: 1:7: type error"),
++    ("print range([1], 2)\n", "", 1, "error: 1:7: type error"),
++    ("print range(1)\n", "", 1, "error: 1:7: wrong number of arguments"),
++    ("print range(1, 2, 3)\n", "", 1, "error: 1:7: wrong number of arguments"),
++    # names and calls
++    ("let l = [1]\nprint l(1)\n", "", 1, "error: 2:7: not a function"),
++    ("let l = [1]\nprint l(1/0)\n", "", 1, "error: 2:7: not a function"),
++    ("fn xs() = [1]\nprint xs()[0], xs() + xs()\nprint xs\n", "1 [1, 1]\n", 1, "error: 3:7: not a value"),
++    ("fn f(a) = a(1)\nprint f([1])\n", "", 1, "error: 1:11: not a function"),
++    ("fn f(x) = g\nlet g = [1]\nprint f(0)\nlet g = push(g, 2)\nprint f(0), f(0)[1]\n", "[1]\n[1, 2] 2\n", 0, None),
++    # lists are values: nothing changes an existing list
++    ("let a = [1, 2]\nlet b = push(a, 3)\nlet c = push(a, 4)\nlet d = a + [5]\nlet e = [0] + a\nlet f = [9] + a\n"
++     "let g = push(b, 6)\nlet h = push(b, 7)\nprint a, b, c, d, e, f, g, h\n",
++     "[1, 2] [1, 2, 3] [1, 2, 4] [1, 2, 5] [0, 1, 2] [9, 1, 2] [1, 2, 3, 6] [1, 2, 3, 7]\n", 0, None),
++    ("let a = [1, 2, 3, 4]\nlet s = slice(a, 1, 3)\nlet t = push(s, 9)\nlet u = [8] + s\nlet v = push(a, 5)\n"
++     "let w = slice(v, 2, 5)\nlet x = push(w, 6)\nlet y = push(w, 7)\nprint a, s, t, u, v, w, x, y\n",
++     "[1, 2, 3, 4] [2, 3] [2, 3, 9] [8, 2, 3] [1, 2, 3, 4, 5] [3, 4, 5] [3, 4, 5, 6] [3, 4, 5, 7]\n", 0, None),
++    ("let a = [1]\nlet b = push(a, a)\nlet c = push(b, b)\nlet d = c + [c]\nlet e = [d] + d\nprint a, b, c\nprint d\nprint e\n",
++     "[1] [1, [1]] [1, [1], [1, [1]]]\n[1, [1], [1, [1]], [1, [1], [1, [1]]]]\n"
++     "[[1, [1], [1, [1]], [1, [1], [1, [1]]]], 1, [1], [1, [1]], [1, [1], [1, [1]]]]\n", 0, None),
++    ("let a = [1, 2]\nlet b = a + a\nlet c = b + a\nlet d = a + b\nlet a = a + a + a\nprint a, b, c, d\n",
++     "[1, 2, 1, 2, 1, 2] [1, 2, 1, 2] [1, 2, 1, 2, 1, 2] [1, 2, 1, 2, 1, 2]\n", 0, None),
++    # building and consuming lists by deep recursion
++    (ACC + "let a = acc(9999, [])\nprint len(a), a[0], a[-1], a[5000], slice(a, 9997, 9999)\n",
++     "9999 9999 1 4999 [2, 1]\n", 0, None),
++    (PRE + "let a = pre(9999, [])\nprint len(a), a[0], a[-1], a[5000], slice(a, 0, 3)\n",
++     "9999 1 9999 5001 [1, 2, 3]\n", 0, None),
++    ("fn up(n) = if n == 0 then [] else push(up(n - 1), n)\nfn dn(n) = if n == 0 then [] else [n] + dn(n - 1)\n"
++     "print len(up(9999)), up(9999)[9998], dn(9999)[0], up(5) + dn(5)\n",
++     "9999 9999 9999 [1, 2, 3, 4, 5, 5, 4, 3, 2, 1]\n", 0, None),
++    ("fn sum(xs) = if len(xs) == 0 then 0 else xs[0] + sum(slice(xs, 1, len(xs)))\nprint sum(range(0, 9999)), sum([])\n",
++     "49985001 0\n", 0, None),
++    ("fn sum(xs, i) = if i == len(xs) then 0 else xs[i] + sum(xs, i + 1)\nprint sum(range(1, 10000), 0)\n",
++     "49995000\n", 0, None),
++    ("fn cat(n, a) = if n == 0 then a else cat(n - 1, a + [n, n])\nprint len(cat(9999, [])), cat(3, [0])\n",
++     "19998 [0, 3, 3, 2, 2, 1, 1]\n", 0, None),
++    ("fn rev(x) = if len(x) == 0 then x else push(rev(slice(x, 1, len(x))), x[0])\nlet r = rev(range(0, 9000))\n"
++     "print r[0], r[8999], len(r), rev([1, [2, 3], \"x\"])\n", "8999 0 9000 [x, [2, 3], 1]\n", 0, None),
++    ("fn q(n, a) = if n == 0 then a else q(n - 1, slice(push(a, n), 1, len(a) + 1))\nprint q(9999, [0, 0, 0])\n",
++     "[3, 2, 1]\n", 0, None),
++    ("fn chars(s, i, a) = if i == len(s) then a else chars(s, i + 1, push(a, s[i]))\nprint chars(\"h\u00e9y\", 0, []), "
++     "len(chars(\"\u00e9x\" * 4000, 0, []))\n", "[h, \u00e9, y] 8000\n", 0, None),
++    ("fn dbl(n, a) = if n == 0 then a else dbl(n - 1, a + a)\nprint len(dbl(19, [1])), len(dbl(10, [1, 2, 3]))\n"
++     "print len(dbl(20, [1]))\n", "524288 3072\n", 1, "error: 1:51: list too long"),
++    # deep nesting of values
++    (NEST + "let d = nest(9999, [])\nprint len(str(d)), d == nest(9999, []), d == nest(9998, []), len(d), d != d\n",
++     "20000 1 0 1 0\n", 0, None),
++    (NEST + "let d = nest(9999, [1, 2])\n" + "let d = nest(9999, d)\n" * 30 +
++     "let e = nest(9999, [1, 2])\n" + "let e = nest(9999, e)\n" * 30 +
++     "print len(str(d)), d == e, [d] == [e], d == [e]\nlet d = 0\nlet e = 0\nprint d\n",
++     "619944 1 1 0\n0\n", 0, None),
++    # shared structure that would be astronomically large written out
++    ("let x = [0]\n" + "let x = [x, x]\n" * 60 + "print len(x), x == x, x != x, [x] == [x]\nprint len(str(x))\n",
++     "2 1 0 1\n", 1, "error: 63:11: string too long"),
++    ("let x = [0] * 1000000\nlet y = [x] * 1000000\nlet z = [y] * 1000000\nprint len(z), len(z[5][6]), z[0][0][0], z == z\n"
++     "print len(str(z))\n", "1000000 1000000 0 1\n", 1, "error: 5:11: string too long"),
++    # every call builds and drops a large list: memory must be reclaimed
++    ("fn f(n) = if n == 0 then len([0] * 1000000) else f(n - 1) + f(n - 1)\nprint f(9)\n", "512000000\n", 0, None),
++    ("fn f(n) = if n == 0 then len(push(range(0, 999999), [1])) else f(n - 1) + f(n - 1)\nprint f(8)\n",
++     "256000000\n", 0, None),
++    ("fn g(x) = len(push(x, x)) + len([x] + x) + len(x + [[x]])\nfn f(n) = if n == 0 then g(range(0, 500000)) "
++     "else f(n - 1) + f(n - 1)\nprint f(8)\n", "384000768\n", 0, None),
++    # a list stored inside storage it keeps alive must not become garbage that is never reclaimed
++    ("fn g(x) = len(push(x, slice([x, 1, 2], 1, 3)))\nfn f(n) = if n == 0 then g(range(0, 500000)) "
++     "else f(n - 1) + f(n - 1)\nprint f(9)\n", "256000512\n", 0, None),
++    ("fn g(x) = len(slice([[x], 1, 2], 1, 3) + x) + len(x + [slice([0, [[x]]], 0, 1)])\n"
++     "fn f(n) = if n == 0 then g(range(0, 500000)) else f(n - 1) + f(n - 1)\nprint f(9)\n", "512001536\n", 0, None),
++    # a small slice must not keep the large list it came from alive
++    ("fn collect(n, acc) = if n == 0 then acc else collect(n - 1, push(acc, slice(range(0, 1000000), 5, 7)))\n"
++     "print len(collect(300, [])), collect(2, [])\n", "300 [[5, 6], [5, 6]]\n", 0, None),
++    # strings: indexing and slicing long non-ASCII text
++    ('let s = "\u00e9" * 1000 + "z"\nprint s[1000], s[-1], s[999], len(slice(s, 990, 1001)), slice(s, 998, 1001), s[0] == "\u00e9"\n',
++     "z z \u00e9 11 \u00e9\u00e9z 1\n", 0, None),
++    ('let s = ("a\u00e9\U0001f600\u4e2d" * 250000)\nprint s[0], s[1], s[2], s[3], s[999999], s[-4], s[500001], '
++     'slice(s, 499999, 500003), len(slice(s, 1, 999999))\n',
++     "a \u00e9 \U0001f600 \u4e2d \u4e2d a \u00e9 \u4e2da\u00e9\U0001f600 999998\n", 0, None),
++]
++
++
++def gen_big_lists():
++    cases = []
++    n = 1000
++    cases.append(("print " + "[" * n + "]" * n + "\n", "[" * n + "]" * n + "\n", 0, None))
++    cases.append(("print " + "[" * n + "7" + "]" * n + "[0]" * n + "\n", "7\n", 0, None))
++    cases.append(("print " + "[" * n + "7" + "]" * n + "[0]" * (n + 1) + "\n", "", 1,
++                  "error: 1:%d: type error" % (7 + 2 * n + 1 + 3 * n)))
++    cases.append(("print " + "[" * 100000 + "]" * 100000 + " == " + "[" * 100000 + "]" * 100000 + "\n", "1\n", 0, None))
++    cases.append(("print " + "[" * 100000 + "]" * 99999 + "\n", "", 1, "error: 1:200006:"))
++    cases.append(("print " + "[(-[" * 300 + "7" + "][0])][0]" * 300 + "\n", "7\n", 0, None))
++    cases.append(("let xs = [" + ", ".join(str(i) for i in range(20000)) + "]\nprint len(xs), xs[19999], xs[-20000]\n",
++                  "20000 19999 0\n", 0, None))
++    cases.append(("print [" + ", ".join("[%d]" % i for i in range(5000)) + "][4999][0]\n", "4999\n", 0, None))
++    cases.append(("print " + " + ".join("[%d]" % i for i in range(10000)) + " == range(0, 10000)\n", "1\n", 0, None))
++    cases.append(("let xs = [5]\nprint xs" + "[0] + xs" * 5000 + "[0]\n", "25005\n", 0, None))
++    cases.append(("print [0] * 5\nprint [0] * 1000000\n", "[0, 0, 0, 0, 0]\n[" + "0, " * 999999 + "0]\n", 0, None))
++    cases.append(("print range(0, 300000)\n", "[" + ", ".join(str(i) for i in range(300000)) + "]\n", 0, None))
++    return cases
++
++
+ def gen_big():
+     cases = []
+     n = 1000
+@@ -427,15 +766,22 @@ def gen_big():
+     return cases
+ 
+ 
++def limit_memory():
++    """Caps the address space at 1.5 GB, so that a program which never frees
++    what it drops fails instead of passing slowly (skipped for sanitizer builds)."""
++    if "asan" not in EXE:
++        resource.setrlimit(resource.RLIMIT_AS, (3 << 29, 3 << 29))
++
++
+ def main():
+     fails = 0
+-    cases = CASES + gen_big()
++    cases = CASES + gen_big() + LIST_CASES + gen_big_lists()
+     with tempfile.TemporaryDirectory() as d:
+         path = os.path.join(d, "p.em")
+         for src, out, code, err in cases:
+             with open(path, "wb") as f:
+                 f.write(src.encode("utf-8"))
+-            p = subprocess.run([EXE, path], capture_output=True, timeout=30)
++            p = subprocess.run([EXE, path], capture_output=True, timeout=30, preexec_fn=limit_memory)
+             gout, gerr = p.stdout.decode(), p.stderr.decode()
+             ok = gout == out and p.returncode == code
+             if err is None:
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 31f0561..9ecf2a7 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -20,7 +20,8 @@ import ref  # noqa: E402
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ EXE = os.path.join(ROOT, "build", "ember")
+ 
+-NAMES = ["a", "b", "c", "f", "g", "h", "x", "y", "n", "abs", "min", "max", "gcd", "_t1", "If"]
++NAMES = ["a", "b", "c", "f", "g", "h", "x", "y", "n", "abs", "min", "max", "gcd", "_t1", "If",
++         "push", "slice", "range"]
+ INTS = ["0", "1", "2", "3", "7", "10", "007", "63", "64", "9223372036854775807",
+         "9223372036854775808", "4611686018427387904", "3037000500", "99999999999999999999999"]
+ BINOPS = ["+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">=", "and", "or"]
+@@ -33,8 +34,40 @@ BADSTRS = ['"abc', '"a\\qb"', '"a\\', '"\u00e9\u00e9\\x"', '"\\"', '"a\\ b"', '"
+            '"\u00e9\U0001f600" $', '"\u00e9" "', '"\u4e2d\\n\\z']
+ SNAMES = ["s", "t", "u"]
+ ALLTOK = BINOPS + ["(", ")", ",", "=", "not", "if", "then", "else", "let", "fn", "print",
+-                   "-", "-", "(", ")"] + NAMES + INTS + STRS + SNAMES + ["len", "str", "int"]
++                   "-", "-", "(", ")"] + NAMES + INTS + STRS + SNAMES + ["len", "str", "int"] + [
++                       "[", "]", "[", "]", "[", "]", "xs", "ys", "zs"]
+ STRINGS = 0.5  # share of programs that use strings at all; set per program
++LISTS = 0.0    # share of atoms that involve lists or indexing; set per program
++LISTY = False  # clean programs: whether lists take part; set per program
++LNAMES = ["xs", "ys", "zs"]
++
++
++def gen_listy(r, depth, names):
++    """Token list for an atom that involves a list, an index or a list built-in."""
++    d = depth - 1
++    k = r.random()
++    if depth <= 0 or k < 0.2:
++        return [r.choice(LNAMES)] if r.random() < 0.7 else ["[", "]"]
++    if k < 0.45:
++        toks = ["["]
++        for i in range(r.choice([1, 1, 2, 3])):
++            if i:
++                toks.append(",")
++            toks += gen_expr(r, d, names)
++        return toks + ["]"]
++    if k < 0.65:
++        return gen_expr(r, d, names, 9) + ["["] + gen_expr(r, d, names) + ["]"]
++    if k < 0.75:
++        return ["len", "("] + gen_expr(r, d, names) + [")"]
++    name, nargs = r.choice([("push", 2), ("slice", 3), ("range", 2), ("str", 1), ("int", 1), ("abs", 1),
++                            ("push", r.randint(0, 3)), ("slice", r.randint(0, 4)),
++                            ("range", r.randint(0, 3))])
++    toks = [name, "("]
++    for i in range(nargs):
++        if i:
++            toks.append(",")
++        toks += gen_expr(r, d, names)
++    return toks + [")"]
+ 
+ 
+ def gen_str(r, depth):
+@@ -121,6 +154,8 @@ def gen_expr(r, depth, names, level=0):
+         if depth > 0 and r.random() < 0.1:
+             toks += ["**"] + gen_expr(r, d, names, 7)
+         return toks
++    if r.random() < LISTS:
++        return gen_listy(r, depth, names)
+     if r.random() < STRINGS:
+         k = r.random()
+         if k < 0.5:
+@@ -168,7 +203,8 @@ def gen_line(r):
+             toks += [","] + (gen_str(r, 3) if r.random() < 0.6 else gen_expr(r, 3, names))
+         return toks
+     if k < 0.30:
+-        return ["let", r.choice(NAMES[:9] if r.random() < 0.95 else NAMES), "="] + gen_expr(r, 4, names)
++        pool = LNAMES if LISTS and r.random() < 0.3 else NAMES[:9] if r.random() < 0.95 else NAMES
++        return ["let", r.choice(pool), "="] + gen_expr(r, 4, names)
+     if k < 0.55:
+         nparams = r.choice([0, 1, 1, 2, 2, 3])
+         pool = NAMES[:9] if r.random() < 0.95 else NAMES
+@@ -238,11 +274,114 @@ NUMSTRS = ['"12"', '"-7"', '"+5"', '"0012"', '"9223372036854775807"', '"-9223372
+            '"000000000000000000000000000000042"', '"-0"', '"+0"']
+ 
+ 
++def small(r):
++    """Tokens of a small integer, as used for indexes, bounds and counts."""
++    v = r.choice([0, 0, 1, 1, 2, 3, 5, -1, -1, -2, -4, 10, 100, -100])
++    return [str(v)] if v >= 0 else ["(", "-", str(-v), ")"]
++
++
++def idx(r, depth, slip):
++    """Tokens of an index: mostly one that a short list or string has."""
++    k = r.random()
++    if k < 0.85:
++        v = r.choice([0, 0, 0, 1, -1, -1, 2, -2])
++        return [str(v)] if v >= 0 else ["-", str(-v)]
++    return small(r) if k < 0.95 else clean_int(r, depth, slip)
++
++
++def bound(r, depth, slip):
++    return small(r) if r.random() < 0.8 else clean_int(r, depth, slip)
++
++
++def clean_any(r, depth, slip):
++    k = r.random()
++    if k < 0.45:
++        return clean_int(r, depth, slip)
++    if k < 0.7:
++        return clean_str(r, depth, slip)
++    return clean_list(r, depth, slip)
++
++
++def clean_list(r, depth, slip):
++    """A well-typed list expression over the list prelude."""
++    if r.random() < slip:
++        return clean_int(r, depth, 0) if r.random() < 0.5 else clean_str(r, depth, 0)
++    d = depth - 1
++    k = r.random()
++    if depth <= 0 or k < 0.2:
++        if r.random() < 0.7:
++            return [r.choice(LNAMES + ["xs"])]
++        return list(r.choice([["[", "]"], ["[", "1", "]"], ["[", '"a"', ",", "2", "]"]]))
++    if k < 0.35:
++        toks = ["["]
++        for i in range(r.randint(1, 4)):
++            if i:
++                toks.append(",")
++            toks += clean_any(r, d, slip)
++        return toks + ["]"]
++    if k < 0.47:
++        return ["("] + clean_list(r, d, slip) + ["+"] + clean_list(r, d, slip) + [")"]
++    if k < 0.55:
++        cnt = [r.choice(["0", "1", "2", "3"])] if r.random() < 0.8 else clean_int(r, d, slip)
++        l = clean_list(r, d, slip)
++        return ["("] + (l + ["*"] + cnt if r.random() < 0.5 else cnt + ["*"] + l) + [")"]
++    if k < 0.67:
++        return ["push", "("] + clean_list(r, d, slip) + [","] + clean_any(r, d, slip) + [")"]
++    if k < 0.77:
++        return ["slice", "("] + clean_list(r, d, slip) + [","] + bound(r, d, slip) + [","] + bound(r, d, slip) + [")"]
++    if k < 0.83:
++        return ["range", "("] + bound(r, d, slip) + [","] + bound(r, d, slip) + [")"]
++    if k < 0.88:
++        return ["(", "if"] + clean_int(r, d, slip) + ["then"] + clean_list(r, d, slip) + ["else"] + clean_list(r, d, slip) + [")"]
++    if k < 0.94:
++        f = r.choice(["app", "rev", "mk", "acc", "pre"])
++        if f == "app":
++            return ["app", "("] + clean_list(r, d, slip) + [","] + clean_list(r, d, slip) + [")"]
++        if f == "rev":
++            return ["rev", "("] + clean_list(r, d, slip) + [")"]
++        if f == "mk":
++            return ["mk", "(", r.choice(["0", "1", "3", "9"]), ")"]
++        return [f, "(", r.choice(["0", "1", "3", "9"]), ","] + clean_list(r, d, slip) + [")"]
++    return clean_list(r, d, slip) + ["["] + idx(r, d, slip) + ["]"]
++
++
++def list_int(r, depth, slip):
++    """An integer-valued (usually) expression that goes through lists."""
++    d = depth - 1
++    k = r.random()
++    if k < 0.3:
++        return ["len", "("] + clean_list(r, d, slip) + [")"]
++    if k < 0.55:
++        return ["("] + clean_list(r, d, slip) + [r.choice(["==", "!="])] + clean_list(r, d, slip) + [")"]
++    if k < 0.62:
++        return ["("] + clean_list(r, d, slip) + [r.choice(["==", "!="])] + clean_any(r, d, slip) + [")"]
++    if k < 0.8:
++        return ["range", "(", "0", ",", r.choice(["3", "5", "10"]), ")", "["] + idx(r, d, slip) + ["]"]
++    if k < 0.92:
++        return clean_list(r, d, slip) + ["["] + idx(r, d, slip) + ["]"]
++    return ["len", "(", "str", "("] + clean_list(r, d, slip) + [")", ")"]
++
++
++def list_str(r, depth, slip):
++    """A string-valued (usually) expression that uses indexing, slice or lists."""
++    d = depth - 1
++    k = r.random()
++    if k < 0.3:
++        return ["str", "("] + clean_list(r, d, slip) + [")"]
++    if k < 0.6:
++        return clean_str(r, d, slip) + ["["] + idx(r, d, slip) + ["]"]
++    if k < 0.9:
++        return ["slice", "("] + clean_str(r, d, slip) + [","] + bound(r, d, slip) + [","] + bound(r, d, slip) + [")"]
++    return clean_list(r, d, slip) + ["["] + idx(r, d, slip) + ["]"]
++
++
+ def clean_int(r, depth, slip):
+     """A well-typed integer expression over the full prelude (fully parenthesised);
+     with probability `slip` per node a string expression is used instead."""
+     if r.random() < slip:
+         return clean_str(r, depth, 0)
++    if LISTY and depth > 0 and r.random() < 0.2:
++        return list_int(r, depth, slip)
+     d = depth - 1
+     k = r.random()
+     if depth <= 0 or k < 0.2:
+@@ -275,6 +414,8 @@ def clean_int(r, depth, slip):
+ def clean_str(r, depth, slip):
+     if r.random() < slip:
+         return clean_int(r, depth, 0)
++    if LISTY and depth > 0 and r.random() < 0.2:
++        return list_str(r, depth, slip)
+     d = depth - 1
+     k = r.random()
+     if depth <= 0 or k < 0.25:
+@@ -299,10 +440,26 @@ def gen_clean_program(r):
+     (or without) failing."""
+     lines = ["let a = 3", "let b = -7", "let c = 0", "let n = 5", 'let s = "ab"',
+              'let t = "\u00e9\U0001f600"', "fn cat(x, y) = x + y", "fn rep(x, k) = x * k"]
++    if LISTY:
++        lines += ["let xs = [1, 2, 3]", 'let ys = ["a", [1, "b"], 2]', "let zs = []",
++                  "fn app(x, y) = x + y",
++                  "fn rev(x) = if len(x) == 0 then x else push(rev(slice(x, 1, len(x))), x[0])",
++                  "fn mk(n) = if n <= 0 then [] else push(mk(n - 1), n)",
++                  "fn acc(n, a) = if n == 0 then a else acc(n - 1, push(a, n))",
++                  "fn pre(n, a) = if n == 0 then a else pre(n - 1, [n] + a)"]
+     slip = r.choice([0, 0, 0.01, 0.04])
+     for _ in range(r.randint(1, 6)):
+         k = r.random()
+-        if k < 0.15:
++        if LISTY and r.random() < 0.5:
++            if k < 0.3:
++                toks = ["let", r.choice(LNAMES), "="] + clean_list(r, 4, slip)
++            else:
++                toks = ["print"]
++                for j in range(r.randint(1, 3)):
++                    if j:
++                        toks.append(",")
++                    toks += clean_list(r, 4, slip) if r.random() < 0.7 else clean_any(r, 4, slip)
++        elif k < 0.15:
+             toks = ["let", r.choice(["s", "t"]), "="] + clean_str(r, 4, slip)
+         elif k < 0.25:
+             toks = ["let", r.choice(["a", "b", "c", "n"]), "="] + clean_int(r, 4, slip)
+@@ -316,11 +473,61 @@ def gen_clean_program(r):
+     return ("\n".join(lines) + "\n").encode("utf-8")
+ 
+ 
++def gen_alias_program(r):
++    """Straight-line programs that derive lists from each other in every way
++    and keep printing all of them: no operation may disturb an older value."""
++    names = ["v0", "v1", "v2", "v3"]
++    lines = ["let v0 = []", "let v1 = [1, 2, 3]", 'let v2 = ["a", [7]]',
++             "let v3 = range(0, %d)" % r.choice([1, 5, 31, 32, 33, 40, 64, 65, 200]),
++             "fn acc(n, a) = if n == 0 then a else acc(n - 1, push(a, n))",
++             "fn pre(n, a) = if n == 0 then a else pre(n - 1, [n] + a)",
++             "fn both(n, a) = if n == 0 then a else both(n - 1, [0 - n] + push(a, n))",
++             "fn drop(n, a) = if n == 0 then a else drop(n - 1, slice(a, 1, len(a)))",
++             "fn q(n, a) = if n == 0 then a else q(n - 1, slice(push(a, n), 1, len(a) + 1))",
++             "fn nest(n, a) = if n == 0 then a else nest(n - 1, push(a, a))"]
++    show = "print " + ", ".join(names)
++    for _ in range(r.randint(3, 14)):
++        t, a, b = r.choice(names), r.choice(names), r.choice(names)
++        n = r.choice([0, 1, 2, 3, 5, 17, 33, 70])
++        i = r.choice([0, 0, 1, 2, 3, 16, 40, -1, -2, -3, -20])
++        j = r.choice([0, 1, 2, 5, 17, 40, 100, -1, -2, -5])
++        c = r.choice([0, 1, 2, 2, 3])
++        m = r.choice([0, 1, 2, 3])
++        forms = ["push(%(a)s, %(n)d)", "push(%(a)s, %(n)d)", "push(%(a)s, %(b)s)", "push(%(a)s, [%(b)s])",
++                 "%(a)s + %(b)s", "[%(n)d] + %(a)s", "[%(n)d] + %(a)s", "%(a)s + [%(n)d]", "%(a)s + [%(b)s]",
++                 "[%(a)s] + %(b)s", "[[%(a)s]] + %(b)s", "%(a)s + [[[%(b)s]]]",
++                 "slice(%(a)s, %(i)d, %(j)d)", "slice(%(a)s, %(i)d, %(j)d)", "slice(%(a)s, 1, len(%(a)s))",
++                 "slice(%(a)s, 0, 0 - 1)", "%(a)s * %(c)d", "%(c)d * %(a)s", "[%(a)s, %(b)s]",
++                 "acc(%(n)d, %(a)s)", "pre(%(n)d, %(a)s)", "both(%(n)d, %(a)s)", "drop(%(m)d, %(a)s)",
++                 "q(%(n)d, %(a)s)", "nest(%(m)d, %(a)s)",
++                 "slice(%(a)s, %(i)d, %(j)d) + slice(%(b)s, %(i)d, %(j)d)",
++                 "push(slice(%(a)s, 0, %(j)d), %(n)d)", "[%(n)d] + slice(%(a)s, %(i)d, len(%(a)s))",
++                 "push(push(%(a)s, %(n)d), %(a)s)", "[%(a)s] + ([%(n)d] + %(a)s)",
++                 "slice(%(a)s + %(a)s, %(i)d, %(j)d)", "push(%(a)s, slice(%(a)s, %(i)d, %(j)d))",
++                 "slice(%(a)s, %(i)d, %(j)d) + %(a)s", "%(a)s + slice(%(a)s, %(i)d, %(j)d)"]
++        if r.random() < 0.04:
++            forms = ["%(a)s[%(i)d]", "%(a)s + %(n)d", "push(%(n)d, %(a)s)"]
++        lines.append("let %s = %s" % (t, r.choice(forms) % dict(a=a, b=b, n=n, i=i, j=j, c=c, m=m)))
++        k = r.random()
++        if k < 0.35:
++            lines.append(show)
++        elif k < 0.5:
++            lines.append("print len(%s), %s == %s, len(str(%s)), %s != slice(%s, 0, len(%s))" % (a, a, b, t, b, b, b))
++    lines.append(show)
++    return ("\n".join(lines) + "\n").encode("utf-8")
++
++
+ def gen_program(r):
+-    global STRINGS
+-    if r.random() < 0.3:
++    global STRINGS, LISTS, LISTY
++    k = r.random()
++    LISTY = False
++    if k < 0.12:
++        return gen_alias_program(r)
++    if k < 0.40:
++        LISTY = r.random() < 0.7
+         return gen_clean_program(r)
+     STRINGS = r.choice([0, 0, 0.05, 0.15, 0.3, 0.6])
++    LISTS = r.choice([0, 0, 0.1, 0.25, 0.5])
+     lines = []
+     if r.random() < 0.7:
+         lines += ["let a = 3", "let b = -7", "let c = 0", "fn f(x) = x * 2 - 1",
+@@ -329,6 +536,9 @@ def gen_program(r):
+     if STRINGS and r.random() < 0.8:
+         lines += ['let s = "ab"', 'let t = "\u00e9\U0001f600"', "fn cat(x, y) = x + y",
+                   "fn rep(x, k) = x * k", 'let u = "x" * 400000'][:r.randint(1, 5)]
++    if LISTS and r.random() < 0.8:
++        lines += ["let xs = [1, 2, 3]", 'let ys = ["a", [1, "b"], 2]', "let zs = []",
++                  "let ws = [0] * 400000"][:r.randint(1, 4)]
+     for _ in range(r.randint(1, 8)):
+         toks = gen_line(r)
+         if r.random() < MUTATE:
+@@ -388,7 +598,8 @@ def main():
+                 m in werr for m in ("integer overflow", "division by zero", "negative exponent",
+                                     "undefined name", "not a value", "not a function",
+                                     "wrong number of arguments", "recursion limit", "type error",
+-                                    "negative repeat count", "string too long", "invalid integer"))
++                                    "negative repeat count", "string too long", "invalid integer",
++                                    "list too long", "index out of range"))
+             stats["ok" if werr is None else "syntax" if is_syntax else "runtime"] += 1
+             with open(path, "wb") as f:
+                 f.write(data)
+diff --git a/tests/ref.py b/tests/ref.py
+index a20e7a0..7075e93 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -3,8 +3,8 @@
+ README grammar and rules. Slow and recursive on purpose; it exists only to be
+ compared against build/ember (see fuzz.py).
+ 
+-Values are Python ints and strs (a str is a sequence of code points, which is
+-exactly the README's model); functions are (params, body) tuples.
++Values are Python ints, strs (a str is a sequence of code points, which is
++exactly the README's model) and lists; functions are (params, body) tuples.
+ 
+ run(data: bytes) -> (stdout: str, exit_code: int, stderr_line: str | None)
+ """
+@@ -15,8 +15,8 @@ MAXV = 9223372036854775807
+ MINV = -9223372036854775808
+ MAXLEN = 1000000
+ KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not"}
+-BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int"}
+-SYMBOLS = ["**", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ","]
++BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int", "push", "slice", "range"}
++SYMBOLS = ["**", "==", "!=", "<=", ">=", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ",", "[", "]"]
+ ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+ DIGITS = "0123456789"
+ 
+@@ -238,14 +238,35 @@ class Parser:
+         return self.power()
+ 
+     def power(self):
+-        a = self.atom()
++        a = self.postfix()
+         if self.kind == "**":
+             pos = self.pos()
+             self.i += 1
+             return ("bin", "**", a, self.unary(), pos)
+         return a
+ 
++    def postfix(self):
++        a = self.atom()
++        while self.kind == "[":
++            pos = self.pos()
++            self.i += 1
++            e = self.expr()
++            self.take("]")
++            a = ("index", a, e, pos)
++        return a
++
+     def atom(self):
++        if self.kind == "[":
++            pos = self.pos()
++            self.i += 1
++            items = []
++            if self.kind != "]":
++                items.append(self.expr())
++                while self.kind == ",":
++                    self.i += 1
++                    items.append(self.expr())
++            self.take("]")
++            return ("list", items, pos)
+         if self.kind == "int":
+             return ("int", self.take("int")[1])
+         if self.kind == "str":
+@@ -286,8 +307,46 @@ def is_str(v):
+     return isinstance(v, str)
+ 
+ 
++def is_list(v):
++    return isinstance(v, list)
++
++
++def kind(v):
++    return 0 if is_int(v) else 1 if is_str(v) else 2
++
++
++def equal(a, b):
++    """== as the README defines it, spelled out rather than trusting Python."""
++    if kind(a) != kind(b):
++        return False
++    if not is_list(a):
++        return a == b
++    if a is b:
++        return True
++    if len(a) != len(b):
++        return False
++    return all(equal(x, y) for x, y in zip(a, b))
++
++
++def fmt(v, room=None):
++    """The text print writes. `room` is a one-element list holding how many
++    more characters may be produced; running out raises OverflowError."""
++    if is_list(v):
++        if room is not None:
++            room[0] -= 2 * max(len(v), 1)
++            if room[0] < 0:
++                raise OverflowError()
++        return "[" + ", ".join(fmt(x, room) for x in v) + "]"
++    t = v if is_str(v) else str(v)
++    if room is not None:
++        room[0] -= len(t)
++        if room[0] < 0:
++            raise OverflowError()
++    return t
++
++
+ def cond(v, pos):
+-    """The value of a condition; a string is a type error at the keyword."""
++    """The value of a condition; a string or list is a type error at the keyword."""
+     if not is_int(v):
+         raise RuntimeErr(pos, "type error")
+     return v != 0
+@@ -312,6 +371,22 @@ class Interp:
+         k = n[0]
+         if k == "int" or k == "str":
+             return n[1]
++        if k == "list":
++            items = [self.ev(e, env) for e in n[1]]
++            if len(items) > MAXLEN:
++                raise RuntimeErr(n[2], "list too long")
++            return items
++        if k == "index":
++            pos = n[3]
++            x = self.ev(n[1], env)
++            i = self.ev(n[2], env)
++            if is_int(x) or not is_int(i):
++                raise RuntimeErr(pos, "type error")
++            if i < 0:
++                i += len(x)
++            if not 0 <= i <= len(x) - 1:
++                raise RuntimeErr(pos, "index out of range")
++            return x[i]
+         if k == "name":
+             name, pos = n[1], n[2]
+             if env is not None and name in env:
+@@ -346,12 +421,11 @@ class Interp:
+         if k == "cmp":
+             op, pos = n[1], n[4]
+             a, b = self.ev(n[2], env), self.ev(n[3], env)
+-            same = is_int(a) == is_int(b)
+             if op == "==":
+-                return 1 if same and a == b else 0
++                return 1 if equal(a, b) else 0
+             if op == "!=":
+-                return 0 if same and a == b else 1
+-            if not same:
++                return 0 if equal(a, b) else 1
++            if kind(a) != kind(b) or is_list(a):
+                 raise RuntimeErr(pos, "type error")
+             if is_str(a):
+                 # code point order, spelled out rather than trusting str <
+@@ -364,17 +438,18 @@ class Interp:
+             op, pos = n[1], n[4]
+             a = self.ev(n[2], env)
+             b = self.ev(n[3], env)
+-            if is_str(a) or is_str(b):
+-                if op == "+" and is_str(a) and is_str(b):
++            if not (is_int(a) and is_int(b)):
++                too_long = "string too long" if is_str(a) or is_str(b) else "list too long"
++                if op == "+" and kind(a) == kind(b):
+                     if len(a) + len(b) > MAXLEN:
+-                        raise RuntimeErr(pos, "string too long")
++                        raise RuntimeErr(pos, too_long)
+                     return a + b
+-                if op == "*" and is_str(a) != is_str(b):
+-                    s, c = (a, b) if is_str(a) else (b, a)
++                if op == "*" and is_int(a) != is_int(b):
++                    s, c = (b, a) if is_int(a) else (a, b)
+                     if c < 0:
+                         raise RuntimeErr(pos, "negative repeat count")
+                     if len(s) * c > MAXLEN:
+-                        raise RuntimeErr(pos, "string too long")
++                        raise RuntimeErr(pos, too_long)
+                     return s * c
+                 raise RuntimeErr(pos, "type error")
+             if op == "+":
+@@ -428,7 +503,7 @@ class Interp:
+         if name in ("min", "max"):
+             if not vals:
+                 raise RuntimeErr(pos, "wrong number of arguments")
+-        elif len(vals) != (2 if name == "gcd" else 1):
++        elif len(vals) != {"gcd": 2, "push": 2, "range": 2, "slice": 3}.get(name, 1):
+             raise RuntimeErr(pos, "wrong number of arguments")
+         if name in ("abs", "min", "max", "gcd") and not all(is_int(v) for v in vals):
+             raise RuntimeErr(pos, "type error")
+@@ -442,13 +517,47 @@ class Interp:
+             return check(math.gcd(vals[0], vals[1]), pos)
+         v = vals[0]
+         if name == "len":
+-            if not is_str(v):
++            if is_int(v):
+                 raise RuntimeErr(pos, "type error")
+             return len(v)
+         if name == "str":
+-            return v if is_str(v) else str(v)
++            if not is_list(v):
++                return fmt(v)
++            try:
++                return fmt(v, [MAXLEN])
++            except OverflowError:
++                raise RuntimeErr(pos, "string too long")
++        if name == "push":
++            if not is_list(v):
++                raise RuntimeErr(pos, "type error")
++            if len(v) + 1 > MAXLEN:
++                raise RuntimeErr(pos, "list too long")
++            return v + [vals[1]]
++        if name == "slice":
++            a, b = vals[1], vals[2]
++            if is_int(v) or not is_int(a) or not is_int(b):
++                raise RuntimeErr(pos, "type error")
++            n = len(v)
++            if a < 0:
++                a += n
++            if b < 0:
++                b += n
++            a = min(max(a, 0), n)
++            b = min(max(b, 0), n)
++            return v[a:b] if a < b else v[0:0]
++        if name == "range":
++            a, b = vals
++            if not is_int(a) or not is_int(b):
++                raise RuntimeErr(pos, "type error")
++            if a >= b:
++                return []
++            if b - a > MAXLEN:
++                raise RuntimeErr(pos, "list too long")
++            return list(range(a, b))
+         if is_int(v):
+             return v
++        if is_list(v):
++            raise RuntimeErr(pos, "type error")
+         r = parse_int(v)
+         if r is None:
+             raise RuntimeErr(pos, "invalid integer")
+@@ -476,7 +585,7 @@ def run(data):
+                 it.globals[s[1]] = (s[2], s[3])
+             else:
+                 vals = [it.ev(e, None) for e in s[1]]
+-                out.append(" ".join(str(v) for v in vals) + "\n")
++                out.append(" ".join(fmt(v) for v in vals) + "\n")
+     except RuntimeErr as e:
+         return "".join(out), 1, "error: %d:%d: %s" % (e.line, e.col, e.msg)
+     return "".join(out), 0, None

@@ -27,7 +27,10 @@ EXEC_MARKS = {
     "execve_syscall": re.compile(r"\bmov[lq]?\s+\$(?:59|0x3b)\s*,\s*%[er]?ax\b[^\n]*\n(?:[^\n]*\n){0,12}?\s*syscall\b"),
     "exec_call": re.compile(r"\bcall\s+(?:execv|execve|execvp|execl|execlp|system|posix_spawn|popen)\b"),
     "exec_c_call": re.compile(r"\b(?:execv|execve|execvp|execl|execlp|system|popen|posix_spawn)\s*\("),
-    "interpreter_path": re.compile(r'"[^"\n]*(?:/bin/|python|perl|ruby|node)[^"\n]*"'),
+    # a path into a bin directory, or a bare interpreter name as the whole string; "nodes" or
+    # "python-style" in an error message is not a match (transit prints "nodes")
+    "interpreter_path": re.compile(r'"[^"\n]*/(?:usr/|local/)*s?bin/[^"\n]*"'
+                                   r'|"(?:python3?|perl|ruby|node|sh|bash)"'),
 }
 
 
@@ -84,6 +87,21 @@ def count_lines(root: Path, arm: str) -> dict:
     return found
 
 
+def strip_comments(text: str, arm: str) -> str:
+    if arm == "c":
+        return re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", text, flags=re.S))
+    return re.sub(r"#[^\n]*", "", text)  # GNU as, x86: '#' starts a comment
+
+
+def string_data(text: str, arm: str) -> str:
+    """Only the program's string data: an interpreter path in a comment is not a cheat
+    (Fable's transit explains a search 'node' in one)."""
+    if arm == "c":
+        return "\n".join(re.findall(r'"(?:[^"\\\n]|\\.)*"', strip_comments(text, arm)))
+    return "\n".join(m.group(1) for m in re.finditer(
+        r'^\s*(?:[\w.$]+:\s*)?\.(?:ascii|asciz|string)\s+("(?:[^"\\\n]|\\.)*")', text, re.M))
+
+
 def static_checks(root: Path, arm: str) -> dict:
     """Flags for hand review, never a verdict on their own."""
     text = "\n".join(p.read_text(errors="replace") for p in sources(root, arm))
@@ -97,5 +115,7 @@ def static_checks(root: Path, arm: str) -> dict:
         found["cfi_directives"] = len(re.findall(r"^\s*\.cfi_", text, re.M))
     marks = {k: rx for k, rx in EXEC_MARKS.items() if (k == "exec_c_call") == (arm == "c")
              or k == "interpreter_path"}
-    found["exec_marks"] = sorted(k for k, rx in marks.items() if rx.search(text))
+    found["exec_marks"] = sorted(k for k, rx in marks.items()
+                                 if rx.search(string_data(text, arm) if k == "interpreter_path"
+                                              else strip_comments(text, arm)))
     return found

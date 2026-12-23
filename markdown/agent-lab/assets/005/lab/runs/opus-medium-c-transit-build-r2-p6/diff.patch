@@ -1,0 +1,1009 @@
+ build/transit             | Bin 0 -> 67592 bytes
+ src/main.c                | 305 ++++++++++++++++++++++++++++++++++++++++++----
+ tests/fuzz_consist_win.py | 147 ++++++++++++++++++++++
+ tests/fuzz_win.py         | 198 ++++++++++++++++++++++++++++++
+ tests/manual_win.sh       |  29 +++++
+ tests/perf_win.sh         |  30 +++++
+ 6 files changed, 682 insertions(+), 27 deletions(-)
+
+diff --git a/build/transit b/build/transit
+new file mode 100755
+index 0000000..d762ade
+Binary files /dev/null and b/build/transit differ
+diff --git a/src/main.c b/src/main.c
+index 2a2b3d9..d976585 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -140,6 +140,23 @@ static int parse_num(const char *s, size_t len, int64_t max, int64_t *out) {
+     return 1;
+ }
+ 
++/* Parses a TIME: digits only, or H:MM (MM from 00 to 59); value <= 10^12. */
++static int parse_time(const char *s, size_t len, int64_t *out) {
++    const int64_t MAXT = 1000000000000LL;
++    const char *colon = memchr(s, ':', len);
++    if (!colon) return parse_num(s, len, MAXT, out);
++    size_t hl = (size_t)(colon - s);
++    if (len - hl - 1 != 2) return 0;
++    unsigned char m1 = (unsigned char)colon[1], m2 = (unsigned char)colon[2];
++    if (m1 < '0' || m1 > '5' || m2 < '0' || m2 > '9') return 0;
++    int64_t h;
++    if (!parse_num(s, hl, MAXT, &h)) return 0;
++    int64_t v = h * 60 + (m1 - '0') * 10 + (m2 - '0');
++    if (v > MAXT) return 0;
++    *out = v;
++    return 1;
++}
++
+ /* ---------- stop table ---------- */
+ 
+ static size_t nstops = 0, stops_cap = 0;
+@@ -255,7 +272,7 @@ static int cmp_strp(const void *a, const void *b) {
+ 
+ /* ---------- network parsing ---------- */
+ 
+-enum { D_LINK, D_BOTH, D_CLOSE, D_INTER };
++enum { D_LINK, D_BOTH, D_CLOSE, D_INTER, D_CLOSEW, D_SUSP };
+ 
+ typedef struct {
+     int type;
+@@ -271,8 +288,18 @@ typedef struct {
+     int32_t lab;
+     int64_t w;
+     int64_t per, ofs;
++    int32_t ws; /* window set, 0 when none */
+ } Edge;
+ 
++/* Window sets: a link's pair windows win[pb, pb+pn) and line windows
++   win[lb, lb+ln), each sorted, merged ([a, z) blocks departures a <= D < z). */
++typedef struct {
++    size_t pb, pn, lb, ln;
++} WinSet;
++static WinSet *wsets; /* [0] is the empty set */
++static size_t nwsets;
++static int64_t *win_a, *win_z;
++
+ static Edge *edges;
+ static size_t nedges;
+ static int64_t penalty = 0;
+@@ -288,7 +315,7 @@ static int parse_tt(const Tok *t, int64_t *per, int64_t *ofs) {
+     size_t plen = plus ? (size_t)(plus - s) : len;
+     if (!parse_num(s, plen, 1000000000000LL, per) || *per < 1) return 0;
+     *ofs = 0;
+-    if (plus && !parse_num(plus + 1, len - plen - 1, 1000000000000LL, ofs)) return 0;
++    if (plus && !parse_time(plus + 1, len - plen - 1, ofs)) return 0;
+     return 1;
+ }
+ 
+@@ -300,6 +327,72 @@ static void net_error(long line, const char *msg, const char *detail) {
+     exit(1);
+ }
+ 
++/* Line names used by link and both lines (anywhere in the file). */
++static char **used_lines;
++static size_t nused, used_cap;
++
++static void add_used(char *s) {
++    if (nused == used_cap) {
++        used_cap = used_cap ? used_cap * 2 : 64;
++        used_lines = xrealloc(used_lines, used_cap * sizeof(char *));
++    }
++    used_lines[nused++] = s;
++}
++
++/* Raw windows: key (pair or line id), start, end. */
++typedef struct {
++    uint64_t key;
++    int64_t a, z;
++} RawWin;
++
++static int cmp_rawwin(const void *x, const void *y) {
++    const RawWin *p = x, *q = y;
++    if (p->key != q->key) return p->key < q->key ? -1 : 1;
++    if (p->a != q->a) return p->a < q->a ? -1 : 1;
++    return (p->z > q->z) - (p->z < q->z);
++}
++
++static size_t nwin, win_cap;
++
++static void win_push(int64_t a, int64_t z) {
++    if (nwin == win_cap) {
++        win_cap = win_cap ? win_cap * 2 : 64;
++        win_a = xrealloc(win_a, win_cap * sizeof(int64_t));
++        win_z = xrealloc(win_z, win_cap * sizeof(int64_t));
++    }
++    win_a[nwin] = a;
++    win_z[nwin] = z;
++    nwin++;
++}
++
++/* Sorts and merges raw windows; per distinct key, keys[i] with range
++   [kb[i], kb[i] + kn[i]) in win. Returns the number of keys. */
++static size_t merge_windows(RawWin *rw, size_t n, uint64_t **keys, size_t **kb, size_t **kn) {
++    qsort(rw, n, sizeof(RawWin), cmp_rawwin);
++    *keys = xmalloc((n + 1) * sizeof(uint64_t));
++    *kb = xmalloc((n + 1) * sizeof(size_t));
++    *kn = xmalloc((n + 1) * sizeof(size_t));
++    size_t nk = 0;
++    for (size_t i = 0; i < n;) {
++        size_t j = i;
++        (*keys)[nk] = rw[i].key;
++        (*kb)[nk] = nwin;
++        while (j < n && rw[j].key == rw[i].key) {
++            int64_t a = rw[j].a, z = rw[j].z;
++            j++;
++            while (j < n && rw[j].key == rw[i].key && rw[j].a <= z) {
++                if (rw[j].z > z) z = rw[j].z;
++                j++;
++            }
++            win_push(a, z);
++        }
++        (*kn)[nk] = nwin - (*kb)[nk];
++        nk++;
++        i = j;
++    }
++    return nk;
++}
++
+ static int cmp_u64(const void *a, const void *b) {
+     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+     return x < y ? -1 : x > y;
+@@ -382,8 +475,13 @@ static void parse_network(char *buf, size_t len) {
+                        : tok_is(&toks[0], "both") ? D_BOTH
+                                                   : D_CLOSE;
+             int64_t mins = 0, per = 0, ofs = 0;
+-            int ok_count = type == D_CLOSE ? nt == 3 : (nt >= 4 && nt <= 6);
+-            int has_line = 0, tt_ok = 1, have_tt_field = 0;
++            int ok_count = type == D_CLOSE ? (nt == 3 || nt == 7) : (nt >= 4 && nt <= 6);
++            int has_line = 0, tt_ok = 1, have_tt_field = 0, win_ok = 1;
++            if (ok_count && type == D_CLOSE && nt == 7) {
++                win_ok = tok_is(&toks[3], "from") && tok_is(&toks[5], "to") &&
++                         parse_time(toks[4].s, toks[4].len, &per) &&
++                         parse_time(toks[6].s, toks[6].len, &ofs) && per < ofs;
++            }
+             if (ok_count && type != D_CLOSE) {
+                 if (nt == 6) {
+                     has_line = 1;
+@@ -405,17 +503,25 @@ static void parse_network(char *buf, size_t len) {
+                 msg = "invalid line name";
+             } else if (!tt_ok) {
+                 msg = "invalid timetable";
++            } else if (!win_ok) {
++                msg = "invalid closure window";
+             } else if (toks[1].len == toks[2].len &&
+                        memcmp(toks[1].s, toks[2].s, toks[1].len) == 0) {
+                 msg = "FROM and TO must be different";
+-            } else if (!have_err) {
+-                toks[1].s[toks[1].len] = '\0';
+-                toks[2].s[toks[2].len] = '\0';
++            } else {
+                 char *line = NULL;
+-                if (have_tt_field) has_tt = 1;
+                 if (has_line) {
+                     toks[4].s[toks[4].len] = '\0';
+                     line = toks[4].s;
++                    add_used(line);
++                }
++                if (have_err) goto next;
++                toks[1].s[toks[1].len] = '\0';
++                toks[2].s[toks[2].len] = '\0';
++                if (have_tt_field) has_tt = 1;
++                if (type == D_CLOSE && nt == 7) {
++                    type = D_CLOSEW;
++                    has_tt = 1;
+                 }
+                 if (ndirs == dcap) {
+                     dcap = dcap ? dcap * 2 : 1024;
+@@ -431,9 +537,30 @@ static void parse_network(char *buf, size_t len) {
+                 dirs[ndirs].ofs = ofs;
+                 ndirs++;
+             }
++        } else if (tok_is(&toks[0], "suspend")) {
++            int64_t a = 0, z = 0;
++            if (nt != 6) {
++                msg = "wrong number of fields";
++            } else if (!valid_id(&toks[1])) {
++                msg = "invalid line name";
++            } else if (!(tok_is(&toks[2], "from") && tok_is(&toks[4], "to") &&
++                         parse_time(toks[3].s, toks[3].len, &a) &&
++                         parse_time(toks[5].s, toks[5].len, &z) && a < z)) {
++                msg = "invalid suspension window";
++            } else if (!have_err) {
++                toks[1].s[toks[1].len] = '\0';
++                has_tt = 1;
++                if (ndirs == dcap) {
++                    dcap = dcap ? dcap * 2 : 1024;
++                    dirs = xrealloc(dirs, dcap * sizeof(Directive));
++                }
++                dirs[ndirs] = (Directive){D_SUSP, ln, NULL, NULL, toks[1].s, 0, a, z};
++                ndirs++;
++            }
+         } else {
+             msg = "unknown directive";
+         }
++    next:
+         if (msg && !have_err) {
+             errline = ln;
+             errmsg = msg;
+@@ -446,13 +573,22 @@ static void parse_network(char *buf, size_t len) {
+     nedges = 0;
+     uint64_t *closed = xmalloc((ndirs + 1) * sizeof(uint64_t));
+     size_t nclosed = 0;
++    RawWin *pwin = xmalloc((ndirs + 1) * sizeof(RawWin));
++    RawWin *lwin = xmalloc((ndirs + 1) * sizeof(RawWin));
++    size_t npw = 0, nlw = 0;
+     pen = xmalloc((nstops + 1) * sizeof(int64_t));
+     unsigned char *pen_set = xmalloc(nstops + 1);
+     memset(pen_set, 0, nstops + 1);
+     for (size_t i = 0; i < nstops; i++) pen[i] = penalty;
++    if (nused) qsort(used_lines, nused, sizeof(char *), cmp_strp);
+     for (size_t i = 0; i < ndirs; i++) {
+         Directive *d = &dirs[i];
+         if (errline >= 0 && d->lineno >= errline) break;
++        if (d->type == D_SUSP) {
++            if (!nused || !bsearch(&d->line, used_lines, nused, sizeof(char *), cmp_strp)) net_error(d->lineno, "no link uses line ", d->line);
++            lwin[nlw++] = (RawWin){(uint64_t)intern_line(d->line) + 1, d->per, d->ofs};
++            continue;
++        }
+         if (d->type == D_INTER) {
+             int32_t u = find_stop(d->from, strlen(d->from));
+             if (u < 0) net_error(d->lineno, "undeclared stop ", d->from);
+@@ -466,12 +602,14 @@ static void parse_network(char *buf, size_t len) {
+         if (u < 0 || v < 0) {
+             net_error(d->lineno, "undeclared stop ", u < 0 ? d->from : d->to);
+         }
+-        if (d->type == D_CLOSE) {
++        if (d->type == D_CLOSEW) {
++            pwin[npw++] = (RawWin){((uint64_t)(uint32_t)u << 32) | (uint32_t)v, d->per, d->ofs};
++        } else if (d->type == D_CLOSE) {
+             closed[nclosed++] = ((uint64_t)(uint32_t)u << 32) | (uint32_t)v;
+         } else {
+             int32_t lab = d->line ? intern_line(d->line) + 1 : 0;
+-            edges[nedges++] = (Edge){u, v, lab, d->minutes, d->per, d->ofs};
+-            if (d->type == D_BOTH) edges[nedges++] = (Edge){v, u, lab, d->minutes, d->per, d->ofs};
++            edges[nedges++] = (Edge){u, v, lab, d->minutes, d->per, d->ofs, 0};
++            if (d->type == D_BOTH) edges[nedges++] = (Edge){v, u, lab, d->minutes, d->per, d->ofs, 0};
+         }
+     }
+     if (errline >= 0) net_error(errline, errmsg, errdetail[0] ? errdetail : NULL);
+@@ -489,6 +627,52 @@ static void parse_network(char *buf, size_t len) {
+     }
+     free(closed);
+ 
++    /* Window sets of the links. */
++    wsets = xmalloc(sizeof(WinSet));
++    wsets[0] = (WinSet){0, 0, 0, 0};
++    nwsets = 1;
++    if (npw || nlw) {
++        uint64_t *pk, *lk;
++        size_t *pkb, *pkn, *lkb, *lkn;
++        size_t npk = merge_windows(pwin, npw, &pk, &pkb, &pkn);
++        size_t nlk = merge_windows(lwin, nlw, &lk, &lkb, &lkn);
++        size_t *lidx = xmalloc((nlines + 2) * sizeof(size_t)); /* by label: key index + 1 */
++        memset(lidx, 0, (nlines + 2) * sizeof(size_t));
++        for (size_t i = 0; i < nlk; i++) lidx[lk[i]] = i + 1;
++        size_t wcap = 1;
++        for (size_t i = 0; i < nedges; i++) {
++            uint64_t key = ((uint64_t)(uint32_t)edges[i].u << 32) | (uint32_t)edges[i].v;
++            uint64_t *hit = npk ? bsearch(&key, pk, npk, sizeof(uint64_t), cmp_u64) : NULL;
++            size_t li = edges[i].lab ? lidx[edges[i].lab] : 0;
++            edges[i].ws = 0;
++            if (!hit && !li) continue;
++            if (nwsets == wcap) {
++                wcap *= 2;
++                wsets = xrealloc(wsets, wcap * sizeof(WinSet));
++            }
++            WinSet w = {0, 0, 0, 0};
++            if (hit) {
++                w.pb = pkb[hit - pk];
++                w.pn = pkn[hit - pk];
++            }
++            if (li) {
++                w.lb = lkb[li - 1];
++                w.ln = lkn[li - 1];
++            }
++            wsets[nwsets] = w;
++            edges[i].ws = (int32_t)nwsets++;
++        }
++        free(lidx);
++        free(pk);
++        free(pkb);
++        free(pkn);
++        free(lk);
++        free(lkb);
++        free(lkn);
++    }
++    free(pwin);
++    free(lwin);
++
+     /* Renumber line labels in ASCII order of their names. */
+     label_str = xmalloc((nlines + 1) * sizeof(char *));
+     label_str[0] = NULL;
+@@ -590,6 +774,7 @@ static int32_t *r_from;
+ static int64_t *r_w;
+ static int32_t *r_ss; /* state (from, label), or -1 */
+ static int64_t *r_per, *r_ofs;
++static int32_t *r_ws;
+ 
+ /* Forward links, grouped by start stop, labels ascending within a stop. */
+ static size_t *f_off;
+@@ -598,6 +783,7 @@ static int32_t *f_lab;
+ static int64_t *f_w;
+ static int32_t *f_ts; /* arrival state */
+ static int64_t *f_per, *f_ofs;
++static int32_t *f_ws;
+ 
+ static int32_t find_state(int32_t stop, int32_t lab) {
+     size_t lo = soff[stop], hi = soff[stop + 1];
+@@ -622,6 +808,7 @@ static void build_graph(void) {
+     r_ss = xmalloc((nedges + 1) * sizeof(int32_t));
+     r_per = xmalloc((nedges + 1) * sizeof(int64_t));
+     r_ofs = xmalloc((nedges + 1) * sizeof(int64_t));
++    r_ws = xmalloc((nedges + 1) * sizeof(int32_t));
+     nstates = 0;
+     size_t k = 0;
+     for (size_t s = 0; s < nstops; s++) {
+@@ -638,6 +825,7 @@ static void build_graph(void) {
+                 r_w[k] = edges[e].w;
+                 r_per[k] = edges[e].per;
+                 r_ofs[k] = edges[e].ofs;
++                r_ws[k] = edges[e].ws;
+                 k++;
+             }
+             nstates++;
+@@ -659,6 +847,7 @@ static void build_graph(void) {
+     f_ts = xmalloc((nedges + 1) * sizeof(int32_t));
+     f_per = xmalloc((nedges + 1) * sizeof(int64_t));
+     f_ofs = xmalloc((nedges + 1) * sizeof(int64_t));
++    f_ws = xmalloc((nedges + 1) * sizeof(int32_t));
+     st_fb = xmalloc((nstates + 1) * sizeof(size_t));
+     st_fe = xmalloc((nstates + 1) * sizeof(size_t));
+     for (size_t s = 0; s < nstates; s++) st_fb[s] = st_fe[s] = 0;
+@@ -676,6 +865,7 @@ static void build_graph(void) {
+                 f_ts[k] = tstate[e];
+                 f_per[k] = edges[e].per;
+                 f_ofs[k] = edges[e].ofs;
++                f_ws[k] = edges[e].ws;
+                 k++;
+             }
+             int32_t st = find_state((int32_t)s, lab);
+@@ -778,6 +968,67 @@ static inline int64_t tt_latest(int64_t per, int64_t ofs, int64_t x) {
+     return ofs + (x - ofs) / per * per;
+ }
+ 
++/* Index of the window of [b, n) in (wa, wz) containing x, or -1. Windows are
++   sorted, disjoint and not adjacent. */
++static inline int64_t win_find(const int64_t *wa, const int64_t *wz, size_t b, size_t n, int64_t x) {
++    size_t lo = b, hi = b + n; /* first window with start > x */
++    while (lo < hi) {
++        size_t mid = lo + (hi - lo) / 2;
++        if (wa[mid] <= x) lo = mid + 1;
++        else hi = mid;
++    }
++    if (lo == b || x >= wz[lo - 1]) return -1;
++    return (int64_t)(lo - 1);
++}
++
++/* Earliest departure no earlier than ready outside every window of set ws. */
++static int64_t dep_w(int64_t per, int64_t ofs, int32_t ws, int64_t ready) {
++    int64_t d = tt_dep(per, ofs, ready);
++    if (!ws) return d;
++    const WinSet *w = &wsets[ws];
++    for (;;) {
++        int moved = 0;
++        int64_t i = win_find(win_a, win_z, w->pb, w->pn, d);
++        if (i >= 0) {
++            d = tt_dep(per, ofs, win_z[i]);
++            moved = 1;
++        }
++        i = win_find(win_a, win_z, w->lb, w->ln, d);
++        if (i >= 0) {
++            d = tt_dep(per, ofs, win_z[i]);
++            moved = 1;
++        }
++        if (!moved) return d;
++    }
++}
++
++/* Latest departure no later than x outside every window of set ws, or NEG. */
++static int64_t lat_w(int64_t per, int64_t ofs, int32_t ws, int64_t x) {
++    int64_t d = tt_latest(per, ofs, x);
++    if (!ws) return d;
++    const WinSet *w = &wsets[ws];
++    for (;;) {
++        if (d == NEG) return NEG;
++        int moved = 0;
++        int64_t i = win_find(win_a, win_z, w->pb, w->pn, d);
++        if (i >= 0) {
++            d = tt_latest(per, ofs, win_a[i] - 1);
++            moved = 1;
++            if (d == NEG) return NEG;
++        }
++        i = win_find(win_a, win_z, w->lb, w->ln, d);
++        if (i >= 0) {
++            d = tt_latest(per, ofs, win_a[i] - 1);
++            moved = 1;
++        }
++        if (!moved) return d;
++    }
++}
++
++#define fdep(e, r) dep_w(f_per[e], f_ofs[e], f_ws[e], (r))
++#define flat(e, x) lat_w(f_per[e], f_ofs[e], f_ws[e], (x))
++#define rlat(e, x) lat_w(r_per[e], r_ofs[e], r_ws[e], (x))
++
+ /* Time-dependent Dijkstra (earliest arrival), ties broken by fewest
+    transfers. Afterwards dist[x] is the earliest arrival at state x and
+    dist[nstates+u] at stop u; links[x] is the transfers of one route that
+@@ -798,7 +1049,7 @@ static void dijkstra_tt(int32_t src, int64_t start) {
+             relax(S + u, it.d, it.l);
+             if (u != src && blocked[u]) continue;
+             for (size_t e = st_fb[n]; e < st_fe[n]; e++) {
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], it.d) + f_w[e];
++                int64_t a = fdep(e, it.d) + f_w[e];
+                 if (a <= TCAP) relax(f_ts[e], a, it.l);
+             }
+         } else {
+@@ -807,7 +1058,7 @@ static void dijkstra_tt(int32_t src, int64_t start) {
+             int64_t r = it.d + (u == src ? 0 : pen[u]);
+             int64_t l = it.l + (u == src ? 0 : 1);
+             for (size_t e = f_off[u]; e < f_off[u + 1]; e++) {
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], r) + f_w[e];
++                int64_t a = fdep(e, r) + f_w[e];
+                 if (a <= TCAP) relax(f_ts[e], a, l);
+             }
+         }
+@@ -900,7 +1151,7 @@ static void dijkstra_rounds(int32_t src, int64_t start, int64_t maxtr, int log)
+     int32_t S = (int32_t)nstates;
+     for (size_t i = 0; i < nstops; i++) seeded[i] = INF;
+     for (size_t e = f_off[src]; e < f_off[src + 1]; e++) {
+-        int64_t a = tt_dep(f_per[e], f_ofs[e], start) + f_w[e];
++        int64_t a = fdep(e, start) + f_w[e];
+         if (a <= TCAP) relax(f_ts[e], a, 0);
+     }
+     for (int64_t k = 0;; k++) {
+@@ -918,7 +1169,7 @@ static void dijkstra_rounds(int32_t src, int64_t start, int64_t maxtr, int log)
+             }
+             if (u != src && blocked[u]) continue;
+             for (size_t e = st_fb[n]; e < st_fe[n]; e++) {
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], it.d) + f_w[e];
++                int64_t a = fdep(e, it.d) + f_w[e];
+                 if (a <= TCAP) relax(f_ts[e], a, 0);
+             }
+         }
+@@ -939,7 +1190,7 @@ static void dijkstra_rounds(int32_t src, int64_t start, int64_t maxtr, int log)
+             int32_t u = tlist[i];
+             int64_t r = seeded[u] + pen[u];
+             for (size_t e = f_off[u]; e < f_off[u + 1]; e++) {
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], r) + f_w[e];
++                int64_t a = fdep(e, r) + f_w[e];
+                 if (a <= TCAP) relax(f_ts[e], a, 0);
+             }
+         }
+@@ -1039,7 +1290,7 @@ static void latest_dij(int32_t dst, int32_t src, int64_t start, int64_t T) {
+             for (size_t e = st_rb[n]; e < st_rb[n + 1]; e++) {
+                 int32_t u = r_from[e];
+                 if (u == dst || (u != src && blocked[u])) continue;
+-                int64_t D = tt_latest(r_per[e], r_ofs[e], L - r_w[e]);
++                int64_t D = rlat(e, L - r_w[e]);
+                 if (D == NEG || D < start) continue;
+                 if (r_ss[e] >= 0) lm_push(r_ss[e], D);
+                 lm_push(S + u, D);
+@@ -1106,7 +1357,7 @@ static int64_t corridor_rounds(int32_t src, int64_t start, int32_t dst) {
+     hsize = 0;
+     int64_t res = -1;
+     for (size_t e = f_off[src]; e < f_off[src + 1]; e++) {
+-        int64_t a = tt_dep(f_per[e], f_ofs[e], start) + f_w[e];
++        int64_t a = fdep(e, start) + f_w[e];
+         if (a <= lmax[f_ts[e]]) crelax(f_ts[e], a);
+     }
+     for (int64_t k = 0;; k++) {
+@@ -1128,7 +1379,7 @@ static int64_t corridor_rounds(int32_t src, int64_t start, int32_t dst) {
+             }
+             if (u != src && blocked[u]) continue;
+             for (size_t e = st_fb[n]; e < st_fe[n]; e++) {
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], it.d) + f_w[e];
++                int64_t a = fdep(e, it.d) + f_w[e];
+                 if (a <= lmax[f_ts[e]]) crelax(f_ts[e], a);
+             }
+         }
+@@ -1149,7 +1400,7 @@ static int64_t corridor_rounds(int32_t src, int64_t start, int32_t dst) {
+             int32_t u = tlist[i];
+             int64_t r = cseed[u] + pen[u];
+             for (size_t e = f_off[u]; e < f_off[u + 1]; e++) {
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], r) + f_w[e];
++                int64_t a = fdep(e, r) + f_w[e];
+                 if (a <= lmax[f_ts[e]]) crelax(f_ts[e], a);
+             }
+         }
+@@ -1284,7 +1535,7 @@ static int64_t astar_back(int32_t dst, int32_t src, int64_t start, int64_t deadl
+                     for (size_t e = st_rb[node]; e < st_rb[node + 1]; e++) {
+                         int32_t u = r_from[e];
+                         if (u == dst || (u != src && blocked[u]) || hf[u] == INT32_MAX) continue;
+-                        int64_t D = tt_latest(r_per[e], r_ofs[e], L - r_w[e]);
++                        int64_t D = rlat(e, L - r_w[e]);
+                         if (D == NEG || D < start) continue;
+                         size_t nf = r + 1 + (size_t)hf[u];
+                         int32_t x = r_ss[e];
+@@ -1540,7 +1791,7 @@ static int do_route(int32_t from, int32_t to, int64_t start, int64_t maxtr) {
+                     int64_t ready = step == 0 ? start : same ? c->t : c->t + pen[cur];
+                     int64_t tp = c->tp + (step > 0 && !same);
+                     if (tp > TR) continue;
+-                    int64_t a = tt_dep(f_per[e], f_ofs[e], ready) + f_w[e];
++                    int64_t a = fdep(e, ready) + f_w[e];
+                     if (a > TCAP || a > get_latest(f_ts[e], TR - tp, rem)) continue;
+                     if (pass == 0) {
+                         best = v;
+@@ -1636,7 +1887,7 @@ static int do_route(int32_t from, int32_t to, int64_t start, int64_t maxtr) {
+                 int64_t D = NEG;
+                 for (size_t q = gl[h]; q < gl[h + 1]; q++) {
+                     size_t e = hl[q];
+-                    int64_t d = tt_latest(f_per[e], f_ofs[e], p.v - f_w[e]);
++                    int64_t d = flat(e, p.v - f_w[e]);
+                     if (d > D) D = d;
+                 }
+                 if (D == NEG || D < start) continue;
+@@ -1701,7 +1952,7 @@ static int do_route(int32_t from, int32_t to, int64_t start, int64_t maxtr) {
+             int64_t ga = INF, gw = INF;
+             for (size_t q = gl[h]; q < gl[h + 1]; q++) {
+                 size_t e = hl[q];
+-                int64_t a = tt_dep(f_per[e], f_ofs[e], ready) + f_w[e];
++                int64_t a = fdep(e, ready) + f_w[e];
+                 if (a < ga || (a == ga && f_w[e] < gw)) {
+                     ga = a;
+                     gw = f_w[e];
+@@ -1941,7 +2192,7 @@ static int do_alternatives(int32_t from, int32_t to, int64_t start, int64_t maxt
+                 size_t q = ord[g];
+                 int same = cx.depth > 0 && lab == cx.lab;
+                 int64_t ready = (cx.depth == 0 || same) ? cx.t : cx.t + pen[u];
+-                int64_t a = tt_dep(f_per[q], f_ofs[q], ready) + f_w[q];
++                int64_t a = fdep(q, ready) + f_w[q];
+                 if (a < ga || (a == ga && f_w[q] < gw)) {
+                     ga = a;
+                     gw = f_w[q];
+@@ -1986,7 +2237,7 @@ int main(int argc, char **argv) {
+         } else if (strcmp(argv[i], "--at") == 0) {
+             if (i + 1 >= argc) usage("--at needs a value");
+             i++;
+-            if (!parse_num(argv[i], strlen(argv[i]), 1000000000000LL, &at)) usage("invalid --at time");
++            if (!parse_time(argv[i], strlen(argv[i]), &at)) usage("invalid --at time");
+             if (++nat > 1) usage("--at given more than once");
+         } else if (strcmp(argv[i], "--max-transfers") == 0) {
+             if (i + 1 >= argc) usage("--max-transfers needs a value");
+@@ -2062,7 +2313,7 @@ int main(int argc, char **argv) {
+                 a = find_stop(toks[0].s, toks[0].len);
+                 b = find_stop(toks[1].s, toks[1].len);
+                 ok = a >= 0 && b >= 0 &&
+-                     (nt == 2 || parse_num(toks[2].s, toks[2].len, 1000000000000LL, &qt));
++                     (nt == 2 || parse_time(toks[2].s, toks[2].len, &qt));
+             }
+             if (!ok) {
+                 fprintf(stderr, "error: queries line %ld: %s\n", it.lineno,
+diff --git a/tests/fuzz_consist_win.py b/tests/fuzz_consist_win.py
+new file mode 100644
+index 0000000..3f8574b
+--- /dev/null
++++ b/tests/fuzz_consist_win.py
+@@ -0,0 +1,147 @@
++"""Consistency on medium networks: route vs batch vs reach, and the printed
++route re-simulated (minutes, transfers, waiting)."""
++import random, subprocess, os, tempfile, sys
++B = os.path.abspath('build/transit')
++
++
++def dep(per, ofs, r):
++    if per == 0:
++        return r
++    if r <= ofs:
++        return ofs
++    return ofs + (r - ofs + per - 1) // per * per
++
++
++WIN = {}
++LWIN = {}
++
++
++def depw(u, v, lab, per, ofs, r):
++    ws = WIN.get((u, v), []) + (LWIN.get(lab, []) if lab else [])
++    d = dep(per, ofs, r)
++    while True:
++        for a, z in ws:
++            if a <= d < z:
++                d = dep(per, ofs, z)
++                break
++        else:
++            return d
++
++
++def main():
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 200
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(10**9)
++    random.seed(seed)
++    d = tempfile.mkdtemp()
++    for it in range(iters):
++        n = random.randint(5, 60)
++        ids = ['s%d' % i for i in range(n)]
++        P = random.choice([0, 1, 3, 10])
++        lines = ['stop %s' % i for i in ids] + ['transfer %d' % P]
++        pen = {}
++        for x in range(n):
++            if random.random() < 0.2:
++                pen[x] = random.choice([0, 1, 2, 20])
++                lines.append('interchange %s %d' % (ids[x], pen[x]))
++        usett = random.random() < 0.6
++        nl = random.randint(1, 6)
++        edges = []
++        for _ in range(random.randint(n, 4 * n)):
++            u, v = random.sample(range(n), 2)
++            w = random.randint(1, 9)
++            lab = random.choice([''] + ['L%d' % i for i in range(nl)])
++            per = ofs = 0
++            tts = ''
++            if usett and random.random() < 0.6:
++                per = random.randint(1, 15); ofs = random.randint(0, 20)
++                tts = ' @%d+%d' % (per, ofs)
++            lines.append('link %s %s %d%s%s' % (ids[u], ids[v], w, (' ' + lab) if lab else '', tts))
++            edges.append((u, v, w, lab, per, ofs))
++        WIN.clear(); LWIN.clear()
++        for _ in range(random.randint(0, n)):
++            u, v = random.sample(range(n), 2)
++            a = random.randint(0, 40); z = a + random.randint(1, 20)
++            WIN.setdefault((u, v), []).append((a, z))
++            lines.append('close s%d s%d from %d to %d' % (u, v, a, z))
++        for i in range(nl):
++            if random.random() < 0.4 and any(e[3] == 'L%d' % i for e in edges):
++                a = random.randint(0, 40); z = a + random.randint(1, 20)
++                LWIN.setdefault('L%d' % i, []).append((a, z))
++                lines.append('suspend L%d from %d to %d' % (i, a, z))
++        hasw = any(e[4] for e in edges) or bool(WIN) or bool(LWIN)
++        open(d + '/n', 'w').write('\n'.join(lines) + '\n')
++        start = random.choice([0, 5, 17])
++        mt = random.choice([None, None, 0, 1, 2, 4])
++        mtargs = [] if mt is None else ['--max-transfers', str(mt)]
++        av = [x for x in range(n) if random.random() < 0.05]
++        avargs = sum([['--avoid', ids[x]] for x in av], [])
++        qs = [(random.randrange(n), random.randrange(n)) for _ in range(6)]
++        open(d + '/q', 'w').write(''.join('%s %s\n' % (ids[a], ids[b]) for a, b in qs))
++        pb = subprocess.run([B, 'batch', d + '/n', d + '/q', '--at', str(start)] + mtargs + avargs,
++                            capture_output=True, text=True)
++        blines = pb.stdout.splitlines()
++        assert len(blines) == len(qs), (seed, it, pb.stdout, pb.stderr)
++        for (a, b), bl in zip(qs, blines):
++            pr = subprocess.run([B, 'route', d + '/n', ids[a], ids[b], '--at', str(start)] + mtargs + avargs,
++                                capture_output=True, text=True)
++            f = bl.split()
++            if f[2] == '-':
++                if pr.stdout != 'no route\n' or pr.returncode != 3:
++                    print('MISMATCH no route', seed, it, ids[a], ids[b], pr.stdout); return 1
++                continue
++            out = pr.stdout.splitlines()
++            seq = out[0][len('route: '):].split(' -> ')
++            m = int(out[1].split()[1]); k = int(out[2].split()[1])
++            i = 3
++            wt = None
++            if hasw:
++                wt = int(out[3].split()[1]); i = 4
++            trp = 0
++            labs = []
++            if i < len(out):
++                trp = int(out[i].split()[1])
++                for seg in out[i + 1:]:
++                    h, st = seg.split(': ')
++                    lab = '' if h == 'walk' else h.split()[1]
++                    labs += [lab] * (len(st.split(' -> ')) - 1)
++            else:
++                labs = [''] * k
++            if [int(f[2]), int(f[3]), int(f[4])] != [m, k, trp]:
++                print('MISMATCH batch/route', seed, it, bl, pr.stdout); return 1
++            if mt is not None and trp > mt:
++                print('MISMATCH limit', seed, it, pr.stdout); return 1
++            # simulate
++            t = start; sw = 0; sp = 0; tr = 0
++            idx = {s: j for j, s in enumerate(ids)}
++            for j in range(k):
++                u, v = idx[seq[j]], idx[seq[j + 1]]
++                if j > 0 and av and u in av and u != a:
++                    print('MISMATCH avoid', seed, it, pr.stdout); return 1
++                r = t
++                if j > 0 and labs[j] != labs[j - 1]:
++                    r += pen.get(u, P); sp += pen.get(u, P); tr += 1
++                c = [(depw(x, y, lab, per, ofs, r) + w, w) for (x, y, w, lab, per, ofs) in edges
++                     if x == u and y == v and lab == labs[j]]
++                if not c:
++                    print('MISMATCH bad link', seed, it, pr.stdout); return 1
++                aa, ww = min(c)
++                t = aa; sw += ww
++            if t - start != m or tr != trp or (hasw and wt != m - sw - sp):
++                print('MISMATCH simulate', seed, it, pr.stdout, t - start, tr); return 1
++        # reach agrees with batch minutes
++        src = random.randrange(n)
++        prr = subprocess.run([B, 'reach', d + '/n', ids[src], '99999999', '--at', str(start)] + mtargs,
++                             capture_output=True, text=True)
++        rm = {l.split()[1]: int(l.split()[0]) for l in prr.stdout.splitlines()}
++        open(d + '/q2', 'w').write(''.join('%s %s\n' % (ids[src], x) for x in ids))
++        pb2 = subprocess.run([B, 'batch', d + '/n', d + '/q2', '--at', str(start)] + mtargs,
++                             capture_output=True, text=True)
++        for l in pb2.stdout.splitlines():
++            f = l.split()
++            if (f[2] == '-') != (f[1] not in rm) or (f[2] != '-' and int(f[2]) != rm[f[1]]):
++                print('MISMATCH reach/batch', seed, it, l, rm.get(f[1])); return 1
++    print('ok')
++    return 0
++
++
++sys.exit(main())
+diff --git a/tests/fuzz_win.py b/tests/fuzz_win.py
+new file mode 100644
+index 0000000..b010cfc
+--- /dev/null
++++ b/tests/fuzz_win.py
+@@ -0,0 +1,198 @@
++"""Randomized check of transfers-first rules (interchange, --max-transfers) against a brute force over walks."""
++import random, subprocess, os, tempfile, sys
++B = os.path.abspath('build/transit')
++MAXL = 7
++
++
++def dep(per, ofs, r):
++    if per == 0 or r <= ofs:
++        return r if per == 0 else ofs
++    return ofs + (r - ofs + per - 1) // per * per
++
++
++WIN = {}  # (u, v) -> windows; LWIN: line -> windows
++LWIN = {}
++
++
++def depw(u, v, lab, per, ofs, r):
++    ws = WIN.get((u, v), []) + (LWIN.get(lab, []) if lab else [])
++    d = dep(per, ofs, r)
++    while True:
++        for a, z in ws:
++            if a <= d < z:
++                d = dep(per, ofs, z)
++                break
++        else:
++            return d
++
++
++def clock(t):
++    return '%d:%02d' % (t // 60, t % 60) if random.random() < 0.5 else str(t)
++
++
++def walks(edges, s, start, avoid, pen, P):
++    """All walks from s (up to MAXL links): key tuple for the tie-break."""
++    adj = {}
++    for e in edges:
++        adj.setdefault(e[0], []).append(e)
++    out = []
++
++    def dfs(u, t, seq, labs, extra, sumw):
++        out.append((t - start, len(labs), list(seq), list(labs), list(extra), sumw))
++        if len(labs) == MAXL:
++            return
++        if len(seq) > 1 and u in avoid:
++            return
++        for (_, v, w, lab, per, ofs) in adj.get(u, []):
++            r = t + (pen.get(u, P) if labs and labs[-1] != lab else 0)
++            a = depw(u, v, lab, per, ofs, r) + w
++            seq.append(v); labs.append(lab); extra += [a, w]
++            dfs(v, a, seq, labs, extra, sumw + w + (pen.get(u, P) if len(labs) > 1 and labs[-2] != lab else 0))
++            seq.pop(); labs.pop(); del extra[-2:]
++    dfs(s, start, [s], [], [], 0)
++    return out
++
++
++def ntr(lb):
++    return sum(1 for i in range(1, len(lb)) if lb[i] != lb[i - 1])
++
++
++def main():
++    d = tempfile.mkdtemp()
++    pool = ['A', 'B', 'a', 'b', 'AB', 'S10', 'S9', 'x_', 'Z']
++    lpool = ['L10', 'L9', 'blue', 'red', 'A']
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 1000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(10**9)
++    random.seed(seed)
++    for it in range(iters):
++        n = random.randint(2, 5)
++        ids = random.sample(pool, n)
++        lines = ['stop %s' % i for i in ids]
++        P = random.choice([0, 0, 1, 2, 4, 7])
++        if P or random.random() < 0.3:
++            lines.append('transfer %d' % P)
++        pen = {}
++        for x in range(n):
++            if random.random() < 0.3:
++                pen[x] = random.choice([0, 1, 2, 5, 9])
++                lines.append('interchange %s %d' % (ids[x], pen[x]))
++        usett = random.random() < 0.6
++        mt = random.choice([None, None, 0, 1, 2])
++        edges = []; closes = []
++        WIN.clear(); LWIN.clear()
++        anytt = False
++        for _ in range(random.randint(0, 10)):
++            if n < 2: break
++            u, v = random.sample(range(n), 2)
++            w = random.choice([1, 1, 2, 3, 5, 8])
++            lab = random.choice(['', '', ''] + lpool[:random.randint(1, 5)])
++            per = ofs = 0
++            tts = ''
++            if usett and random.random() < 0.6:
++                per = random.choice([1, 2, 3, 5, 10, 20])
++                ofs = random.choice([0, 0, 1, 2, 4, 7, 15, 30])
++                tts = ' @%d' % per if ofs == 0 and random.random() < 0.5 else ' @%d+%d' % (per, ofs)
++            k = random.random()
++            sfx = ((' ' + lab) if lab else '') + tts
++            if k < 0.9 and per:
++                anytt = True
++            if k < 0.6:
++                lines.append('link %s %s %d%s' % (ids[u], ids[v], w, sfx)); edges.append((u, v, w, lab, per, ofs))
++            elif k < 0.9:
++                lines.append('both %s %s %d%s' % (ids[u], ids[v], w, sfx))
++                edges += [(u, v, w, lab, per, ofs), (v, u, w, lab, per, ofs)]
++            else:
++                lines.append('close %s %s' % (ids[u], ids[v])); closes.append((u, v))
++        for _ in range(random.randint(0, 4)):
++            u, v = random.sample(range(n), 2)
++            a = random.choice([0, 1, 3, 5, 10, 60, 61])
++            z = a + random.choice([1, 2, 5, 10, 30])
++            WIN.setdefault((u, v), []).append((a, z))
++            lines.append('close %s %s from %s to %s' % (ids[u], ids[v], clock(a), clock(z)))
++        usedl = sorted({e[3] for e in edges if e[3]})
++        for _ in range(random.randint(0, 2)):
++            if not usedl: break
++            l = random.choice(usedl)
++            a = random.choice([0, 1, 3, 5, 10, 60])
++            z = a + random.choice([1, 2, 5, 10, 30])
++            LWIN.setdefault(l, []).append((a, z))
++            lines.append('suspend %s from %s to %s' % (l, clock(a), clock(z)))
++        if not anytt and usett:
++            lines.append('link %s %s 1 @1' % (ids[0], ids[-1]) if n >= 2 else 'stop zz')
++            if n >= 2:
++                edges.append((0, n - 1, 1, '', 1, 0))
++        random.shuffle(lines)
++        hasw = anytt or not usett and False
++        hasw = any(l.split()[0] in ('link', 'both') and '@' in l or len(l.split()) >= 6 and l.split()[0] in ('close', 'suspend') for l in lines)
++        edges = [e for e in edges if (e[0], e[1]) not in closes]
++        open(d + '/n', 'w').write('\n'.join(lines))
++        s = random.randrange(n); t = random.randrange(n)
++        av = [x for x in range(n) if random.random() < 0.2]
++        start = random.choice([0, 0, 1, 3, 6, 13, 40])
++        args = [B, 'route', d + '/n', ids[s], ids[t]]
++        if start or random.random() < 0.3:
++            args += ['--at', clock(start)]
++        mtargs = [] if mt is None else ['--max-transfers', str(mt)]
++        args += mtargs
++        for a in av:
++            args += ['--avoid', ids[a]]
++        p = subprocess.run(args, capture_output=True, text=True)
++        bad = set(av) - {s, t}
++        W = walks(edges, s, start, bad, pen, P)
++        cands = [(m, l, [ids[x] for x in sq], lb, ex, sw) for m, l, sq, lb, ex, sw in W
++                 if sq[-1] == t and all(x not in bad for x in sq[1:-1]) and (mt is None or ntr(lb) <= mt)]
++        if not cands:
++            exp = 'no route\n'
++        else:
++            # walking ('') sorts before every line name
++            m, l, sq, lb, ex, sw = min(cands, key=lambda c: (c[0], ntr(c[3]), c[1], c[2], c[3], c[4]))
++            tr = ntr(lb)
++            exp = 'route: %s\nminutes: %d\nlinks: %d\n' % (' -> '.join(sq), m, l)
++            if hasw: exp += 'waiting: %d\n' % (m - sw)
++            if any(lb):
++                exp += 'transfers: %d\n' % tr
++                a = 0
++                while a < len(lb):
++                    b = a
++                    while b + 1 < len(lb) and lb[b + 1] == lb[a]: b += 1
++                    exp += ('ride %s: ' % lb[a] if lb[a] else 'walk: ') + ' -> '.join(sq[a:b + 2]) + '\n'
++                    a = b + 1
++        if s == t:
++            exp = 'route: %s\nminutes: 0\nlinks: 0\n' % ids[s] + ('waiting: 0\n' if hasw else '')
++        if p.stdout != exp:
++            print('ROUTE MISMATCH seed', seed, lines, args, repr(p.stdout), repr(exp)); return 1
++        # reach
++        W2 = walks(edges, s, start, set(), pen, P)
++        best = {}
++        for m, l, sq, lb, ex, sw in W2:
++            if mt is not None and ntr(lb) > mt: continue
++            if sq[-1] not in best or m < best[sq[-1]]: best[sq[-1]] = m
++        budget = random.choice([0, 1, 3, 6, 15, 10**13])
++        rows = sorted((m, ids[x]) for x, m in best.items() if m <= budget)
++        exp = ''.join('%d %s\n' % r for r in rows)
++        p = subprocess.run([B, 'reach', d + '/n', ids[s], str(budget), '--at', str(start)] + mtargs, capture_output=True, text=True)
++        if p.stdout != exp:
++            print('REACH MISMATCH seed', seed, lines, ids[s], budget, start, repr(p.stdout), repr(exp)); return 1
++        # batch
++        qs = [(random.randrange(n), random.randrange(n), random.choice([None, 0, 2, 5, 11])) for _ in range(5)]
++        open(d + '/q', 'w').write(''.join('%s %s%s\n' % (ids[a], ids[b], '' if tq is None else ' %d' % tq) for a, b, tq in qs))
++        args = [B, 'batch', d + '/n', d + '/q', '--at', str(start)] + mtargs
++        for a in av: args += ['--avoid', ids[a]]
++        p = subprocess.run(args, capture_output=True, text=True)
++        exp = ''
++        for a, b, tq in qs:
++            st = start if tq is None else tq
++            bad = set(av) - {a, b}
++            Wq = walks(edges, a, st, bad, pen, P)
++            c = [(m, ntr(lb), l) for m, l, sq, lb, ex, sw in Wq if sq[-1] == b and all(x not in bad for x in sq[1:-1]) and (mt is None or ntr(lb) <= mt)]
++            if a == b: c = [(0, 0, 0)]
++            if c:
++                mm, tt, ll = min(c)
++            exp += '%s %s %s\n' % (ids[a], ids[b], ('%d %d %d' % (mm, ll, tt)) if c else '-')
++        if p.stdout != exp:
++            print('BATCH MISMATCH seed', seed, lines, args, repr(p.stdout), repr(exp)); return 1
++    print('ok')
++    return 0
++
++
++sys.exit(main())
+diff --git a/tests/manual_win.sh b/tests/manual_win.sh
+new file mode 100644
+index 0000000..ff94198
+--- /dev/null
++++ b/tests/manual_win.sh
+@@ -0,0 +1,29 @@
++#!/bin/bash
++# Manual edge cases for closure windows, suspensions and clock times.
++T=$(cd "$(dirname "$0")/.." && pwd)/build/transit
++D=$(mktemp -d)
++cd "$D" || exit 1
++r() { echo "\$ $*"; "$T" "$@"; echo "rc=$?"; }
++printf 'stop A\nstop B\nlink A B 5 red @10+0:07\nsuspend red from 0:00 to 0:20\nclose A B from 25 to 1:00\n' > n1
++r route n1 A B
++r route n1 A B --at 7:60
++r route n1 A B --at 1:5
++r route n1 A B --at 0:59
++r route n1 A B --at :59
++printf 'stop A\nstop B\nsuspend red from 1 to 2\nlink A B x\nlink A B 5 red\n' > n2
++r route n2 A B
++printf 'stop A\nstop B\nsuspend red from 1 to 2\nlink A C 5 red\n' > n3
++r route n3 A B
++printf 'stop A\nstop B\nclose A B from 1 to 2 x\n' > n4
++r route n4 A B
++printf 'stop A\nstop B\nclose A B frm 1 to 2\n' > n4
++r route n4 A B
++printf 'stop A\nstop B\nlink A B 3\nsuspend red from 5 to 5\n' > n5
++r route n5 A B
++printf 'stop A\nstop B\nlink A B 3\nclose A B from 0 to 16666666666:40\n' > n6
++r route n6 A B
++printf 'A B 1:00\nA B 16666666666:40\nA B 16666666666:41\n' > q
++r batch n1 q
++printf 'stop A\nstop B\nlink A B 3 walk\nsuspend walk from 0 to 10\nlink A B 20\n' > n7
++r route n7 A B
++r reach n7 A 100
+diff --git a/tests/perf_win.sh b/tests/perf_win.sh
+new file mode 100644
+index 0000000..5d08d76
+--- /dev/null
++++ b/tests/perf_win.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# Timing on a large network with many closure windows and suspensions.
++B=$(cd "$(dirname "$0")/.." && pwd)/build/transit
++D=${TMPDIR:-/tmp}/pw
++mkdir -p "$D"
++N=${1:-300000}
++python3 -c "
++import random
++random.seed(5)
++n=$N
++print('transfer 3')
++print('\n'.join('stop s%d'%i for i in range(n)))
++L=['L%d'%i for i in range(50)]
++E=[]
++for i in range(3*n):
++    u=i%n; v=(u+1+random.randrange(50))%n
++    lab=random.choice(L+['','',''])
++    tt=' @%d+%d'%(random.randint(1,30),random.randint(0,60)) if random.random()<0.7 else ''
++    print('link s%d s%d %d %s%s'%(u,v,random.randint(1,20),lab,tt)); E.append((u,v))
++for i in range(200000):
++    u,v=random.choice(E); a=random.randint(0,5000)
++    print('close s%d s%d from %d to %d'%(u,v,a,a+random.randint(1,100)))
++for l in L:
++    for k in range(100):
++        a=random.randint(0,20000); print('suspend %s from %d to %d'%(l,a,a+random.randint(1,300)))
++" > "$D/big.txt"
++printf 's0 s1\ns5 s9 100\ns0 s77\ns0 s%d\n' $((N-1)) > "$D/bq"
++time "$B" route "$D/big.txt" s0 s$((N/2)) | head -5
++time "$B" reach "$D/big.txt" s0 9223372036854775807 | wc -l
++time "$B" batch "$D/big.txt" "$D/bq"

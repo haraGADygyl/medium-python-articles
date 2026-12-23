@@ -1,0 +1,1743 @@
+ build/main.o                              | Bin 0 -> 27416 bytes
+ build/tally                               | Bin 0 -> 26392 bytes
+ src/main.s                                | 579 ++++++++++++++++++++++++++++--
+ tests/__pycache__/fuzz.cpython-312.pyc    | Bin 0 -> 41370 bytes
+ tests/__pycache__/harness.cpython-312.pyc | Bin 0 -> 3879 bytes
+ tests/__pycache__/ref.cpython-312.pyc     | Bin 0 -> 28209 bytes
+ tests/fuzz_include.py                     | 154 ++++++++
+ tests/harness.py                          |  14 +-
+ tests/include_cases.py                    | 279 ++++++++++++++
+ tests/include_fs.py                       | 159 ++++++++
+ tests/ref.py                              | 144 +++++++-
+ tests/run_all.sh                          |   6 +-
+ 12 files changed, 1280 insertions(+), 55 deletions(-)
+
+diff --git a/build/main.o b/build/main.o
+new file mode 100644
+index 0000000..5bfa051
+Binary files /dev/null and b/build/main.o differ
+diff --git a/build/tally b/build/tally
+new file mode 100755
+index 0000000..eaea1d3
+Binary files /dev/null and b/build/tally differ
+diff --git a/src/main.s b/src/main.s
+index 3e2451d..933f361 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -2,14 +2,17 @@
+ #
+ # Layout of this file:
+ #   _start            command line, then read -> validate -> report
+-#   read_file/alloc   brk based memory (the file is read whole, then a bump heap)
++#   open_main/slurp/alloc   brk based memory: a bump heap that also holds every
++#                     file, each read whole
+ #   setup_filters     the --where filters and the meta KEY, as interned keys
+ #   validate          line splitter and classifier
+ #   do_directive, do_header, do_posting, parse_number, finalize_txn
++#   do_include, normalize   include files: validate is switched to each one, and
++#                     back at its end (frames on the heap, no recursion)
+ #   do_meta, close_posting   metadata lines, and the filters applied to a posting
+ #   acct_get/bal_get  account hash table and per-account balance lists
+ #   intern            hash table of byte strings (metadata keys, meta values)
+-#   report_*          the four reports
++#   report_*          the five reports
+ #
+ # Metadata is never stored per posting. Every distinct KEY is interned once, and
+ # its node remembers the VALUE it last had on a transaction and on a posting,
+@@ -20,6 +23,15 @@
+ #
+ # Sums made by the reports are 128 bits wide: the range checks of validation
+ # bound whole balances, not the sum of the postings a filter happens to select.
++#
++# Include files: every distinct file on disk (st_dev, st_ino) has one node, with
++# its bytes, which stay in memory because account names, descriptions and
++# metadata values are pointers into them; a file included again is walked again
++# from that copy. Two paths go with each reading: the one it was opened by
++# (directory of the including file + PATH, relative to the working directory)
++# and the one it is shown by (the same from the directory of FILE, normalized).
++# A path that cannot be opened as written is tried once more normalized, so
++# that "sub/../a" names "a" whether or not "sub" exists.
+ #   out_*             buffered standard output, number formatting
+ #   err_*/die_line    error exits
+ #
+@@ -30,6 +42,7 @@
+     .set NBUCKET, 16384
+     .set NHASH, 65536               # buckets of an intern table
+     .set OUTSZ, 65536
++    .set NFILE, 4096                # buckets of the table of files
+ 
+     # account node
+     .set A_NEXT, 0                  # hash chain
+@@ -96,6 +109,27 @@
+     .set W_VAL, 24
+     .set W_VLEN, 32
+     .set W_SIZE, 40
++    # file: one per distinct file on disk, in the order they were first read
++    .set FL_NEXT, 0
++    .set FL_DEV, 8                  # st_dev and st_ino: what "the same file" means
++    .set FL_INO, 16
++    .set FL_PATH, 24                # the path it is shown by (the first it was read under)
++    .set FL_PLEN, 32
++    .set FL_TXNS, 40                # transactions read from it
++    .set FL_ACTIVE, 48              # nonzero while it is being read
++    .set FL_BUF, 56                 # its bytes: read once, walked at every include
++    .set FL_LEN, 64
++    .set FL_HNEXT, 72               # hash chain, by st_dev and st_ino
++    .set FL_SIZE, 80
++    # include frame: where the walk goes on when an included file ends
++    .set IF_NEXT, 0                 # the frame below it, or the next free one
++    .set IF_POS, 8                  # next unread byte of the including file
++    .set IF_END, 16                 # its end
++    .set IF_LINE, 24                # line_no, cur_file, cur_apath, cur_dpath there
++    .set IF_FILE, 32
++    .set IF_APATH, 40
++    .set IF_DPATH, 48
++    .set IF_SIZE, 56
+     # do_posting stack frame
+     .set F_WORDS, 0                 # 8 words (pointer, length)
+     .set F_K, 128                   # decimals of the amount, then the cost exponent
+@@ -176,13 +210,15 @@ s_check:    .asciz "check"
+ s_balance:  .asciz "balance"
+ s_register: .asciz "register"
+ s_meta:     .asciz "meta"
++s_files:    .asciz "files"
+ s_depth:    .asciz "--depth"
+ s_where:    .asciz "--where"
+ s_usage:
+     .ascii "usage: tally check FILE"
+     .ascii " | tally balance FILE [--depth N] [--where FILTER]... [ACCOUNT]"
+     .ascii " | tally register FILE ACCOUNT [--where FILTER]..."
+-    .ascii " | tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n"
++    .ascii " | tally meta FILE KEY [--where FILTER]... [ACCOUNT]"
++    .ascii " | tally files FILE\n"
+     .set s_usage_len, . - s_usage
+ s_cannot:
+     .ascii "error: cannot read "
+@@ -190,9 +226,12 @@ s_cannot:
+ s_oom:
+     .ascii "error: out of memory\n"
+     .set s_oom_len, . - s_oom
+-s_errline:
+-    .ascii "error: line "
+-    .set s_errline_len, . - s_errline
++s_error:
++    .ascii "error: "
++    .set s_error_len, . - s_error
++s_line:
++    .ascii "line "
++    .set s_line_len, . - s_line
+ mdays:
+     .byte 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+     .balign 8
+@@ -215,7 +254,7 @@ pow10:
+ 
+     .bss
+     .balign 8
+-cmd:            .quad 0             # 0 check, 1 balance, 2 register, 3 meta
++cmd:            .quad 0             # 0 check, 1 balance, 2 register, 3 meta, 4 files
+ arg_c:          .quad 0
+ arg_v:          .quad 0
+ arg_key:        .quad 0             # KEY of the meta command
+@@ -233,8 +272,14 @@ arg_acct:       .quad 0
+ arg_acct_len:   .quad 0
+ arg_has_acct:   .quad 0
+ arg_depth:      .quad 0             # 0 = no --depth
+-file_buf:       .quad 0
+-file_len:       .quad 0
++main_file:      .quad 0             # the file node of FILE
++file_head:      .quad 0             # every file read, in the order of the first read
++file_tail:      .quad 0
++cur_file:       .quad 0             # the file being walked
++cur_apath:      .quad 0             # the path it was opened by, zero terminated
++cur_dpath:      .quad 0             # the path this reading of it is shown by, likewise
++inc_stack:      .quad 0             # include frames, innermost first
++inc_free:       .quad 0             # frames to use again
+ heap_cur:       .quad 0
+ heap_end:       .quad 0
+ line_no:        .quad 0
+@@ -263,6 +308,7 @@ rep_total_hi:   .skip NCUR * 8
+ kbuckets:       .skip NHASH * 8     # metadata keys
+ vbuckets:       .skip NHASH * 8     # values counted by meta
+ buckets:        .skip NBUCKET * 8
++fbuckets:       .skip NFILE * 8     # files, by st_dev and st_ino
+ txn_curs:       .skip NCUR * 4      # currencies touched by the open transaction
+ rep_list:       .skip NCUR * 4      # currencies seen by the register, sorted
+ cur_info:       .skip NCUR          # 0x80 used, 0x40 declared, low bits decimals
+@@ -286,6 +332,10 @@ _start:
+     lea s_check(%rip), %rsi
+     call streq
+     je .Lcmd_check
++    mov 8(%r13), %rdi
++    lea s_files(%rip), %rsi
++    call streq
++    je .Lcmd_files
+     mov $1, %ebx
+     mov 8(%r13), %rdi
+     lea s_balance(%rip), %rsi
+@@ -309,6 +359,12 @@ _start:
+     movq $0, cmd(%rip)
+     jmp .Lhave_args
+ 
++.Lcmd_files:
++    cmp $3, %r12
++    jne usage
++    movq $4, cmd(%rip)
++    jmp .Lhave_args
++
+ # balance, register and meta: after FILE, options and plain arguments in any order
+ .Lcmd_opts:
+     mov %rbx, cmd(%rip)
+@@ -407,8 +463,11 @@ _start:
+ .Lhave_args:
+     mov 16(%r13), %rax
+     mov %rax, arg_file(%rip)
+-    call read_file
++    call open_main
+     call setup_filters
++    mov main_file(%rip), %rax
++    mov FL_BUF(%rax), %rdi
++    mov FL_LEN(%rax), %rsi
+     call validate
+     mov cmd(%rip), %rax
+     cmp $1, %rax
+@@ -417,6 +476,8 @@ _start:
+     je 2f
+     cmp $3, %rax
+     je 4f
++    cmp $4, %rax
++    je 5f
+     call report_check
+     jmp 3f
+ 1:  call report_balance
+@@ -424,6 +485,8 @@ _start:
+ 2:  call report_register
+     jmp 3f
+ 4:  call report_meta
++    jmp 3f
++5:  call report_files
+ 3:  call out_flush
+     xor %edi, %edi
+     mov $60, %eax
+@@ -554,12 +617,16 @@ parse_filter:
+ 
+ # ---------------------------------------------------------------- memory
+ 
+-# read_file: reads arg_file whole into memory at the program break
+-read_file:
++# open_main: starts the heap at the program break, reads FILE into it and makes
++# its file node, the first of the list
++open_main:
+     push %rbx
+-    push %r12
+-    push %r13
+-    push %r14
++    sub $144, %rsp                  # struct stat
++    mov $12, %eax                   # brk(0)
++    xor %edi, %edi
++    syscall
++    mov %rax, heap_cur(%rip)
++    mov %rax, heap_end(%rip)
+     mov $2, %eax                    # open
+     mov arg_file(%rip), %rdi
+     xor %esi, %esi
+@@ -568,15 +635,92 @@ read_file:
+     test %rax, %rax
+     js cannot_read
+     mov %rax, %rbx
+-    mov $12, %eax                   # brk(0)
+-    xor %edi, %edi
++    mov $5, %eax                    # fstat
++    mov %rbx, %rdi
++    mov %rsp, %rsi
+     syscall
+-    mov %rax, %r12                  # buffer
+-    mov %rax, %r14                  # end of heap
++    test %rax, %rax
++    js cannot_read
++    mov %rbx, %rdi
++    call slurp
++    jc cannot_read
++    mov %rax, %r8
++    mov %rdx, %r9
++    mov $FL_SIZE, %edi
++    call alloc
++    mov %r8, FL_BUF(%rax)
++    mov %r9, FL_LEN(%rax)
++    mov (%rsp), %rcx                # st_dev
++    mov %rcx, FL_DEV(%rax)
++    mov 8(%rsp), %rcx               # st_ino
++    mov %rcx, FL_INO(%rax)
++    movq $1, FL_ACTIVE(%rax)        # FILE is being read from now on
++    mov %rax, %r8
++    mov arg_file(%rip), %rbx
++    mov %rbx, cur_apath(%rip)
++    mov %rbx, %rdi
++    call dir_len
++    add %rax, %rbx                  # FILE is shown by its bare name: the paths
++    mov %rbx, %rdi                  # shown are relative to its directory
++    call strlen
++    mov %rbx, FL_PATH(%r8)
++    mov %rax, FL_PLEN(%r8)
++    mov %rbx, cur_dpath(%rip)
++    mov %r8, %r10
++    mov FL_INO(%r10), %r9
++    mov FL_DEV(%r10), %r8
++    call file_bucket
++    mov %r10, (%rax)
++    mov %r10, %r8
++    mov %r8, main_file(%rip)
++    mov %r8, file_head(%rip)
++    mov %r8, file_tail(%rip)
++    mov %r8, cur_file(%rip)
++    add $144, %rsp
++    pop %rbx
++    ret
++
++# file_bucket: r8 = st_dev, r9 = st_ino -> rax = their bucket in fbuckets.
++# Uses rcx.
++file_bucket:
++    imul $31, %r8, %rax
++    add %r9, %rax
++    mov %rax, %rcx
++    shr $12, %rcx
++    xor %rcx, %rax
++    and $(NFILE-1), %eax
++    lea fbuckets(%rip), %rcx
++    lea (%rcx,%rax,8), %rax
++    ret
++
++# dir_len: rdi = zero terminated path -> rax = length of its directory part, up
++# to and including the last '/', 0 when it has none. Uses rcx, rdx; keeps rdi.
++dir_len:
++    xor %eax, %eax
++    xor %ecx, %ecx
++1:  movzbl (%rdi,%rcx), %edx
++    test %edx, %edx
++    jz 2f
++    inc %rcx
++    cmp $'/', %edx
++    jne 1b
++    mov %rcx, %rax
++    jmp 1b
++2:  ret
++
++# slurp: rdi = open file -> reads it whole into the heap and closes it.
++# CF clear: rax = its bytes, rdx = their number. CF set: it cannot be read.
++# Clobbers rcx, rsi, rdi, r11.
++slurp:
++    push %rbx
++    push %r12
++    push %r13
++    mov %rdi, %rbx
++    mov heap_cur(%rip), %r12        # buffer
+     xor %r13d, %r13d                # bytes read
+ .Lrf_loop:
+     lea (%r12,%r13), %rsi
+-    mov %r14, %rdx
++    mov heap_end(%rip), %rdx
+     sub %rsi, %rdx                  # room left
+     cmp $OUTSZ, %rdx
+     jae .Lrf_read
+@@ -584,12 +728,12 @@ read_file:
+     cmp $0x100000, %rdi
+     jae 1f
+     mov $0x100000, %edi
+-1:  add %r14, %rdi
++1:  add heap_end(%rip), %rdi
+     mov $12, %eax
+     syscall
+     cmp %rdi, %rax
+     jb out_of_memory
+-    mov %rax, %r14
++    mov %rax, heap_end(%rip)
+     jmp .Lrf_loop
+ .Lrf_read:
+     xor %eax, %eax                  # read
+@@ -603,18 +747,22 @@ read_file:
+ .Lrf_err:
+     cmp $-4, %rax                   # EINTR
+     je .Lrf_loop
+-    jmp cannot_read
++    mov $3, %eax                    # close
++    mov %rbx, %rdi
++    syscall
++    stc
++    jmp .Lrf_ret
+ .Lrf_done:
+     mov $3, %eax                    # close
+     mov %rbx, %rdi
+     syscall
+-    mov %r12, file_buf(%rip)
+-    mov %r13, file_len(%rip)
+     lea 7(%r12,%r13), %rax
+     and $-8, %rax
+     mov %rax, heap_cur(%rip)
+-    mov %r14, heap_end(%rip)
+-    pop %r14
++    mov %r12, %rax
++    mov %r13, %rdx
++    clc
++.Lrf_ret:
+     pop %r13
+     pop %r12
+     pop %rbx
+@@ -760,7 +908,9 @@ setup_filters:
+ 
+ # ---------------------------------------------------------------- validation
+ 
+-# validate: walks the file line by line; returns only when the file is valid
++# validate: rdi = the bytes of FILE, rsi = their number. Walks them line by
++# line, and every file they include (do_include switches r12, r13 to it, the
++# end of that file switches back); returns only when all of that is valid.
+ validate:
+     push %rbx
+     push %rbp
+@@ -768,9 +918,8 @@ validate:
+     push %r13
+     push %r14
+     push %r15
+-    mov file_buf(%rip), %r12        # r12 = next unread byte
+-    mov file_len(%rip), %r13
+-    add %r12, %r13                  # r13 = end of file
++    mov %rdi, %r12                  # r12 = next unread byte
++    lea (%rdi,%rsi), %r13           # r13 = end of file
+ .Lv_line:
+     cmp %r13, %r12
+     jae .Lv_eof
+@@ -821,7 +970,17 @@ validate:
+     jne .Lv_posting                 # the line starts with a space
+     mov %r15, %rcx
+     sub %r14, %rcx
+-    cmp $8, %rcx
++    cmp $7, %rcx
++    jb .Lv_header
++    cmpl $0x6c636e69, (%r14)        # "incl"
++    jne 1f
++    cmpl $0x6564756c, 3(%r14)       # "lude"
++    jne 1f
++    cmp $7, %rcx
++    je .Lv_include
++    cmpb $' ', 7(%r14)
++    je .Lv_include
++1:  cmp $8, %rcx
+     jb .Lv_header
+     movabs $0x79636e6572727563, %rdx    # "currency"
+     cmp %rdx, (%r14)
+@@ -836,6 +995,9 @@ validate:
+ .Lv_directive:
+     call do_directive
+     jmp .Lv_line
++.Lv_include:
++    call do_include
++    jmp .Lv_line
+ .Lv_posting:
+     mov %rax, %rbx
+     mov %rax, %rcx                  # rcx = end of the first word
+@@ -852,7 +1014,29 @@ validate:
+     call do_meta
+     jmp .Lv_line
+ .Lv_eof:
+-    call finalize_txn
++    call finalize_txn               # a transaction never spans two files
++    mov inc_stack(%rip), %rax
++    test %rax, %rax
++    jz .Lv_done
++    mov cur_file(%rip), %rcx        # an included file ends: back to the line
++    movq $0, FL_ACTIVE(%rcx)        # after its include directive
++    mov IF_NEXT(%rax), %rcx
++    mov %rcx, inc_stack(%rip)
++    mov inc_free(%rip), %rcx
++    mov %rcx, IF_NEXT(%rax)
++    mov %rax, inc_free(%rip)
++    mov IF_POS(%rax), %r12
++    mov IF_END(%rax), %r13
++    mov IF_LINE(%rax), %rcx
++    mov %rcx, line_no(%rip)
++    mov IF_FILE(%rax), %rcx
++    mov %rcx, cur_file(%rip)
++    mov IF_APATH(%rax), %rcx
++    mov %rcx, cur_apath(%rip)
++    mov IF_DPATH(%rax), %rcx
++    mov %rcx, cur_dpath(%rip)
++    jmp .Lv_line
++.Lv_done:
+     pop %r15
+     pop %r14
+     pop %r13
+@@ -922,6 +1106,266 @@ do_directive:
+     mov %cl, (%rdx,%rax)
+     ret
+ 
++# do_include: line [r14, r15) is "include ..." with trailing spaces removed.
++# Reads the named file, unless it was read before, and makes validate walk it:
++# returns with r12, r13 = its bytes, the place where the including file is left
++# being kept in a frame on inc_stack. The nesting uses no machine stack.
++do_include:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    call finalize_txn
++    lea 7(%r14), %rbx
++1:  cmp %r15, %rbx
++    jae err_incpath                 # no PATH
++    cmpb $' ', (%rbx)
++    jne 2f
++    inc %rbx
++    jmp 1b
++2:  mov %r15, %rbp
++    sub %rbx, %rbp                  # rbx, rbp = PATH and its length
++    mov %rbx, %rdi
++    mov %rbp, %rcx
++    xor %eax, %eax
++    repne scasb
++    je err_incread                  # no file name holds a zero byte
++    xor %r12d, %r12d                # the path to open: PATH, after the directory
++    cmpb $'/', (%rbx)               # of this file when it is relative
++    je 3f
++    mov cur_apath(%rip), %rdi
++    call dir_len
++    mov %rax, %r12
++3:  lea 1(%r12,%rbp), %rdi
++    call alloc
++    mov %rax, %r13                  # r13 = that path
++    mov %rax, %rdi
++    mov cur_apath(%rip), %rsi
++    mov %r12, %rcx
++    rep movsb
++    mov %rbx, %rsi
++    mov %rbp, %rcx
++    rep movsb
++    movb $0, (%rdi)
++    xor %r12d, %r12d                # the path to show: the same, from the path
++    cmpb $'/', (%rbx)               # this file is shown by, then normalized
++    je 4f
++    mov cur_dpath(%rip), %rdi
++    call dir_len
++    mov %rax, %r12
++4:  lea 2(%r12,%rbp), %rdi
++    call alloc
++    mov %rax, %rdi
++    mov cur_dpath(%rip), %rsi
++    mov %r12, %rcx
++    rep movsb
++    mov %rbx, %rsi
++    mov %rbp, %rcx
++    rep movsb
++    mov %rax, %rbx                  # rbx = the path shown
++    mov %rax, %rdi
++    lea (%r12,%rbp), %rsi
++    call normalize
++    mov %rax, %rbp                  # rbp = its length
++    mov $2, %eax                    # open
++    mov %r13, %rdi
++    xor %esi, %esi
++    xor %edx, %edx
++    syscall
++    test %rax, %rax
++    jns 7f
++    mov %r13, %rdi                  # nothing there: "sub/../a" also names "a"
++    call strlen                     # when there is no "sub", so try the path
++    mov %rax, %r12                  # normalized
++    lea 2(%rax), %rdi
++    call alloc
++    mov %rax, %rdi
++    mov %r13, %rsi
++    mov %r12, %rcx
++    rep movsb
++    mov %rax, %r13
++    mov %rax, %rdi
++    mov %r12, %rsi
++    call normalize
++    mov $2, %eax                    # open
++    mov %r13, %rdi
++    xor %esi, %esi
++    xor %edx, %edx
++    syscall
++    test %rax, %rax
++    js err_incread
++7:  mov %rax, %r12                  # r12 = the open file
++    sub $144, %rsp                  # struct stat
++    mov $5, %eax                    # fstat
++    mov %r12, %rdi
++    mov %rsp, %rsi
++    syscall
++    mov (%rsp), %r8                 # st_dev
++    mov 8(%rsp), %r9                # st_ino
++    add $144, %rsp
++    test %rax, %rax
++    js err_incread
++    call file_bucket                # the same file on disk as one read before?
++    mov (%rax), %rax
++5:  test %rax, %rax
++    jz .Ldi_new
++    cmp %r8, FL_DEV(%rax)
++    jne 6f
++    cmp %r9, FL_INO(%rax)
++    je .Ldi_known
++6:  mov FL_HNEXT(%rax), %rax
++    jmp 5b
++.Ldi_known:
++    cmpq $0, FL_ACTIVE(%rax)
++    jne err_cycle                   # it is being read
++    push %rax
++    mov $3, %eax                    # close: its bytes are in memory already
++    mov %r12, %rdi
++    syscall
++    pop %r12                        # r12 = its file node
++    jmp .Ldi_walk
++.Ldi_new:
++    push %r8
++    push %r9
++    mov %r12, %rdi
++    call slurp
++    jc err_incread
++    mov %rax, %r12
++    mov %rdx, %r10
++    mov $FL_SIZE, %edi
++    call alloc
++    pop %r9
++    pop %r8
++    mov %r8, FL_DEV(%rax)
++    mov %r9, FL_INO(%rax)
++    mov %r12, FL_BUF(%rax)
++    mov %r10, FL_LEN(%rax)
++    mov %rbx, FL_PATH(%rax)
++    mov %rbp, FL_PLEN(%rax)
++    mov file_tail(%rip), %rcx
++    mov %rax, FL_NEXT(%rcx)
++    mov %rax, file_tail(%rip)
++    mov %rax, %r12                  # r12 = its file node
++    call file_bucket
++    mov (%rax), %rcx
++    mov %rcx, FL_HNEXT(%r12)
++    mov %r12, (%rax)
++.Ldi_walk:
++    mov inc_free(%rip), %rax        # a frame for where this file is left
++    test %rax, %rax
++    jz 1f
++    mov IF_NEXT(%rax), %rcx
++    mov %rcx, inc_free(%rip)
++    jmp 2f
++1:  mov $IF_SIZE, %edi
++    call alloc
++2:  mov inc_stack(%rip), %rcx
++    mov %rcx, IF_NEXT(%rax)
++    mov %rax, inc_stack(%rip)
++    pop %rcx                        # validate's r13 and r12
++    mov %rcx, IF_END(%rax)
++    pop %rcx
++    mov %rcx, IF_POS(%rax)
++    mov line_no(%rip), %rcx
++    mov %rcx, IF_LINE(%rax)
++    mov cur_file(%rip), %rcx
++    mov %rcx, IF_FILE(%rax)
++    mov cur_apath(%rip), %rcx
++    mov %rcx, IF_APATH(%rax)
++    mov cur_dpath(%rip), %rcx
++    mov %rcx, IF_DPATH(%rax)
++    movq $0, line_no(%rip)          # each file numbers its own lines
++    mov %r12, cur_file(%rip)
++    mov %r13, cur_apath(%rip)
++    mov %rbx, cur_dpath(%rip)
++    movq $1, FL_ACTIVE(%r12)
++    mov FL_LEN(%r12), %r13
++    mov FL_BUF(%r12), %r12          # validate goes on with the included file
++    add %r12, %r13
++    pop %rbp
++    pop %rbx
++    ret
++
++# normalize: rdi = path, rsi = its length, with room for two more bytes.
++# Rewrites it in place without empty and "." segments and without any
++# "NAME/.." pair (".." segments that have no NAME before them stay, except
++# right after the root), and zero terminates it -> rax = the new length.
++# Clobbers rcx, rdx, rsi, rdi, r8-r11.
++normalize:
++    mov %rdi, %r8                   # r8 = start
++    lea (%rdi,%rsi), %r9            # r9 = end of the input
++    mov %rdi, %rsi                  # rsi = read position, rdi = write position
++    cmp %r9, %rsi
++    jae 1f
++    cmpb $'/', (%rsi)
++    jne 1f
++    inc %rdi                        # an absolute path keeps its first '/'
++1:  mov %rdi, %r10                  # r10 = where the segments start
++.Lnz_next:
++    cmp %r9, %rsi
++    jae .Lnz_end
++    cmpb $'/', (%rsi)
++    jne 2f
++    inc %rsi
++    jmp .Lnz_next
++2:  mov %rsi, %rdx                  # rdx = end of the segment
++3:  inc %rdx
++    cmp %r9, %rdx
++    jae 4f
++    cmpb $'/', (%rdx)
++    jne 3b
++4:  mov %rdx, %rcx
++    sub %rsi, %rcx                  # rcx = its length
++    cmpb $'.', (%rsi)
++    jne .Lnz_keep
++    cmp $1, %rcx
++    je .Lnz_skip                    # "."
++    cmp $2, %rcx
++    jne .Lnz_keep
++    cmpb $'.', 1(%rsi)
++    jne .Lnz_keep
++    cmp %r10, %rdi                  # "..": is there a segment to drop?
++    ja 5f
++    cmp %r8, %r10
++    ja .Lnz_skip                    # "/.." is "/"
++    jmp .Lnz_keep
++5:  mov %rdi, %rax                  # rax = start of the last segment written
++6:  cmp %r10, %rax
++    jbe 7f
++    cmpb $'/', -1(%rax)
++    je 7f
++    dec %rax
++    jmp 6b
++7:  mov %rdi, %r11
++    sub %rax, %r11
++    cmp $2, %r11
++    jne 8f
++    cmpw $0x2e2e, (%rax)
++    je .Lnz_keep                    # it is ".." itself: both stay
++8:  mov %rax, %rdi                  # drop NAME, and the '/' before it
++    cmp %r10, %rdi
++    jbe .Lnz_skip
++    dec %rdi
++.Lnz_skip:
++    mov %rdx, %rsi
++    jmp .Lnz_next
++.Lnz_keep:
++    cmp %r10, %rdi
++    jbe 9f
++    movb $'/', (%rdi)               # the write position is behind the read
++    inc %rdi                        # position here, so nothing unread is lost
++9:  rep movsb
++    jmp .Lnz_next
++.Lnz_end:
++    cmp %r8, %rdi
++    ja 1f
++    movb $'.', (%rdi)
++    inc %rdi
++1:  movb $0, (%rdi)
++    mov %rdi, %rax
++    sub %r8, %rax
++    ret
++
+ # do_header: line [r14, r15) starts a transaction
+ do_header:
+     call finalize_txn
+@@ -989,6 +1433,8 @@ do_header:
+     mov %rcx, T_DLEN(%rax)
+     mov %rax, cur_txn(%rip)
+     incq txn_count(%rip)
++    mov cur_file(%rip), %rcx
++    incq FL_TXNS(%rcx)
+     xor %eax, %eax
+     mov %rax, txn_first(%rip)
+     mov %rax, txn_last(%rip)
+@@ -2339,6 +2785,31 @@ report_meta:
+     pop %rbx
+     ret
+ 
++report_files:
++    push %rbx
++    mov file_head(%rip), %rbx
++1:  test %rbx, %rbx
++    jz 2f
++    mov FL_PATH(%rbx), %rsi
++    mov FL_PLEN(%rbx), %rdx
++    call out_mem
++    OUTLIT "  "
++    mov FL_TXNS(%rbx), %rax
++    sub $40, %rsp
++    mov %rsp, %rdi
++    call fmt_udec
++    mov %rsp, %rsi
++    mov %rdi, %rdx
++    sub %rsi, %rdx
++    call out_mem
++    add $40, %rsp
++    mov $10, %al
++    call out_byte
++    mov FL_NEXT(%rbx), %rbx
++    jmp 1b
++2:  pop %rbx
++    ret
++
+ # ---------------------------------------------------------------- output
+ 
+ # out_flush: writes the buffer. Clobbers rax, rcx, rdx, rsi, rdi, r11.
+@@ -2515,13 +2986,31 @@ out_amount:
+ 
+ # ---------------------------------------------------------------- errors
+ 
+-# die_line: rdi = message (zero terminated), rsi = line number; never returns
++# die_line: rdi = message (zero terminated), rsi = line number in the file
++# cur_file; never returns. An included file is named, by the path it is shown by.
+ die_line:
+     mov %rdi, %r12
+     mov %rsi, %r13
+-    lea errbuf(%rip), %rdi
+-    lea s_errline(%rip), %rsi
+-    mov $s_errline_len, %ecx
++    mov cur_file(%rip), %rbx
++    call strlen
++    lea 64(%rax), %rdi              # room for the fixed text and the number
++    add FL_PLEN(%rbx), %rdi
++    call alloc
++    mov %rax, %r14                  # r14 = the whole line
++    mov %rax, %rdi
++    lea s_error(%rip), %rsi
++    mov $s_error_len, %ecx
++    rep movsb
++    cmp main_file(%rip), %rbx
++    je 1f
++    mov FL_PATH(%rbx), %rsi
++    mov FL_PLEN(%rbx), %rcx
++    rep movsb
++    movb $':', (%rdi)
++    movb $' ', 1(%rdi)
++    add $2, %rdi
++1:  lea s_line(%rip), %rsi
++    mov $s_line_len, %ecx
+     rep movsb
+     mov %r13, %rax
+     call fmt_udec
+@@ -2537,13 +3026,22 @@ die_line:
+     jmp 1b
+ 2:  movb $10, (%rdi)
+     inc %rdi
+-    lea errbuf(%rip), %rsi
++    mov %r14, %rsi
+     mov %rdi, %rdx
+     sub %rsi, %rdx
++3:  test %rdx, %rdx
++    jle 5f
+     mov $1, %eax
+     mov $2, %edi
+     syscall
+-    mov $60, %eax
++    test %rax, %rax
++    js 4f
++    add %rax, %rsi
++    sub %rax, %rdx
++    jmp 3b
++4:  cmp $-4, %rax                   # EINTR
++    je 3b
++5:  mov $60, %eax
+     mov $1, %edi
+     syscall
+ 
+@@ -2564,6 +3062,9 @@ die_line:
+     LINE_ERR err_key, "invalid metadata key"
+     LINE_ERR err_novalue, "metadata without a value"
+     LINE_ERR err_dupkey, "metadata key given twice"
++    LINE_ERR err_incpath, "include without a path"
++    LINE_ERR err_incread, "cannot read the included file"
++    LINE_ERR err_cycle, "include of a file that is being read"
+ 
+     TXN_ERR err_fewpost, "transaction needs at least two postings"
+     TXN_ERR err_multimissing, "more than one posting without an amount"
+diff --git a/tests/__pycache__/fuzz.cpython-312.pyc b/tests/__pycache__/fuzz.cpython-312.pyc
+new file mode 100644
+index 0000000..327be5b
+Binary files /dev/null and b/tests/__pycache__/fuzz.cpython-312.pyc differ
+diff --git a/tests/__pycache__/harness.cpython-312.pyc b/tests/__pycache__/harness.cpython-312.pyc
+new file mode 100644
+index 0000000..a654b38
+Binary files /dev/null and b/tests/__pycache__/harness.cpython-312.pyc differ
+diff --git a/tests/__pycache__/ref.cpython-312.pyc b/tests/__pycache__/ref.cpython-312.pyc
+new file mode 100644
+index 0000000..c8e60d2
+Binary files /dev/null and b/tests/__pycache__/ref.cpython-312.pyc differ
+diff --git a/tests/fuzz_include.py b/tests/fuzz_include.py
+new file mode 100644
+index 0000000..f02890e
+--- /dev/null
++++ b/tests/fuzz_include.py
+@@ -0,0 +1,154 @@
++"""Differential fuzzing of include files: journals of fuzz.py cut into trees of files.
++
++usage: python3 tests/fuzz_include.py [CASES] [SEED]
++"""
++import os
++import posixpath
++import random
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import fuzz
++import harness
++import ref
++
++R = fuzz.R
++DIRS = ['', '', '', 'sub/', 'sub/deep/', 'other/', 'a b/']
++NAMES = ['a.txt', 'b.txt', 'c', 'rates.journal', 'x y', 'j.txt', 'main']
++ODD = [b'include', b'include ', b'include    ', b'include nothere', b'include sub', b'include .',
++       b'include ..', b'include /', b'include sub/', b'include ./', b'include a.txt/', b'include a.txt/..',
++       b'include\ta.txt', b'includes a.txt', b'Include a.txt', b' include a.txt', b'  include a.txt',
++       b'include a.txt b.txt', b'include a.txt ; no comment', b'# include nothere', b'include nosuch/../a.txt',
++       b'include sub/../a.txt', b'include ./a.txt', b'include ../a.txt', b'include ../../a.txt',
++       b'include sub/deep/../../other/../a.txt', b'include j.txt', b'include ../j.txt', b'include main',
++       b'include .keep', b'include sub/.keep', b'include sub//deep///.keep', b'include a.txt\r',
++       b'include /nonexistent-dir-for-tally/a.txt', b'include a\x00.txt', b'include \xff\xfe']
++
++
++def boundary(line):
++    return line[:1].isdigit() or line.startswith(b'currency')
++
++
++def spell(target, holder_dir):
++    """Some path that leads from the directory of the including file to target, mostly."""
++    here = holder_dir.rstrip('/') or '.'
++    rel = posixpath.relpath(target, here)
++    r = R.random()
++    if TIDY:
++        r *= 0.85
++    if r < 0.45:
++        path = rel
++    elif r < 0.55:
++        path = './' + rel
++    elif r < 0.62:
++        path = rel.replace('/', R.choice(['//', '/./', '///']))
++    elif r < 0.85:
++        via = R.choice(DIRS).rstrip('/') or '.'         # a detour through a directory that exists
++        path = posixpath.relpath(via, here) + '/' + posixpath.relpath(target, via)
++        if R.random() < 0.3:
++            path = './' + path
++    elif r < 0.9:
++        path = 'nosuch/../' + rel
++    elif r < 0.95:
++        path = target                                   # as if relative to the working directory
++    else:
++        path = R.choice(['', 'x/', '../']) + rel
++    line = 'include' + ' ' * R.choice([1, 1, 1, 2, 5]) + path + ' ' * R.choice([0, 0, 0, 1, 3])
++    return line.encode()
++
++
++def build(tree, pending, path, lines, depth):
++    holder_dir = path[:path.rfind('/') + 1]
++    pending.add(path)
++    out = []
++    i = 0
++    p_cut = R.choice([0.03, 0.08, 0.15, 0.3, 0.6])
++    while i < len(lines):
++        if R.random() < 0.004 and not TIDY:
++            out.append(R.choice(ODD))
++        if depth < 5 and R.random() < p_cut and ((R.random() < 0.25 and not TIDY) or boundary(lines[i])):
++            n = R.randint(0, 14)
++            j = min(len(lines), i + n)
++            if R.random() < 0.75 or TIDY:
++                while j < len(lines) and not boundary(lines[j]):
++                    j += 1
++            chunk = lines[i:j]
++            i = j
++            target = R.choice(DIRS) + R.choice(NAMES)
++            while TIDY and target in pending:
++                target = R.choice(DIRS) + R.choice(NAMES)
++            if target not in tree and target not in pending:
++                build(tree, pending, target, chunk, depth + 1)
++            elif R.random() < 0.5:
++                out.extend(chunk)       # an existing file is read again, or is being read
++            out.append(spell(target, holder_dir))
++            if R.random() < 0.05:
++                out.append(out[-1])
++            continue
++        out.append(lines[i])
++        i += 1
++    text = b'\n'.join(out)
++    if out and R.random() < 0.85:
++        text += b'\r\n' if R.random() < 0.05 else b'\n'
++    tree[path] = text
++    pending.discard(path)
++
++
++TIDY = False        # when set, the tree is cut without deliberate mistakes
++
++
++def gen_tree():
++    global TIDY
++    TIDY = R.random() < 0.5
++    data = fuzz.gen_file()
++    if TIDY:
++        for _ in range(20):
++            if ref.run(['check', 'j'], {'j': data})[1] == 0 and data.count(b'\n') > 8:
++                break
++            data = fuzz.gen_file()
++    main = R.choice(['j.txt', 'j.txt', 'j.txt', 'sub/j.txt', 'other/main', 'sub/deep/c'])
++    tree = {}
++    build(tree, set(), main, data.split(b'\n'), 0)
++    for d in DIRS:
++        tree.setdefault(d + '.keep', b'')
++    arg = main
++    r = R.random()
++    if r < 0.1:
++        arg = './' + main
++    elif r < 0.2:
++        arg = 'sub/../' + main.replace('/', '//')
++    return tree, arg
++
++
++def main():
++    cases = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.SystemRandom().randrange(10 ** 9)
++    R.seed(seed)
++    stats = {}
++    fails = 0
++    for n in range(cases):
++        tree, arg = gen_tree()
++        for k in range(2):
++            args = fuzz.gen_args()
++            args = [arg if (i == 1 and a == 'j.txt') else a for i, a in enumerate(args)]
++            if R.random() < 0.3:
++                args = ['files', arg] if R.random() < 0.95 else R.choice([['files'], ['files', arg, 'x']])
++            out, code, kind = ref.run(args, tree)
++            key = 'ok' if kind is None else kind if isinstance(kind, str) else \
++                'line error in an included file' if isinstance(kind, tuple) else 'line error'
++            if kind is None and len(tree) > len(DIRS):
++                key = 'ok with includes'
++            stats[key] = stats.get(key, 0) + 1
++            bad = harness.compare(args, tree, out, code, harness.expected_prefix(kind))
++            if bad:
++                fails += 1
++                print('FAIL (seed %d, case %d)\n%s\n' % (seed, n, bad))
++                if fails >= 10:
++                    print('too many failures')
++                    sys.exit(1)
++    print('seed %d: %d runs, %d failures, outcomes %r' % (seed, 2 * cases, fails, stats))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/harness.py b/tests/harness.py
+index 6274041..a41efdf 100644
+--- a/tests/harness.py
++++ b/tests/harness.py
+@@ -9,18 +9,24 @@ BIN = os.path.join(ROOT, 'build', 'tally')
+ 
+ 
+ def run_bin(args, files, stdin=None):
+-    d = tempfile.mkdtemp(prefix='tally-', dir=os.environ.get('TMPDIR'))
++    top = tempfile.mkdtemp(prefix='tally-', dir=os.environ.get('TMPDIR'))
++    # the working directory sits a few empty levels down, so that an include
++    # path with some ".." too many finds nothing, whatever lies around in TMPDIR
++    d = os.path.join(top, 'p', 'q', 'r', 'work')
++    os.makedirs(d)
+     try:
+         for name, content in files.items():
+             if isinstance(content, str):
+                 content = content.encode()
+-            with open(os.path.join(d, name), 'wb') as f:
++            path = os.path.join(d, name)
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            with open(path, 'wb') as f:
+                 f.write(content)
+         p = subprocess.run([BIN] + list(args), cwd=d, input=stdin or b'',
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+         return p.stdout, p.returncode, p.stderr
+     finally:
+-        shutil.rmtree(d, ignore_errors=True)
++        shutil.rmtree(top, ignore_errors=True)
+ 
+ 
+ def expected_prefix(kind):
+@@ -30,6 +36,8 @@ def expected_prefix(kind):
+         return b'usage:'
+     if kind == 'cannot':
+         return b'error: cannot read '
++    if isinstance(kind, tuple):
++        return b'error: %s: line %d: ' % kind
+     return b'error: line %d: ' % kind
+ 
+ 
+diff --git a/tests/include_cases.py b/tests/include_cases.py
+new file mode 100644
+index 0000000..8d9340c
+--- /dev/null
++++ b/tests/include_cases.py
+@@ -0,0 +1,279 @@
++"""Hand-written cases for include files and the files command.
++
++Every case is checked against build/tally and against the reference model.
++usage: python3 tests/include_cases.py
++"""
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import harness
++import ref
++
++CASES = []
++
++
++def ok(name, args, files, out):
++    CASES.append((name, args, files, out, 0, b''))
++
++
++def bad(name, files, where, args=('check', 'm')):
++    """where: a line of FILE, or (path shown, line) of an included file."""
++    CASES.append((name, list(args), files, '', 1, harness.expected_prefix(
++        (where[0].encode(), where[1]) if isinstance(where, tuple) else where)))
++
++
++def usage(name, args, files=None):
++    CASES.append((name, args, files or {'m': TWO}, '', 2, b'usage:'))
++
++
++T = '2026-01-01 t\n'
++TWO = T + '  a  1 EUR\n  b\n'
++INC = '2026-02-02 inc\n  c  2 EUR\n  d\n'
++
++# ---- files
++ok('files: no include', ['files', 'm'], {'m': TWO}, 'm  1\n')
++ok('files: empty file', ['files', 'm'], {'m': ''}, 'm  0\n')
++ok('files: one include', ['files', 'm'], {'m': TWO + 'include x\n' + TWO, 'x': INC}, 'm  2\nx  1\n')
++ok('files: order of first read', ['files', 'm'],
++   {'m': 'include z\ninclude a\ninclude k\n', 'z': INC, 'a': INC * 2, 'k': ''}, 'm  0\nz  1\na  2\nk  0\n')
++ok('files: read twice counts twice', ['files', 'm'],
++   {'m': 'include x\n' + TWO + 'include x\ninclude x\n', 'x': INC * 2}, 'm  1\nx  6\n')
++ok('files: nested, depth first', ['files', 'm'],
++   {'m': 'include a\ninclude c\n', 'a': INC + 'include b\n' + INC, 'b': INC, 'c': INC * 3},
++   'm  0\na  2\nb  1\nc  3\n')
++ok('files: diamond', ['files', 'm'],
++   {'m': 'include a\ninclude b\n', 'a': 'include d\n', 'b': 'include d\n' + INC, 'd': INC},
++   'm  0\na  0\nd  2\nb  1\n')
++ok('files: FILE in a directory is shown bare', ['files', 'dir/m'],
++   {'dir/m': TWO + 'include x\ninclude sub/y\n', 'dir/x': INC, 'dir/sub/y': INC},
++   'm  1\nx  1\nsub/y  1\n')
++ok('files: FILE written with dots', ['files', './dir/../dir/./m'],
++   {'dir/m': 'include x\n', 'dir/x': INC}, 'm  0\nx  1\n')
++ok('files: leading .. stays', ['files', 'dir/m'],
++   {'dir/m': 'include ../shared/rates\n', 'shared/rates': 'currency JPY 0\n'},
++   'm  0\n../shared/rates  0\n')
++ok('files: relative to the including file', ['files', 'm'],
++   {'m': 'include a/b/x\n', 'a/b/x': 'include y\ninclude ../z\ninclude ../../w\n',
++    'a/b/y': INC, 'a/z': INC, 'w': INC},
++   'm  0\na/b/x  0\na/b/y  1\na/z  1\nw  1\n')
++ok('files: normalised paths', ['files', 'm'],
++   {'m': 'include ./x\ninclude sub/../y\ninclude sub//z\ninclude ./sub/./deep/../w\n',
++    'x': INC, 'y': INC, 'sub/z': INC, 'sub/w': INC, 'sub/deep/q': ''},
++   'm  0\nx  1\ny  1\nsub/z  1\nsub/w  1\n')
++ok('files: several .. in a row', ['files', 'a/b/m'],
++   {'a/b/m': 'include ../../x\ninclude ../c/../../y\n', 'x': INC, 'y': INC, 'a/c/q': ''},
++   'm  0\n../../x  1\n../../y  1\n')
++ok('files: path of a file below .. keeps the name', ['files', 'a/m'],
++   {'a/m': 'include ../b/x\n', 'b/x': 'include ../a/y\n', 'a/y': INC},
++   'm  0\n../b/x  0\n../a/y  1\n')
++ok('files: shown by the first path', ['files', 'm'],
++   {'m': 'include sub/../x\ninclude x\ninclude ./x\n', 'x': INC, 'sub/q': ''}, 'm  0\nx  3\n')
++ok('files: first path wins even when longer', ['files', 'd/m'],
++   {'d/m': 'include ../e/x\ninclude y\n', 'e/x': 'include ../d/y\n', 'd/y': INC},
++   'm  0\n../e/x  0\n../d/y  2\n')
++ok('files: path with spaces', ['files', 'm'],
++   {'m': 'include   my  file.txt   \n', 'my  file.txt': INC}, 'm  0\nmy  file.txt  1\n')
++ok('files: crlf', ['files', 'm'], {'m': 'include x\r\n' + TWO, 'x': 'include y  \r\n', 'y': INC},
++   'm  1\nx  0\ny  1\n')
++ok('files: include on the last line without a line end', ['files', 'm'],
++   {'m': TWO + 'include x', 'x': INC.rstrip('\n')}, 'm  1\nx  1\n')
++ok('files: names with dots are names', ['files', 'm'],
++   {'m': 'include ...\ninclude ..x\ninclude .x/..y\ninclude x../y\n',
++    '...': INC, '..x': INC, '.x/..y': INC, 'x../y': INC},
++   'm  0\n...  1\n..x  1\n.x/..y  1\nx../y  1\n')
++ok('files: an included file named like FILE in another directory', ['files', 'm'],
++   {'m': 'include sub/m\n', 'sub/m': INC}, 'm  0\nsub/m  1\n')
++ok('files: utf-8 path', ['files', 'm'], {'m': 'include caf\u00e9/\u2615.txt\n', 'caf\u00e9/\u2615.txt': INC},
++   'm  0\ncaf\u00e9/\u2615.txt  1\n')
++ok('files: transactions of an invalid kind never get here', ['files', 'm'],
++   {'m': '# include x\n  ; include x\n' + TWO}, 'm  1\n')
++
++# ---- the other reports see one journal
++ok('check counts every file', ['check', 'm'],
++   {'m': TWO + 'include x\ninclude x\n', 'x': INC}, 'ok: 3 transactions\n')
++ok('check: one transaction, in an included file', ['check', 'm'], {'m': 'include x\n', 'x': INC},
++   'ok: 1 transaction\n')
++ok('balance across files', ['balance', 'm'],
++   {'m': TWO + 'include x\n' + TWO, 'x': INC},
++   'a  2.00 EUR\nb  -2.00 EUR\nc  2.00 EUR\nd  -2.00 EUR\nTOTAL  0.00 EUR\n')
++ok('register follows reading order', ['register', 'm', 'a'],
++   {'m': '2026-01-01 first\n  a  1 EUR\n  b\ninclude x\n2026-01-03 third\n  a  4 EUR\n  b\n',
++    'x': '2026-01-02 second\n  a  2 EUR\n  b\n'},
++   '2026-01-01 first | a | 1.00 EUR | 1.00 EUR\n2026-01-02 second | a | 2.00 EUR | 3.00 EUR\n'
++   '2026-01-03 third | a | 4.00 EUR | 7.00 EUR\n')
++ok('register: a file read twice', ['register', 'm', 'c'], {'m': 'include x\ninclude x\n', 'x': INC},
++   '2026-02-02 inc | c | 2.00 EUR | 2.00 EUR\n2026-02-02 inc | c | 2.00 EUR | 4.00 EUR\n')
++ok('meta across files', ['meta', 'm', 'k'],
++   {'m': T + '  k: v\n  a  1 EUR\n  b\ninclude x\ninclude x\n', 'x': T + '  a  1 EUR\n    k: w\n  b\n'},
++   'v  2\nw  2\n')
++ok('where across files', ['balance', 'm', '--where', 'k=w'],
++   {'m': T + '  k: v\n  a  1 EUR\n  b\ninclude x\ninclude x\n', 'x': T + '  a  1 EUR\n    k: w\n  b\n'},
++   'a  2.00 EUR\nTOTAL  2.00 EUR\n')
++ok('declaration in an included file', ['balance', 'm'],
++   {'m': 'include rates\n' + T + '  a  5 JPY\n  b\n', 'rates': 'currency JPY 0\n'},
++   'a  5 JPY\nb  -5 JPY\nTOTAL  0 JPY\n')
++ok('declaration in FILE, use in an included file', ['balance', 'm', 'a'],
++   {'m': 'currency BHD 3\ninclude x\n', 'x': T + '  a  5 BHD\n  b\n'}, 'a  5.000 BHD\nTOTAL  5.000 BHD\n')
++ok('assertion across files', ['check', 'm'],
++   {'m': TWO + 'include x\n' + T + '  a  1 EUR = 4 EUR\n  b\n', 'x': T + '  a  2 EUR = 3 EUR\n  b\n'},
++   'ok: 3 transactions\n')
++ok('assignment across files', ['register', 'm', 'a'],
++   {'m': TWO + 'include x\n', 'x': T + '  a  = 10 EUR\n  b\n'},
++   '2026-01-01 t | a | 1.00 EUR | 1.00 EUR\n2026-01-01 t | a | 9.00 EUR | 10.00 EUR\n')
++ok('a header that mentions include', ['check', 'm'], {'m': '2026-01-01 include x\n  a  1 EUR\n  b\n'},
++   'ok: 1 transaction\n')
++ok('metadata is not carried into an included file', ['meta', 'm', 'k'],
++   {'m': T + '  k: v\n  a  1 EUR\n  b\ninclude x\n', 'x': INC}, 'v  2\n')
++ok('deep chain', ['files', 'f0'],
++   dict([('f%d' % i, INC + 'include f%d\n' % (i + 1)) for i in range(300)] + [('f300', INC)]),
++   'f0  1\n' + ''.join('f%d  1\n' % i for i in range(1, 301)))
++ok('deep chain down directories', ['files', 'f0'],
++   dict([('d/' * i + 'f%d' % i, 'include d/f%d\n' % (i + 1)) for i in range(40)] + [('d/' * 40 + 'f40', INC)]),
++   'f0  0\n' + ''.join('d/' * i + 'f%d  %d\n' % (i, i == 40) for i in range(1, 41)))
++ok('many includes of one file', ['check', 'm'], {'m': 'include x\n' * 5000, 'x': INC * 3},
++   'ok: 15000 transactions\n')
++ok('many files', ['check', 'm'],
++   dict([('m', ''.join('include p/%d\n' % i for i in range(700)))] + [('p/%d' % i, INC) for i in range(700)]),
++   'ok: 700 transactions\n')
++
++# ---- errors: where they are reported
++bad('error in FILE before the include', {'m': 'x\ninclude x\n', 'x': INC}, 1)
++bad('error in FILE after the include', {'m': 'include x\n\nbogus\n', 'x': INC * 5}, 3)
++bad('error in the included file', {'m': '\n\ninclude x\n', 'x': INC + 'bogus\n'}, ('x', 4))
++bad('error in a nested file', {'m': 'include a\n', 'a': '\ninclude s/b\n', 's/b': '\n\nbogus\n'}, ('s/b', 3))
++bad('error after a nested file, back in the middle one',
++    {'m': 'include a\n', 'a': '\ninclude s/b\n\n\nbogus\n', 's/b': INC}, ('a', 5))
++bad('error after two levels, back in FILE',
++    {'m': 'include a\n' + TWO + 'bogus\n', 'a': '\ninclude s/b\n', 's/b': INC}, 5)
++bad('path of the error is normalised', {'m': 'include ./s/../s//b\n', 's/b': 'bogus\n'}, ('s/b', 1))
++bad('path of the error is relative to FILE', {'d/m': 'include ../e/x\n', 'e/x': 'bogus\n'}, ('../e/x', 1),
++    args=('check', 'd/m'))
++bad('path of the error: FILE in a directory', {'d/m': 'include s/x\n', 'd/s/x': '\nbogus\n'}, ('s/x', 2),
++    args=('balance', 'd/m'))
++bad('error in FILE in a directory', {'d/m': 'include s/x\nbogus\n', 'd/s/x': INC}, 2, args=('files', 'd/m'))
++bad('second reading fails, shown by the first path',
++    {'m': 'include s/../x\ninclude x\n', 'x': '\ncurrency JPY 0\n', 's/q': ''}, ('x', 2))
++bad('second reading fails, first path is the longer one',
++    {'d/m': 'include ../e/x\ninclude y\n', 'e/x': 'include ../d/y\n', 'd/y': 'currency JPY 0\n'},
++    ('../d/y', 1), args=('check', 'd/m'))
++bad('transaction error in an included file uses its header line',
++    {'m': TWO + TWO + 'include x\n', 'x': '\n\n' + T + '  a  1 EUR\n  b  1 EUR\n'}, ('x', 3))
++bad('assertion error in an included file',
++    {'m': TWO + 'include x\n', 'x': T + '  b  -1 EUR\n  a  1 EUR = 3 EUR\n'}, ('x', 3))
++bad('usage of a currency in an included file before its declaration in FILE',
++    {'m': 'include x\ncurrency EUR 2\n', 'x': INC}, 2)
++bad('declaration in an included file after the use in FILE',
++    {'m': TWO + 'include x\n', 'x': 'currency EUR 2\n'}, ('x', 1))
++bad('declared in two files', {'m': 'include x\ninclude y\n', 'x': 'currency JPY 0\n', 'y': '\ncurrency JPY 0\n'},
++    ('y', 2))
++bad('too many decimals for a currency declared in another file',
++    {'m': 'include x\n' + T + '  a  1.5 JPY\n  b\n', 'x': 'currency JPY 0\n'}, 3)
++for cmd in (['balance', 'm'], ['register', 'm', 'a'], ['meta', 'm', 'k'], ['files', 'm']):
++    bad('error in an included file, %s' % cmd[0], {'m': 'include x\n', 'x': INC + '  e 1\n'}, ('x', 4), args=cmd)
++
++# ---- errors: transactions never span files
++bad('posting after an include', {'m': T + '  a  1 EUR\n  b\ninclude x\n  c  0 EUR\n', 'x': ''}, 5)
++bad('metadata after an include', {'m': TWO + 'include x\n  k: v\n', 'x': ''}, 5)
++bad('include ends a transaction that is too short', {'m': '\n' + T + '  a  0 EUR\ninclude x\n  b\n', 'x': ''}, 2)
++bad('include ends an unbalanced transaction', {'m': T + '  a  1 EUR\n  b  1 EUR\ninclude x\n', 'x': INC}, 1)
++bad('the transaction is checked before the include line',
++    {'m': T + '  a  1 EUR\n  b  1 EUR\ninclude missing\n'}, 1)
++bad('the transaction is checked before an include without a path', {'m': '\n' + T + '  a  1 EUR\ninclude\n'}, 2)
++bad('included file starts with a posting', {'m': T + '  a  1 EUR\n  b  -1 EUR\ninclude x\n', 'x': '  c  0 EUR\n'},
++    ('x', 1))
++bad('included file starts with metadata', {'m': TWO + 'include x\n', 'x': '\n  k: v\n'}, ('x', 2))
++bad('end of an included file ends its transaction: too short',
++    {'m': 'include x\n  b  -1 EUR\n', 'x': '\n' + T + '  a  1 EUR\n'}, ('x', 2))
++bad('end of an included file ends its transaction: posting after it',
++    {'m': 'include x\n  b  0 EUR\n', 'x': INC}, 2)
++bad('end of an included file without a line end', {'m': 'include x\n  b  0 EUR\n', 'x': INC.rstrip('\n')}, 2)
++bad('unbalanced at the end of an included file', {'m': 'include x\n', 'x': T + '  a  1 EUR\n  b  1 EUR'}, ('x', 1))
++
++# ---- errors: the include itself
++bad('include without a path', {'m': 'include\n'}, 1)
++bad('include with only spaces', {'m': '\ninclude    \n'}, 2)
++bad('include with only spaces, crlf', {'m': '\ninclude    \r\n'}, 2)
++bad('missing file', {'m': TWO + 'include nothere\n'}, 4)
++bad('missing file, named from an included file', {'m': 'include s/x\n', 's/x': '\ninclude y\n', 'y': INC},
++    ('s/x', 2))
++bad('missing directory', {'m': 'include s/t/x\n', 's/x': INC}, 1)
++bad('a directory', {'m': 'include s\n', 's/x': INC}, 1)
++bad('a directory, with a slash', {'m': 'include s/\n', 's/x': INC}, 1)
++bad('the directory of FILE', {'m': 'include .\n'}, 1)
++bad('a file used as a directory', {'m': 'include x/y\n', 'x': INC}, 1)
++ok('a NAME/.. pair names nothing, even a directory that does not exist', ['files', 'm'],
++   {'m': 'include nosuch/../x\ninclude x\ninclude s/t/../../s/y\n', 'x': INC, 's/y': INC + 'include no/../../x\n'},
++   'm  0\nx  3\ns/y  1\n')
++ok('the same through a file', ['files', 'm'], {'m': 'include x/../y\ninclude x/.\n', 'x': INC, 'y': INC},
++   'm  0\ny  1\nx  1\n')
++bad('error below a path through a missing directory',
++    {'m': 'include no/../s/x\n', 's/x': 'include no/../y\n', 's/y': 'include no/../../z\n', 'z': 'bogus\n'},
++    ('z', 1))
++bad('cycle through a missing directory', {'m': 'include x\n', 'x': '\ninclude no/../x\n'}, ('x', 2))
++bad('missing through a missing directory', {'m': 'include no/../nothere\n', 'x': INC}, 1)
++bad('absolute path that does not exist', {'m': 'include /nonexistent-dir-for-tally/x\n', 'x': INC}, 1)
++bad('path is taken whole', {'m': 'include x y\n', 'x': INC, 'y': INC}, 1)
++bad('path is not relative to the working directory', {'d/m': 'include d/x\n', 'd/x': INC}, 1,
++    args=('check', 'd/m'))
++bad('path of a nested include is not relative to FILE', {'m': 'include s/x\n', 's/x': 'include s/y\n', 's/y': INC},
++    ('s/x', 1))
++bad('tab is not a space', {'m': 'include\tx\n', 'x': INC}, 1)
++bad('includes is a header', {'m': 'includes x\n', 'x': INC}, 1)
++bad('Include is a header', {'m': 'Include x\n', 'x': INC}, 1)
++bad('indented include is a posting', {'m': TWO + '  include x\n', 'x': INC}, 4)
++bad('indented include outside a transaction', {'m': ' include x\n', 'x': INC}, 1)
++bad('trailing comment is part of the path', {'m': 'include x ; comment\n', 'x': INC}, 1)
++
++# ---- errors: cycles
++bad('FILE includes itself', {'m': TWO + 'include m\n'}, 4)
++bad('FILE includes itself, other spelling', {'m': 'include ./m\n'}, 1)
++bad('FILE includes itself through a directory', {'m': 'include s/../m\n', 's/q': ''}, 1)
++bad('FILE in a directory includes itself', {'d/m': '\ninclude ../d/m\n'}, 2, args=('check', 'd/m'))
++bad('included file includes itself', {'m': 'include x\n', 'x': INC + 'include x\n'}, ('x', 4))
++bad('included file includes FILE', {'m': 'include s/x\n', 's/x': '\ninclude ../m\n'}, ('s/x', 2))
++bad('cycle of three', {'m': 'include a\n', 'a': 'include b\n', 'b': '\n\ninclude a\n'}, ('b', 3))
++bad('cycle back to the middle', {'m': 'include a\n', 'a': 'include b\n', 'b': 'include c\n', 'c': 'include b\n'},
++    ('c', 1))
++bad('cycle on the second reading only',
++    {'m': 'include a\ncurrency JPY 0\ninclude b\n', 'a': INC, 'b': 'include a\ninclude b\n'}, ('b', 2))
++bad('cycle wins over nothing: the include is checked when reached',
++    {'m': 'include a\n', 'a': 'bogus\ninclude a\n'}, ('a', 1))
++ok('not a cycle: read again after it was finished', ['files', 'm'],
++   {'m': 'include a\ninclude b\n', 'a': INC, 'b': 'include a\n'}, 'm  0\na  2\nb  0\n')
++ok('not a cycle: same name in another directory', ['files', 'm'],
++   {'m': 'include s/m\n', 's/m': 'include t/m\n', 's/t/m': INC}, 'm  0\ns/m  0\ns/t/m  1\n')
++
++# ---- command line
++usage('files without FILE', ['files'])
++usage('files with two arguments', ['files', 'm', 'x'])
++usage('files with an account', ['files', 'm', 'a'])
++usage('files with --where', ['files', 'm', '--where', 'k'])
++usage('files with --depth', ['files', 'm', '--depth', '1'])
++usage('file is not a command', ['file', 'm'])
++usage('Files is not a command', ['Files', 'm'])
++usage('filess is not a command', ['filess', 'm'])
++usage('files: usage before the file is read', ['files', 'missing', 'x'])
++CASES.append(('files on a missing file', ['files', 'missing'], {'m': TWO}, '', 2, b'error: cannot read '))
++CASES.append(('files on a directory', ['files', 's'], {'s/m': TWO}, '', 2, b'error: cannot read '))
++CASES.append(('check on a file in a missing directory', ['check', 's/m'], {'m': TWO}, '', 2,
++              b'error: cannot read '))
++
++
++def main():
++    fails = 0
++    for name, args, files, out, code, prefix in CASES:
++        problem = harness.compare(args, files, out.encode(), code, prefix)
++        if problem:
++            fails += 1
++            print('FAIL %s\n%s\n' % (name, problem))
++        mout, mcode, mkind = ref.run(args, files)
++        if mout != out.encode() or mcode != code or harness.expected_prefix(mkind) != prefix:
++            fails += 1
++            print('MODEL DISAGREES %s: %r %r %r\n' % (name, mout, mcode, mkind))
++    print('%d include cases, %d failures' % (len(CASES), fails))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/include_fs.py b/tests/include_fs.py
+new file mode 100644
+index 0000000..59a86a2
+--- /dev/null
++++ b/tests/include_fs.py
+@@ -0,0 +1,159 @@
++"""Include cases that need a real file system: links, absolute paths, permissions,
++very deep and very wide include trees. Checked against build/tally only.
++
++usage: python3 tests/include_fs.py
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import harness
++
++INC = '2026-02-02 inc\n  c  2 EUR\n  d\n'
++fails = 0
++
++
++def put(d, name, text):
++    path = os.path.join(d, name)
++    os.makedirs(os.path.dirname(path), exist_ok=True)
++    with open(path, 'wb') as f:
++        f.write(text.encode() if isinstance(text, str) else text)
++
++
++def run(d, args, cwd=None):
++    p = subprocess.run([harness.BIN] + args, cwd=cwd or d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                       timeout=120)
++    return p.stdout, p.returncode, p.stderr
++
++
++def expect(name, got, out, code, err_prefix=b''):
++    global fails
++    gout, gcode, gerr = got
++    good = gout == out and gcode == code and gerr.startswith(err_prefix) and \
++        (bool(gerr) == bool(err_prefix)) and gerr.count(b'\n') <= 1
++    if not good:
++        fails += 1
++        print('FAIL %s\n  got %r %r %r\n  expected %r %r %r' % (name, gout[:300], gcode, gerr[:300],
++                                                               out[:300], code, err_prefix))
++    else:
++        print('ok   %s' % name)
++
++
++def scratch():
++    return tempfile.mkdtemp(prefix='tally-fs-', dir=os.environ.get('TMPDIR'))
++
++
++d = scratch()
++try:
++    # symbolic and hard links lead to the same file on disk
++    put(d, 'm', 'include link\n')
++    os.symlink('m', os.path.join(d, 'link'))
++    expect('symlink to FILE is a cycle', run(d, ['check', 'm']), b'', 1, b'error: line 1: ')
++    put(d, 'm2', 'include x\ninclude hard\ninclude sym\n')
++    put(d, 'x', INC)
++    os.link(os.path.join(d, 'x'), os.path.join(d, 'hard'))
++    os.symlink('x', os.path.join(d, 'sym'))
++    expect('links are one file, shown by the first path', run(d, ['files', 'm2']), b'm2  0\nx  3\n', 0)
++    put(d, 'm3', 'include hard\n')
++    put(d, 'x', INC + 'include hard\n')
++    expect('hard link to the file being read is a cycle', run(d, ['check', 'm3']), b'', 1,
++           b'error: hard: line 4: ')
++    # a symlinked directory: the path shown is lexical, the file opened is the real one
++    put(d, 'real/deep/y', INC + 'include ../z\n')
++    put(d, 'real/z', INC)
++    os.symlink('real/deep', os.path.join(d, 'short'))
++    put(d, 'm4', 'include short/y\n')
++    expect('relative to the including file, through a symlink', run(d, ['files', 'm4']),
++           b'm4  0\nshort/y  1\nz  1\n', 0)
++    # absolute paths
++    put(d, 'm5', 'include %s/x2\n' % d)
++    put(d, 'x2', INC + 'include sub/y2\n')
++    put(d, 'sub/y2', 'bogus\n')
++    expect('absolute path, error below it', run(d, ['check', 'm5']), b'', 1,
++           b'error: %s/sub/y2: line 1: ' % d.encode())
++    put(d, 'sub/y2', INC)
++    expect('absolute path is shown whole', run(d, ['files', 'm5']),
++           b'm5  0\n%s/x2  1\n%s/sub/y2  1\n' % (d.encode(), d.encode()), 0)
++    put(d, 'm6', 'include %s/sub/.././/x2\ninclude x2\n' % d)
++    expect('absolute path is normalised', run(d, ['files', 'm6']),
++           b'm6  0\n%s/x2  2\n%s/sub/y2  2\n' % (d.encode(), d.encode()), 0)
++    put(d, 'm7', 'include /dev/null\n' + INC)
++    expect('include /dev/null', run(d, ['files', 'm7']), b'm7  1\n/dev/null  0\n', 0)
++    # FILE given by an absolute path, and from another working directory
++    put(d, 'w/m', 'include ../x3\ninclude s/y\n')
++    put(d, 'x3', INC)
++    put(d, 'w/s/y', INC + INC)
++    expect('FILE by absolute path', run(d, ['files', os.path.join(d, 'w/m')]), b'm  0\n../x3  1\ns/y  2\n', 0)
++    expect('FILE from another directory', run(d, ['files', '../w/m'], cwd=os.path.join(d, 'sub')),
++           b'm  0\n../x3  1\ns/y  2\n', 0)
++    put(d, 'w/s/y', INC + 'x\n')
++    expect('error path does not depend on the working directory',
++           run(d, ['check', '../w/m'], cwd=os.path.join(d, 'sub')), b'', 1, b'error: s/y: line 4: ')
++    # unreadable
++    put(d, 'secret', INC)
++    os.chmod(os.path.join(d, 'secret'), 0)
++    put(d, 'm8', '\ninclude secret\n')
++    if os.geteuid() != 0:
++        expect('no permission', run(d, ['check', 'm8']), b'', 1, b'error: line 2: ')
++    put(d, 'm9', b'include x\0y\n')
++    expect('zero byte in the path', run(d, ['check', 'm9']), b'', 1, b'error: line 1: ')
++    put(d, 'm10', 'include ' + 'a' * 5000 + '\n')
++    expect('path too long', run(d, ['check', 'm10']), b'', 1, b'error: line 1: ')
++    long_dir = '/'.join(['d' * 200] * 30)
++    put(d, 'm11', 'include ' + long_dir + '/x\n')
++    expect('path too long, in pieces', run(d, ['check', 'm11']), b'', 1, b'error: line 1: ')
++    seg = 'n' * 250
++    put(d, seg + '/' + seg + '/' + seg + '/f', 'include g\n')
++    put(d, seg + '/' + seg + '/' + seg + '/g', '\n\nbogus\n')
++    put(d, 'm12', 'include %s/%s/%s/f\n' % (seg, seg, seg))
++    expect('long path in an error', run(d, ['check', 'm12']), b'', 1,
++           b'error: %s/%s/%s/g: line 3: ' % ((seg.encode(),) * 3))
++
++    # a chain far deeper than the machine stack could nest
++    n = 30000
++    for i in range(n):
++        put(d, 'chain/f%d' % i, INC + 'include f%d\n' % (i + 1))
++    put(d, 'chain/f%d' % n, INC + 'bogus\n')
++    t = time.time()
++    expect('chain of %d files, error at the bottom' % n, run(d, ['check', 'chain/f0']), b'', 1,
++           b'error: f%d: line 4: ' % n)
++    put(d, 'chain/f%d' % n, INC + '  e\n')
++    expect('chain of %d files, error on the way back' % n, run(d, ['check', 'chain/f0']), b'', 1,
++           b'error: f%d: line 1: ' % n)
++    put(d, 'chain/f%d' % n, INC)
++    expect('chain of %d files' % n, run(d, ['check', 'chain/f0']), b'ok: %d transactions\n' % (n + 1), 0)
++    put(d, 'chain/f%d' % n, 'include f%d\n' % (n // 2))
++    expect('chain of %d files, cycle at the bottom' % n, run(d, ['check', 'chain/f0']), b'', 1,
++           b'error: f%d: line 1: ' % n)
++    print('     (%.1fs)' % (time.time() - t))
++
++    # wide: many files, each read many times
++    n = 3000
++    put(d, 'wide/m', ''.join('include p%d\n' % (i % n) for i in range(4 * n)))
++    for i in range(n):
++        put(d, 'wide/p%d' % i, INC * 2)
++    t = time.time()
++    expect('%d files read 4 times' % n, run(d, ['files', 'wide/m']),
++           b'm  0\n' + b''.join(b'p%d  8\n' % i for i in range(n)), 0)
++    print('     (%.1fs)' % (time.time() - t))
++
++    # a big included file read many times: its bytes are kept once
++    big = ''.join('2026-03-%02d big %d\n  assets:a%d  %d.25 EUR\n  equity\n' % (i % 28 + 1, i, i % 50, i)
++                  for i in range(40000))
++    put(d, 'big/data', big)
++    put(d, 'big/m', 'include data\n' * 50)
++    t = time.time()
++    out, code, err = run(d, ['check', 'big/m'])
++    expect('big file read 50 times', (out, code, err), b'ok: 2000000 transactions\n', 0)
++    out, code, err = run(d, ['register', 'big/m', 'assets:a7'])
++    expect('big file read 50 times, register', (b'%d' % out.count(b'\n'), code, err), b'40000', 0)
++    print('     (%.1fs)' % (time.time() - t))
++finally:
++    os.chmod(os.path.join(d, 'secret'), 0o600)
++    shutil.rmtree(d, ignore_errors=True)
++print('%d failures' % fails)
++sys.exit(1 if fails else 0)
+diff --git a/tests/ref.py b/tests/ref.py
+index 8c6d9f7..b22614d 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -2,7 +2,10 @@
+ 
+ Only used by the tests, to cross-check the assembly program.
+ run(args, files) -> (stdout bytes, exit code, kind) where kind is
+-None, "usage", "cannot" or the offending line number.
++None, "usage", "cannot", the offending line number (in FILE itself), or
++(PATH, line number) for a line of an included file.
++
++files maps paths below the working directory, written with "/", to contents.
+ """
+ import re
+ from fractions import Fraction
+@@ -14,6 +17,8 @@ class LineError(Exception):
+     def __init__(self, line, msg):
+         super().__init__(msg)
+         self.line = line
++        self.path = None        # set once the error leaves the file it is in
++        self.placed = False
+ 
+ 
+ class Usage(Exception):
+@@ -43,8 +48,78 @@ def round_half_even(fr):
+     return sign * q
+ 
+ 
++def norm_path(path):
++    """The path shown: no "." segments, no NAME/.. pairs; leading ".." stay."""
++    out = []
++    absolute = path.startswith(b'/')
++    for seg in path.split(b'/'):
++        if seg in (b'', b'.'):
++            continue
++        if seg == b'..':
++            if out and out[-1] != b'..':
++                out.pop()
++                continue
++            if absolute:
++                continue
++        out.append(seg)
++    res = b'/'.join(out)
++    if absolute:
++        return b'/' + res
++    return res or b'.'
++
++
++def dir_of(path):
++    """The directory part of a path, with its final "/" ("" when it has none)."""
++    return path[:path.rfind(b'/') + 1]
++
++
++class Disk:
++    """The files of a case, resolved the way the kernel resolves paths."""
++
++    def __init__(self, files):
++        self.files = {}
++        self.dirs = {b''}
++        for name, data in files.items():
++            if isinstance(name, str):
++                name = name.encode()
++            if isinstance(data, str):
++                data = data.encode()
++            self.files[name] = data
++            parts = name.split(b'/')
++            for i in range(1, len(parts)):
++                self.dirs.add(b'/'.join(parts[:i]))
++
++    def resolve(self, path):
++        """-> the name of the file that path (relative to the working directory)
++        leads to, or None when nothing readable is there."""
++        if b'\0' in path or path.startswith(b'/') or path == b'':
++            return None
++        cur = []
++        segs = path.split(b'/')
++        for i, seg in enumerate(segs):
++            if seg in (b'', b'.'):
++                continue
++            if seg == b'..':
++                if not cur:
++                    return None         # leaves the scratch directory
++                cur.pop()
++                continue
++            cur.append(seg)
++            name = b'/'.join(cur)
++            if name in self.dirs:
++                continue
++            if name in self.files and i == len(segs) - 1:
++                return name
++            return None
++        return None                     # a directory
++
++
+ class Journal:
+-    def __init__(self):
++    def __init__(self, disk=None):
++        self.disk = disk
++        self.counts = {}        # file name -> [path shown, transactions]
++        self.active = []        # names of the files being read
++        self.frames = []        # (name, path shown, path opened) of those readings
+         self.decl = {}
+         self.used = set()
+         self.txns = []
+@@ -138,6 +213,45 @@ class Journal:
+                     raise LineError(p['line'], 'assertion failed')
+         self.txns.append(t)
+ 
++    def parse_file(self, name, shown, opened):
++        """Reads one file: name on the disk, the path this reading is shown by,
++        the path it was opened by."""
++        main = not self.frames
++        if name not in self.counts:
++            self.counts[name] = [shown, 0]
++        self.active.append(name)
++        self.frames.append((name, shown, opened))
++        try:
++            self.parse(self.disk.files[name])
++        except LineError as e:
++            if not e.placed:
++                e.placed = True
++                if not main:
++                    e.path = self.counts[name][0]
++            raise
++        self.frames.pop()
++        self.active.pop()
++
++    def include(self, line, n):
++        path = line[7:].strip(b' ')
++        if path == b'':
++            raise LineError(n, 'include without a path')
++        name, shown, opened = self.frames[-1]
++        if path.startswith(b'/'):
++            target = None               # the cases have no absolute paths that exist
++        else:
++            opened = dir_of(opened) + path
++            target = self.disk.resolve(opened)
++            if target is None:
++                # "sub/../a" names "a" even when there is no "sub"
++                opened = norm_path(opened)
++                target = self.disk.resolve(opened)
++        if target is None:
++            raise LineError(n, 'cannot read the included file')
++        if target in self.active:
++            raise LineError(n, 'include cycle')
++        self.parse_file(target, norm_path(dir_of(shown) + path), opened)
++
+     def parse(self, data):
+         if data == b'':
+             lines = []
+@@ -163,6 +277,9 @@ class Journal:
+             elif line == b'currency' or line.startswith(b'currency '):
+                 self.finish()
+                 self.directive(line, n)
++            elif line == b'include' or line.startswith(b'include '):
++                self.finish()
++                self.include(line, n)
+             else:
+                 self.finish()
+                 self.header(line, n)
+@@ -198,6 +315,8 @@ class Journal:
+         if desc == b'':
+             raise LineError(n, 'empty description')
+         self.cur = {'line': n, 'date': line[:10], 'desc': desc, 'posts': [], 'meta': {}}
++        if self.frames:
++            self.counts[self.frames[-1][0]][1] += 1
+ 
+     def metadata(self, line, n):
+         if not line.startswith(b'  '):
+@@ -321,7 +440,7 @@ def parse_args(args):
+     if not args:
+         raise Usage()
+     cmd = args[0]
+-    if cmd == b'check':
++    if cmd in (b'check', b'files'):
+         if len(args) != 2:
+             raise Usage()
+         return cmd, args[1], None, None, [], None
+@@ -368,17 +487,15 @@ def run(args, files):
+         cmd, fname, acct, depth, filters, key = parse_args(args)
+     except Usage:
+         return b'', 2, 'usage'
+-    key_ = fname.decode('utf-8', 'surrogateescape')
+-    if key_ not in files:
++    disk = Disk(files)
++    name = disk.resolve(fname)
++    if name is None:
+         return b'', 2, 'cannot'
+-    data = files[key_]
+-    if isinstance(data, str):
+-        data = data.encode()
+-    j = Journal()
++    j = Journal(disk)
+     try:
+-        j.parse(data)
++        j.parse_file(name, fname[fname.rfind(b'/') + 1:], fname)
+     except LineError as e:
+-        return b'', 1, e.line
++        return b'', 1, e.line if e.path is None else (e.path, e.line)
+     # the postings the report is about, in file order
+     chosen = []
+     for t in j.txns:
+@@ -388,7 +505,10 @@ def run(args, files):
+             if matches(p['acct'], acct) and passes(meta, filters):
+                 chosen.append((t, p, meta))
+     out = []
+-    if cmd == b'check':
++    if cmd == b'files':
++        for shown, n in j.counts.values():
++            out.append(shown + b'  %d' % n)
++    elif cmd == b'check':
+         n = len(j.txns)
+         out.append(b'ok: %d transaction%s' % (n, b'' if n == 1 else b's'))
+     elif cmd == b'balance':
+diff --git a/tests/run_all.sh b/tests/run_all.sh
+index c1456fd..23fdcc0 100644
+--- a/tests/run_all.sh
++++ b/tests/run_all.sh
+@@ -1,10 +1,14 @@
+ #!/bin/sh
+ # Builds build/tally and runs every test: the examples, the hand-written cases,
+-# the large inputs, and a round of differential fuzzing against tests/ref.py.
++# the include cases (in memory and on a real file system), the large inputs,
++# and two rounds of differential fuzzing against tests/ref.py.
+ set -e
+ cd "$(dirname "$0")/.."
+ sh build.sh
+ python3 tests/run_examples.py
+ python3 tests/cases.py
++python3 tests/include_cases.py
++python3 tests/include_fs.py
+ python3 tests/stress.py
+ python3 tests/fuzz.py "${1:-3000}"
++python3 tests/fuzz_include.py "${1:-3000}"

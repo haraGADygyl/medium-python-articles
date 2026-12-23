@@ -1,0 +1,1868 @@
+ build/ember        | Bin 0 -> 65416 bytes
+ src/main.c         | 574 +++++++++++++++++++++++++++++++++++++++++++++++++----
+ tests/edge.py      |  47 +++--
+ tests/edge_dict.py | 330 ++++++++++++++++++++++++++++++
+ tests/edge_fn.py   |  27 +--
+ tests/fuzz.py      | 205 ++++++++++++++++++-
+ tests/ref.py       | 123 ++++++++++--
+ 7 files changed, 1216 insertions(+), 90 deletions(-)
+
+diff --git a/build/ember b/build/ember
+new file mode 100755
+index 0000000..b275e22
+Binary files /dev/null and b/build/ember differ
+diff --git a/src/main.c b/src/main.c
+index a3cbe07..347ea08 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -8,9 +8,10 @@
+  * (and by the language's own 10000-call limit).
+  *
+  * A value is an integer, a reference-counted immutable UTF-8 string, a
+- * reference-counted immutable list (a window onto shared storage), or a
++ * reference-counted immutable list (a window onto shared storage), a
+  * reference-counted immutable function (a built-in, or a prototype plus the
+- * values it captured).
++ * values it captured), or a reference-counted immutable dictionary (a
++ * persistent search tree whose nodes are shared between versions).
+  *
+  * Calls made by map, filter, fold and sort do not recurse either: such a
+  * built-in parks a frame on the VM's frame stack, keeps its working values on
+@@ -50,7 +51,7 @@ static void *xrealloc(void *p, size_t n) {
+ #define MAX_STRLEN 1000000  /* code points an operation may produce */
+ #define MAX_LISTLEN 1000000 /* elements an operation may produce */
+ 
+-enum { O_STR, O_LIST, O_FN };
++enum { O_STR, O_LIST, O_FN, O_DICT, O_DNODE /* a tree node of a dictionary; never a value */ };
+ 
+ /* Header of every heap value; all kinds are immutable and reference counted. */
+ typedef struct {
+@@ -66,9 +67,12 @@ typedef struct {
+ #define IS_STR(v) ((v).o != NULL && (v).o->kind == O_STR)
+ #define IS_LIST(v) ((v).o != NULL && (v).o->kind == O_LIST)
+ #define IS_FN(v) ((v).o != NULL && (v).o->kind == O_FN)
++#define IS_DICT(v) ((v).o != NULL && (v).o->kind == O_DICT)
++#define IS_KEY(v) ((v).o == NULL || (v).o->kind == O_STR) /* may be a dictionary key */
+ #define AS_STR(v) ((Str *)(v).o)
+ #define AS_LIST(v) ((List *)(v).o)
+ #define AS_FN(v) ((Func *)(v).o)
++#define AS_DICT(v) ((Dict *)(v).o)
+ 
+ typedef struct {
+     Obj h;
+@@ -124,6 +128,42 @@ typedef struct {
+     Value caps[];
+ } Func;
+ 
++/*
++ * A dictionary is a persistent treap: a search tree ordered by key (integers
++ * before strings) that is also a heap on `prio`, a hash of the key, which
++ * keeps it balanced whatever the order of insertion. Nodes never change once
++ * made; `put` and `remove` copy the path from the root to the key and share
++ * everything else, so each costs O(log n) time and space and every older
++ * version stays valid. A node only refers to values and nodes that existed
++ * before it, so a dictionary can be part of a reference cycle only through a
++ * list buffer, and the list invariant above rules that out.
++ *
++ * `seq` numbers the keys in insertion order; a key keeps its number when its
++ * value is replaced. Walking a dictionary in that order uses `order`, the
++ * nodes sorted by `seq`, built the first time it is needed.
++ *
++ * `has_refs` and `has_fn` describe the whole subtree and play the roles of
++ * the buffer flags of the same names. A list stored in a node has its buffer
++ * marked `nested`, which keeps `has_fn` exact for ever.
++ */
++typedef struct DNode {
++    Obj h;
++    Value key, val;
++    uint64_t seq;  /* insertion order of the key */
++    uint64_t prio; /* heap priority: a hash of the key */
++    struct DNode *left, *right;
++    int has_refs; /* some value below is a list, or a function with captures */
++    int has_fn;   /* a function may be reachable from some value below */
++} DNode;
++
++typedef struct {
++    Obj h;
++    DNode *root;       /* NULL exactly when len == 0 */
++    size_t len;
++    uint64_t next_seq; /* greater than every seq in the tree */
++    DNode **order;     /* lazily built: the nodes in insertion order */
++} Dict;
++
+ static Func *func_alloc(size_t ncap) {
+     Func *f = (Func *)xrealloc(NULL, sizeof(Func) + ncap * sizeof(Value));
+     f->h.ref = 1;
+@@ -164,6 +204,14 @@ static inline void drop_ref(Value v) {
+     }
+ }
+ 
++/* The same for a reference to a dictionary node (which may be absent). */
++static inline void drop_node(DNode *n) {
++    if (n && --n->h.ref == 0) {
++        GROW(freeq, capfreeq, nfreeq + 1, Obj *);
++        freeq[nfreeq++] = &n->h;
++    }
++}
++
+ /* Frees an object whose count reached zero. Iterative: values nest deeply. */
+ static void obj_free(Obj *o) {
+     if (o->kind == O_STR) {
+@@ -178,6 +226,18 @@ static void obj_free(Obj *o) {
+             Func *f = (Func *)o;
+             for (size_t k = 0; k < f->ncap; k++) drop_ref(f->caps[k]);
+             free(f);
++        } else if (o->kind == O_DICT) {
++            Dict *d = (Dict *)o;
++            drop_node(d->root);
++            free(d->order);
++            free(d);
++        } else if (o->kind == O_DNODE) {
++            DNode *n = (DNode *)o;
++            drop_ref(n->key);
++            drop_ref(n->val);
++            drop_node(n->left);
++            drop_node(n->right);
++            free(n);
+         } else {
+             LBuf *b = ((List *)o)->buf;
+             free(o);
+@@ -199,6 +259,7 @@ static inline void retain(Value v) {
+ 
+ static Str *empty_str;   /* shared "" */
+ static List *empty_list; /* shared [] */
++static Dict *empty_dict; /* shared {} */
+ 
+ /*
+  * Length in bytes of the character at s (avail >= 1 bytes remain): a
+@@ -227,11 +288,13 @@ static size_t utf8_unit(const unsigned char *s, size_t avail) {
+ /* B_MAP and later call functions themselves; see the VM. */
+ enum {
+     B_NONE, B_ABS, B_MIN, B_MAX, B_GCD, B_LEN, B_STR, B_INT, B_PUSH, B_SLICE, B_RANGE,
++    B_KEYS, B_VALUES, B_ITEMS, B_HAS, B_PUT, B_REMOVE,
+     B_MAP, B_FILTER, B_FOLD, B_SORT, B_COUNT
+ };
+ 
+ static const char *const builtin_name[B_COUNT] = {
+     "", "abs", "min", "max", "gcd", "len", "str", "int", "push", "slice", "range",
++    "keys", "values", "items", "has", "put", "remove",
+     "map", "filter", "fold", "sort",
+ };
+ 
+@@ -313,6 +376,7 @@ enum {
+     T_PLUS, T_MINUS, T_STAR, T_SLASH, T_PERCENT, T_POW,
+     T_EQ, T_NE, T_LT, T_LE, T_GT, T_GE,
+     T_ASSIGN, T_LPAREN, T_RPAREN, T_COMMA, T_LBRACKET, T_RBRACKET, T_ARROW,
++    T_LBRACE, T_RBRACE, T_COLON,
+     T_BAD,   /* a character that is not part of any token */
+     T_BIGINT, /* integer literal out of range */
+     T_BADESC, /* string literal with a bad escape; positioned at the backslash */
+@@ -488,6 +552,9 @@ static void advance(void) {
+     case ',': type = T_COMMA; break;
+     case '[': type = T_LBRACKET; break;
+     case ']': type = T_RBRACKET; break;
++    case '{': type = T_LBRACE; break;
++    case '}': type = T_RBRACE; break;
++    case ':': type = T_COLON; break;
+     case '*':
+         if (c2 == '*') { type = T_POW; len = 2; } else type = T_STAR;
+         break;
+@@ -528,6 +595,8 @@ enum {
+     OP_BIND,    /* move the top of the stack into a new local */
+     OP_UNBIND,  /* drop the newest local */
+     OP_MKLIST,  /* replace the top a values by a list of them */
++    OP_CHECKKEY, /* the top of the stack must be an integer or a string */
++    OP_MKDICT,  /* replace the top a key/value pairs by a dictionary of them */
+     OP_INDEX,   /* x i -> x[i] */
+     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD, OP_POW, OP_NEG,
+     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+@@ -542,7 +611,7 @@ enum {
+ 
+ enum {
+     E_OVERFLOW, E_DIVZERO, E_NEGEXP, E_UNDEF, E_NOTFN, E_ARGS, E_DEPTH,
+-    E_TYPE, E_NEGREP, E_TOOLONG, E_BADINT, E_LISTLONG, E_INDEX
++    E_TYPE, E_NEGREP, E_TOOLONG, E_BADINT, E_LISTLONG, E_INDEX, E_KEY
+ };
+ 
+ static const char *const errmsg[] = {
+@@ -550,7 +619,7 @@ static const char *const errmsg[] = {
+     "not a function",   "wrong number of arguments",
+     "recursion limit",  "type error",       "negative repeat count",
+     "string too long",  "invalid integer",  "list too long",
+-    "index out of range",
++    "index out of range", "key not found",
+ };
+ 
+ typedef struct {
+@@ -790,7 +859,8 @@ enum {
+     K_INDEX,    /* postfix "[" expr */
+     K_LET_VAL,  /* "let" NAME "=" expr; a = the name's symbol */
+     K_LET_BODY, /* "in" expr */
+-    K_FN_BODY   /* "fn" "(" params ")" "=>" expr; a = JMP over the body */
++    K_FN_BODY,  /* "fn" "(" params ")" "=>" expr; a = JMP over the body */
++    K_DICT      /* "{" entries; mode = 1 while the value of an entry is read */
+ };
+ 
+ enum { P_OR = 1, P_AND, P_NOT, P_CMP, P_SUM, P_PROD, P_NEG, P_POW };
+@@ -805,8 +875,8 @@ typedef struct {
+     int prec;      /* operators only */
+     int op;        /* K_BIN: opcode */
+     int a;         /* jump to patch, symbol, or K_CALL: built-in id */
+-    int mode;      /* K_CALL: CALL_* */
+-    int argc;      /* K_CALL, K_LIST: arguments / elements completed so far */
++    int mode;      /* K_CALL: CALL_*; K_DICT: 0 reading a key, 1 reading a value */
++    int argc;      /* K_CALL, K_LIST, K_DICT: arguments / elements / entries completed */
+     int line, col; /* position for runtime errors */
+ } PEnt;
+ 
+@@ -953,6 +1023,17 @@ static void parse_expr(void) {
+                 allow = 0;
+                 continue;
+             }
++            if (t.type == T_LBRACE) {
++                advance();
++                if (tok.type == T_RBRACE) {
++                    emit(OP_MKDICT, 0, 0, t.line, t.col);
++                    advance();
++                    break;
++                }
++                ppush(K_DICT, 0, t.line, t.col);
++                allow = 0;
++                continue;
++            }
+             if (t.type == T_MINUS) {
+                 ppush(K_NEG, P_NEG, t.line, t.col);
+                 advance();
+@@ -1113,6 +1194,28 @@ static void parse_expr(void) {
+                 advance();
+                 continue;
+             }
++            if (e->kind == K_DICT) {
++                if (e->mode == 0) {
++                    if (t.type != T_COLON) syntax_error(&t, "expected ':'");
++                    emit(OP_CHECKKEY, 0, 0, t.line, t.col); /* errors point at ":" */
++                    e->mode = 1;
++                    advance();
++                    allow = 0;
++                    break;
++                }
++                e->argc++;
++                if (t.type == T_COMMA) {
++                    e->mode = 0;
++                    advance();
++                    allow = 0;
++                    break;
++                }
++                if (t.type != T_RBRACE) syntax_error(&t, "expected ',' or '}'");
++                emit(OP_MKDICT, e->argc, 0, e->line, e->col);
++                psp--;
++                advance();
++                continue;
++            }
+             if (e->kind == K_INDEX) {
+                 if (t.type != T_RBRACKET) syntax_error(&t, "expected ']'");
+                 emit(OP_INDEX, 0, 0, e->line, e->col); /* errors point at "[" */
+@@ -1428,6 +1531,12 @@ static inline void lbuf_note(LBuf *b, Value v) {
+             c->nested = 1;
+             if (c->has_fn) b->has_fn = 1;
+         }
++    } else if (v.o->kind == O_DICT) {
++        const DNode *r = AS_DICT(v)->root;
++        if (r) {
++            if (r->has_refs) b->has_refs = 1;
++            if (r->has_fn) b->has_fn = 1;
++        }
+     } else {
+         b->has_fn = 1;
+         if (AS_FN(v)->ncap) b->has_refs = 1;
+@@ -1522,8 +1631,19 @@ static int grows_front(const List *l) {
+  * of every buffer it meets. It is bounded: when the budget runs out the
+  * answer is a cautious yes.
+  */
++static int value_may_ref(Value v, const LBuf *t, int *budget);
++
++/* The same question for the values of a dictionary's subtree. */
++static int node_may_ref(const DNode *n, const LBuf *t, int *budget) {
++    if (!n || !n->has_refs) return 0;
++    if (--*budget < 0) return 1;
++    return value_may_ref(n->val, t, budget) || node_may_ref(n->left, t, budget) ||
++           node_may_ref(n->right, t, budget);
++}
++
+ static int value_may_ref(Value v, const LBuf *t, int *budget) {
+     if (!v.o || v.o->kind == O_STR) return 0;
++    if (v.o->kind == O_DICT) return node_may_ref(AS_DICT(v)->root, t, budget);
+     if (v.o->kind == O_FN) {
+         const Func *f = AS_FN(v);
+         for (size_t k = 0; k < f->ncap; k++) {
+@@ -1559,6 +1679,7 @@ static int elems_may_ref(const List *l, const LBuf *t, int *budget) {
+ static inline int brings_fn(Value v) {
+     if (!v.o || v.o->kind == O_STR) return 0;
+     if (v.o->kind == O_FN) return 1;
++    if (v.o->kind == O_DICT) return AS_DICT(v)->root && AS_DICT(v)->root->has_fn;
+     return AS_LIST(v)->buf && AS_LIST(v)->buf->has_fn;
+ }
+ 
+@@ -1672,33 +1793,248 @@ static List *list_range(int64_t first, size_t count) {
+     return list_window(n, 0, count);
+ }
+ 
+-/* ------------------------------------------------- walking nested lists */
++/* --------------------------------------------------------- dictionaries */
+ 
+-/* Explicit stack for walking lists inside lists without C recursion. */
++/* Order of keys in the tree: integers by value, then strings by code points. */
++static int key_cmp(Value a, Value b) {
++    if (!a.o) return b.o ? -1 : (a.i < b.i ? -1 : a.i > b.i);
++    if (!b.o) return 1;
++    if (a.o == b.o) return 0;
++    return str_compare(AS_STR(a), AS_STR(b));
++}
++
++static uint64_t key_prio(Value k) {
++    uint64_t x = k.o ? hash_bytes(AS_STR(k)->data, AS_STR(k)->len) ^ 0x9E3779B97F4A7C15ULL
++                     : (uint64_t)k.i;
++    x += 0x9E3779B97F4A7C15ULL;
++    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
++    return x ^ (x >> 31);
++}
++
++static inline DNode *node_share(DNode *n) {
++    if (n) n->h.ref++;
++    return n;
++}
++
++static inline void node_release(DNode *n) {
++    if (n && --n->h.ref == 0) obj_free(&n->h);
++}
++
++/*
++ * A new node (one reference). Takes its own references to key and val, and
++ * takes over the caller's references to the two subtrees.
++ */
++static DNode *node_new(Value key, Value val, uint64_t seq, uint64_t prio, DNode *left,
++                       DNode *right) {
++    DNode *n = (DNode *)xrealloc(NULL, sizeof(DNode));
++    n->h.ref = 1;
++    n->h.kind = O_DNODE;
++    retain(key);
++    retain(val);
++    n->key = key;
++    n->val = val;
++    n->seq = seq;
++    n->prio = prio;
++    n->left = left;
++    n->right = right;
++    n->has_refs = (left && left->has_refs) || (right && right->has_refs);
++    n->has_fn = (left && left->has_fn) || (right && right->has_fn);
++    if (val.o && val.o->kind != O_STR) {
++        if (val.o->kind == O_LIST) {
++            LBuf *c = AS_LIST(val)->buf;
++            if (c) {
++                n->has_refs = 1;
++                c->nested = 1;
++                if (c->has_fn) n->has_fn = 1;
++            }
++        } else if (val.o->kind == O_DICT) {
++            const DNode *r = AS_DICT(val)->root;
++            if (r) {
++                if (r->has_refs) n->has_refs = 1;
++                if (r->has_fn) n->has_fn = 1;
++            }
++        } else {
++            n->has_fn = 1;
++            if (AS_FN(val)->ncap) n->has_refs = 1;
++        }
++    }
++    return n;
++}
++
++static const DNode *node_find(const DNode *t, Value key) {
++    while (t) {
++        int c = key_cmp(key, t->key);
++        if (c == 0) return t;
++        t = c < 0 ? t->left : t->right;
++    }
++    return NULL;
++}
++
++/*
++ * Splits tree t, which does not hold `key`, into the keys below it (*l) and
++ * above it (*r); both are new references. t itself is left as it was.
++ */
++static void node_split(DNode *t, Value key, DNode **l, DNode **r) {
++    if (!t) {
++        *l = *r = NULL;
++        return;
++    }
++    if (key_cmp(key, t->key) < 0) {
++        DNode *lr;
++        node_split(t->left, key, l, &lr);
++        *r = node_new(t->key, t->val, t->seq, t->prio, lr, node_share(t->right));
++    } else {
++        DNode *rl;
++        node_split(t->right, key, &rl, r);
++        *l = node_new(t->key, t->val, t->seq, t->prio, node_share(t->left), rl);
++    }
++}
++
++/*
++ * A new reference to tree t with `key` set to `val`. A key already present
++ * keeps its seq; a new one gets `seq`. Equal keys have equal priorities, so
++ * a key with a priority above the root's cannot be in the tree.
++ */
++static DNode *node_insert(DNode *t, Value key, uint64_t prio, Value val, uint64_t seq) {
++    if (!t || prio > t->prio) {
++        DNode *l, *r;
++        node_split(t, key, &l, &r);
++        return node_new(key, val, seq, prio, l, r);
++    }
++    int c = key_cmp(key, t->key);
++    if (c == 0)
++        return node_new(t->key, val, t->seq, t->prio, node_share(t->left), node_share(t->right));
++    if (c < 0)
++        return node_new(t->key, t->val, t->seq, t->prio, node_insert(t->left, key, prio, val, seq),
++                        node_share(t->right));
++    return node_new(t->key, t->val, t->seq, t->prio, node_share(t->left),
++                    node_insert(t->right, key, prio, val, seq));
++}
++
++/* A new reference to the tree of a's keys and b's keys, all of a's being smaller. */
++static DNode *node_merge(DNode *a, DNode *b) {
++    if (!a) return node_share(b);
++    if (!b) return node_share(a);
++    if (a->prio >= b->prio)
++        return node_new(a->key, a->val, a->seq, a->prio, node_share(a->left),
++                        node_merge(a->right, b));
++    return node_new(b->key, b->val, b->seq, b->prio, node_merge(a, b->left), node_share(b->right));
++}
++
++/* A new reference to tree t, which holds `key`, without it. */
++static DNode *node_remove(DNode *t, Value key) {
++    int c = key_cmp(key, t->key);
++    if (c == 0) return node_merge(t->left, t->right);
++    if (c < 0)
++        return node_new(t->key, t->val, t->seq, t->prio, node_remove(t->left, key),
++                        node_share(t->right));
++    return node_new(t->key, t->val, t->seq, t->prio, node_share(t->left),
++                    node_remove(t->right, key));
++}
++
++/* A dictionary (one reference) that takes over the reference to its tree. */
++static Dict *dict_new(DNode *root, size_t len, uint64_t next_seq) {
++    Dict *d = (Dict *)xrealloc(NULL, sizeof(Dict));
++    d->h.ref = 1;
++    d->h.kind = O_DICT;
++    d->root = root;
++    d->len = len;
++    d->next_seq = next_seq;
++    d->order = NULL;
++    return d;
++}
++
++/* d with key set to val, as an owned value. */
++static Value dict_put(const Dict *d, Value key, Value val) {
++    const DNode *old = node_find(d->root, key);
++    DNode *root = node_insert(d->root, key, key_prio(key), val, d->next_seq);
++    return obj_value(dict_new(root, d->len + (old == NULL), d->next_seq + (old == NULL)));
++}
++
++/* d without key, as an owned value. */
++static Value dict_remove(Dict *d, Value key) {
++    if (!node_find(d->root, key)) return share(d);
++    if (d->len == 1) return share(empty_dict);
++    return obj_value(dict_new(node_remove(d->root, key), d->len - 1, d->next_seq));
++}
++
++static DNode **node_collect(DNode *t, DNode **out) {
++    for (; t; t = t->right) {
++        out = node_collect(t->left, out);
++        *out++ = t;
++    }
++    return out;
++}
++
++static int seq_cmp(const void *a, const void *b) {
++    uint64_t x = (*(DNode *const *)a)->seq, y = (*(DNode *const *)b)->seq;
++    return x < y ? -1 : x > y;
++}
++
++/* Puts every node of t at the index of its seq. */
++static void node_place(DNode *t, DNode **slots) {
++    for (; t; t = t->right) {
++        node_place(t->left, slots);
++        slots[t->seq] = t;
++    }
++}
++
++/* The nodes of d in insertion order (NULL when d is empty). */
++static DNode **dict_order(Dict *d) {
++    if (!d->order && d->len) {
++        d->order = (DNode **)xrealloc(NULL, d->len * sizeof(DNode *));
++        if (d->next_seq / 4 <= d->len) {
++            /* few numbers are unused: lay the nodes out by number, then close
++               the gaps */
++            size_t n = (size_t)d->next_seq, k = 0;
++            DNode **slots = (DNode **)xrealloc(NULL, n * sizeof(DNode *));
++            memset(slots, 0, n * sizeof(DNode *));
++            node_place(d->root, slots);
++            for (size_t j = 0; j < n; j++)
++                if (slots[j]) d->order[k++] = slots[j];
++            free(slots);
++        } else {
++            node_collect(d->root, d->order);
++            qsort(d->order, d->len, sizeof(DNode *), seq_cmp);
++        }
++    }
++    return d->order;
++}
++
++/* ---------------------------------------------- walking nested values */
++
++/* Explicit stack for walking lists and dictionaries inside one another
++   without C recursion. */
+ typedef struct {
+-    const Value *pa, *pb; /* next elements (pb: second list, when comparing) */
+-    size_t n;             /* elements left */
++    const Value *pa, *pb; /* list: next elements (pb: second list, when comparing) */
++    DNode **ord;          /* dictionary: next entry, in insertion order; else NULL */
++    const Dict *other;    /* dictionary, when comparing: the second one */
++    size_t n;             /* elements or entries left */
+ } Walk;
+ 
+ static Walk *wstack;
+ static size_t capwstack;
+ 
+ /*
+- * Equality as == defines it: 1 for the same kind and the same contents, 0
+- * otherwise, and -1 when a function turns up among the values compared
+- * before an unequal pair settles the answer (a type error).
++ * Equality as == defines it: 1 for the same contents, 0 otherwise, and -1
++ * (a type error) when two values of different kinds, or a function, turn up
++ * among the pairs compared before an unequal pair settles the answer. Pairs
++ * are compared in order: list elements from the first, dictionary values in
++ * the key order of the left dictionary. Lists of different lengths and
++ * dictionaries with different key sets are unequal without a look inside.
+  */
+ static int values_equal(Value a, Value b) {
+     size_t sp = 0;
+     for (;;) {
+-        if (IS_FN(a) || IS_FN(b)) return -1;
+         if (!a.o || !b.o) {
+-            if (a.o || b.o || a.i != b.i) return 0;
+-        } else if (a.o->kind != b.o->kind) {
+-            return 0;
++            if (a.o || b.o) return -1;
++            if (a.i != b.i) return 0;
++        } else if (a.o->kind != b.o->kind || a.o->kind == O_FN) {
++            return -1;
+         } else if (a.o->kind == O_STR) {
+             if (a.o != b.o && !str_equal(AS_STR(a), AS_STR(b))) return 0;
+-        } else {
++        } else if (a.o->kind == O_LIST) {
+             const List *x = AS_LIST(a), *y = AS_LIST(b);
+             if (x->len != y->len) return 0;
+             /* the same window of the same buffer needs no walk, unless a
+@@ -1707,6 +2043,25 @@ static int values_equal(Value a, Value b) {
+                 GROW(wstack, capwstack, sp + 1, Walk);
+                 wstack[sp].pa = list_items(x);
+                 wstack[sp].pb = list_items(y);
++                wstack[sp].ord = NULL;
++                wstack[sp].other = NULL;
++                wstack[sp].n = x->len;
++                sp++;
++            }
++        } else {
++            Dict *x = AS_DICT(a);
++            const Dict *y = AS_DICT(b);
++            if (x->len != y->len) return 0;
++            /* the same tree likewise */
++            if (x->len && !(x->root == y->root && !x->root->has_fn)) {
++                DNode **ord = dict_order(x);
++                if (x->root != y->root)
++                    for (size_t k = 0; k < x->len; k++)
++                        if (!node_find(y->root, ord[k]->key)) return 0;
++                GROW(wstack, capwstack, sp + 1, Walk);
++                wstack[sp].pa = wstack[sp].pb = NULL;
++                wstack[sp].ord = ord;
++                wstack[sp].other = y;
+                 wstack[sp].n = x->len;
+                 sp++;
+             }
+@@ -1718,8 +2073,14 @@ static int values_equal(Value a, Value b) {
+                 sp--;
+                 continue;
+             }
+-            a = *w->pa++;
+-            b = *w->pb++;
++            if (w->ord) {
++                const DNode *n = *w->ord++;
++                a = n->val;
++                b = node_find(w->other->root, n->key)->val;
++            } else {
++                a = *w->pa++;
++                b = *w->pb++;
++            }
+             w->n--;
+             break;
+         }
+@@ -1743,6 +2104,44 @@ static inline void sink_put(Sink *s, const void *p, size_t n, size_t ncp) {
+     s->ncp += ncp;
+ }
+ 
++static void put_int(Sink *s, int64_t v) {
++    char buf[INT_BUF];
++    char *p = format_int(v, buf);
++    size_t n = (size_t)(buf + INT_BUF - p);
++    sink_put(s, p, n, n);
++}
++
++/* A string as it is written inside a list or a dictionary: quoted, escaped. */
++static void put_quoted(Sink *s, const Str *str) {
++    const unsigned char *p = str->data, *end = p + str->len, *run = p;
++    size_t escaped = 0;
++    sink_put(s, "\"", 1, 1);
++    for (; p < end; p++) {
++        const char *esc;
++        switch (*p) {
++        case '\\': esc = "\\\\"; break;
++        case '"':  esc = "\\\""; break;
++        case '\n': esc = "\\n"; break;
++        case '\t': esc = "\\t"; break;
++        default: continue;
++        }
++        if (p > run) sink_put(s, run, (size_t)(p - run), 0);
++        sink_put(s, esc, 2, 2);
++        escaped++;
++        run = p + 1;
++    }
++    if (p > run) sink_put(s, run, (size_t)(p - run), 0);
++    if (!s->f) s->ncp += str->ncp - escaped; /* the characters written as they are */
++    sink_put(s, "\"", 1, 1);
++}
++
++/* A dictionary key and the ": " after it. */
++static void put_key(Sink *s, Value key) {
++    if (key.o) put_quoted(s, AS_STR(key));
++    else put_int(s, key.i);
++    sink_put(s, ": ", 2, 2);
++}
++
+ /*
+  * Produces the text `print` writes for v. Gives up and returns 0 as soon as
+  * more than `limit` code points have been produced (buffer and measuring
+@@ -1752,13 +2151,27 @@ static int render(Value v, Sink *s, size_t limit) {
+     size_t sp = 0;
+     for (;;) {
+         if (!v.o) {
+-            char buf[INT_BUF];
+-            char *p = format_int(v.i, buf);
+-            size_t n = (size_t)(buf + INT_BUF - p);
+-            sink_put(s, p, n, n);
++            put_int(s, v.i);
+         } else if (v.o->kind == O_STR) {
+             const Str *str = AS_STR(v);
+-            if (str->len) sink_put(s, str->data, str->len, str->ncp);
++            if (sp) put_quoted(s, str); /* inside a list or a dictionary */
++            else if (str->len) sink_put(s, str->data, str->len, str->ncp);
++        } else if (v.o->kind == O_DICT) {
++            Dict *d = AS_DICT(v);
++            if (d->len) {
++                sink_put(s, "{", 1, 1);
++                GROW(wstack, capwstack, sp + 1, Walk);
++                wstack[sp].pa = wstack[sp].pb = NULL;
++                wstack[sp].ord = dict_order(d);
++                wstack[sp].other = NULL;
++                wstack[sp].n = d->len - 1;
++                const DNode *n = *wstack[sp].ord++;
++                sp++;
++                put_key(s, n->key);
++                v = n->val;
++                continue;
++            }
++            sink_put(s, "{}", 2, 2);
+         } else if (v.o->kind == O_FN) {
+             const Func *f = AS_FN(v);
+             const void *name = NULL;
+@@ -1783,6 +2196,8 @@ static int render(Value v, Sink *s, size_t limit) {
+                 GROW(wstack, capwstack, sp + 1, Walk);
+                 wstack[sp].pa = list_items(l);
+                 wstack[sp].pb = NULL;
++                wstack[sp].ord = NULL;
++                wstack[sp].other = NULL;
+                 wstack[sp].n = l->len - 1;
+                 v = *wstack[sp].pa++;
+                 sp++;
+@@ -1794,12 +2209,18 @@ static int render(Value v, Sink *s, size_t limit) {
+             if (sp == 0) return s->ncp <= limit;
+             Walk *w = &wstack[sp - 1];
+             if (w->n == 0) {
+-                sink_put(s, "]", 1, 1);
++                sink_put(s, w->ord ? "}" : "]", 1, 1);
+                 sp--;
+                 continue;
+             }
+             sink_put(s, ", ", 2, 2);
+-            v = *w->pa++;
++            if (w->ord) {
++                const DNode *n = *w->ord++;
++                put_key(s, n->key);
++                v = n->val;
++            } else {
++                v = *w->pa++;
++            }
+             w->n--;
+             break;
+         }
+@@ -1908,6 +2329,7 @@ static Value call_builtin(const Ins *i, int id, const Value *args, int argc) {
+         if (argc != 1) runtime_error(i, E_ARGS);
+         if (!args[0].o || args[0].o->kind == O_FN) runtime_error(i, E_TYPE);
+         if (args[0].o->kind == O_STR) return int_value((int64_t)AS_STR(args[0])->ncp);
++        if (args[0].o->kind == O_DICT) return int_value((int64_t)AS_DICT(args[0])->len);
+         return int_value((int64_t)AS_LIST(args[0])->len);
+     case B_STR: {
+         if (argc != 1) runtime_error(i, E_ARGS);
+@@ -1920,8 +2342,8 @@ static Value call_builtin(const Ins *i, int id, const Value *args, int argc) {
+             return obj_value(r);
+         }
+         if (args[0].o->kind == O_STR) return share(args[0].o);
+-        /* a list or a function: measure first, so that a text too long is
+-           never built */
++        /* a list, a dictionary or a function: measure first, so that a text
++           too long is never built */
+         Sink measure = {NULL, NULL, 0, 0};
+         if (!render(args[0], &measure, MAX_STRLEN)) runtime_error(i, E_TOOLONG);
+         Str *r = str_alloc(measure.bytes, measure.ncp);
+@@ -1946,7 +2368,8 @@ static Value call_builtin(const Ins *i, int id, const Value *args, int argc) {
+     }
+     case B_SLICE: {
+         if (argc != 3) runtime_error(i, E_ARGS);
+-        if (!args[0].o || args[0].o->kind == O_FN || args[1].o || args[2].o)
++        if (!args[0].o || (args[0].o->kind != O_STR && args[0].o->kind != O_LIST) || args[1].o ||
++            args[2].o)
+             runtime_error(i, E_TYPE);
+         if (args[0].o->kind == O_STR) {
+             Str *s = AS_STR(args[0]);
+@@ -1968,6 +2391,47 @@ static Value call_builtin(const Ins *i, int id, const Value *args, int argc) {
+         if (count > MAX_LISTLEN) runtime_error(i, E_LISTLONG);
+         return obj_value(list_range(args[0].i, (size_t)count));
+     }
++    case B_KEYS:
++    case B_VALUES:
++    case B_ITEMS: {
++        if (argc != 1) runtime_error(i, E_ARGS);
++        if (!IS_DICT(args[0])) runtime_error(i, E_TYPE);
++        Dict *d = AS_DICT(args[0]);
++        if (d->len == 0) return share(empty_list);
++        if (d->len > MAX_LISTLEN) runtime_error(i, E_LISTLONG);
++        DNode **ord = dict_order(d);
++        LBuf *b = lbuf_new(d->len);
++        for (size_t k = 0; k < d->len; k++) {
++            Value v;
++            if (id == B_ITEMS) {
++                Value pair[2];
++                pair[0] = ord[k]->key;
++                pair[1] = ord[k]->val;
++                retain(pair[0]);
++                retain(pair[1]);
++                v = list_from_values(pair, 2);
++            } else {
++                v = id == B_KEYS ? ord[k]->key : ord[k]->val;
++                retain(v);
++            }
++            if (v.o) lbuf_note(b, v);
++            b->items[k] = v;
++        }
++        b->hi = d->len;
++        return obj_value(list_window(b, 0, d->len));
++    }
++    case B_HAS:
++        if (argc != 2) runtime_error(i, E_ARGS);
++        if (!IS_DICT(args[0]) || !IS_KEY(args[1])) runtime_error(i, E_TYPE);
++        return int_value(node_find(AS_DICT(args[0])->root, args[1]) != NULL);
++    case B_PUT:
++        if (argc != 3) runtime_error(i, E_ARGS);
++        if (!IS_DICT(args[0]) || !IS_KEY(args[1])) runtime_error(i, E_TYPE);
++        return dict_put(AS_DICT(args[0]), args[1], args[2]);
++    case B_REMOVE:
++        if (argc != 2) runtime_error(i, E_ARGS);
++        if (!IS_DICT(args[0]) || !IS_KEY(args[1])) runtime_error(i, E_TYPE);
++        return dict_remove(AS_DICT(args[0]), args[1]);
+     case B_SORT: {
+         /* without a key; any other argument count is wrong here */
+         if (argc != 1) runtime_error(i, E_ARGS);
+@@ -1992,7 +2456,8 @@ static Value binop_obj(const Ins *i, Value a, Value b) {
+     Value r;
+     switch (i->op) {
+     case OP_ADD:
+-        if (!a.o || !b.o || a.o->kind != b.o->kind || a.o->kind == O_FN)
++        if (!a.o || !b.o || a.o->kind != b.o->kind ||
++            (a.o->kind != O_STR && a.o->kind != O_LIST))
+             runtime_error(i, E_TYPE);
+         if (a.o->kind == O_STR) {
+             const Str *x = AS_STR(a), *y = AS_STR(b);
+@@ -2019,7 +2484,7 @@ static Value binop_obj(const Ins *i, Value a, Value b) {
+         if (a.o && b.o) runtime_error(i, E_TYPE);
+         Obj *o = a.o ? a.o : b.o;
+         int64_t count = a.o ? b.i : a.i;
+-        if (o->kind == O_FN) runtime_error(i, E_TYPE);
++        if (o->kind != O_STR && o->kind != O_LIST) runtime_error(i, E_TYPE);
+         if (count < 0) runtime_error(i, E_NEGREP);
+         if (o->kind == O_STR) {
+             const Str *src_ = (const Str *)o;
+@@ -2255,8 +2720,48 @@ static void run(int pc) {
+             sp++;
+             break;
+         }
++        case OP_CHECKKEY:
++            if (!IS_KEY(st[sp - 1])) runtime_error(i, E_TYPE);
++            break;
++        case OP_MKDICT: {
++            size_t n = (size_t)i->a;
++            if (n == 0) {
++                ROOM();
++                st[sp++] = share(empty_dict);
++                break;
++            }
++            /* a key written twice keeps its first position, takes the later value */
++            Value *e = st + sp - 2 * n;
++            DNode *root = NULL;
++            size_t len = 0;
++            for (size_t k = 0; k < n; k++) {
++                Value key = e[2 * k], val = e[2 * k + 1];
++                int isnew = node_find(root, key) == NULL;
++                DNode *nr = node_insert(root, key, key_prio(key), val, (uint64_t)len);
++                node_release(root);
++                root = nr;
++                len += (size_t)isnew;
++                release(key);
++                release(val);
++            }
++            sp -= 2 * n;
++            st[sp++] = obj_value(dict_new(root, len, (uint64_t)len));
++            break;
++        }
+         case OP_INDEX: {
+             Value x = st[sp - 2], ix = st[sp - 1], r;
++            if (IS_DICT(x)) {
++                if (!IS_KEY(ix)) runtime_error(i, E_TYPE);
++                const DNode *n = node_find(AS_DICT(x)->root, ix);
++                if (!n) runtime_error(i, E_KEY);
++                r = n->val;
++                retain(r);
++                release(x);
++                release(ix);
++                sp--;
++                st[sp - 1] = r;
++                break;
++            }
+             if (!x.o || x.o->kind == O_FN || ix.o) runtime_error(i, E_TYPE);
+             int64_t k = ix.i;
+             if (x.o->kind == O_STR) {
+@@ -2593,6 +3098,7 @@ int main(int argc, char **argv) {
+     empty_list->buf = NULL;
+     empty_list->off = 0;
+     empty_list->len = 0;
++    empty_dict = dict_new(NULL, 0, 0);
+ 
+     while (lpos < srclen) parse_line();
+ 
+diff --git a/tests/edge.py b/tests/edge.py
+index 74ac5f0..af6f770 100644
+--- a/tests/edge.py
++++ b/tests/edge.py
+@@ -275,8 +275,12 @@ CASES = [
+     ('print (1 + "a") + (1/0)\n', "", 1, "error: 1:10: type error"),
+     ('print "a" < (1/0)\n', "", 1, "error: 1:15: division by zero"),
+     # ---- strings: comparisons
+-    ('print 1 == "1", 1 != "1", "1" == 1, "1" != 1, "a" == "a", "a" != "a", "" == "", "a" == "ab", "" == 0\n',
+-     "0 1 0 1 1 0 1 0 0\n", 0, None),
++    ('print "a" == "a", "a" != "a", "" == "", "a" == "ab"\n', "1 0 1 0\n", 0, None),
++    ('print 1 == "1"\n', "", 1, "error: 1:9: type error"),
++    ('print 1 != "1"\n', "", 1, "error: 1:9: type error"),
++    ('print "1" == 1\n', "", 1, "error: 1:11: type error"),
++    ('print "1" != 1\n', "", 1, "error: 1:11: type error"),
++    ('print "" == 0\n', "", 1, "error: 1:10: type error"),
+     ('print "ab" < "abc", "Z" < "a", "" < "a", "a" < "", "b" > "abc", "a" <= "a", "a" >= "b", "abc" > "ab"\n',
+      "1 1 1 0 1 1 0 1\n", 0, None),
+     ('print "\u00e9" > "z", "\U0001f600" > "\u00e9", "\U0001f600" > "\uffff", "\u4e2d" < "\u00e9", "a\u00e9" < "a\u00e9b"\n',
+@@ -308,7 +312,8 @@ CASES = [
+     ('print if 1 then "y" else 1/0, if 0 then 1/0 else "n", if 1 then "a" else 2\n', "y n a\n", 0, None),
+     ('print if if 1 then "s" else 0 then 1 else 2\n', "", 1, "error: 1:7: type error"),
+     ('print if 1 then if "s" then 1 else 2 else 3\n', "", 1, "error: 1:17: type error"),
+-    ('print "a" < "b" and "c" < "d", "a" == 1 or "b" != 2\n', "1 1\n", 0, None),
++    ('print "a" < "b" and "c" < "d", "a" == "a" or "b" != 2\n', "1 1\n", 0, None),
++    ('print "a" < "b" and "c" < "d", "a" == 1 or "b" != 2\n', "", 1, "error: 1:36: type error"),
+     # ---- strings: built-ins
+     ('print len(""), len("abc"), len("a\\n\\t\\"\\\\"), len(str(-12)), len("ab" * 3 + "c")\n', "0 3 5 3 7\n", 0, None),
+     ('print len(1)\n', "", 1, "error: 1:7: type error"),
+@@ -331,8 +336,9 @@ CASES = [
+     ('print gcd("a")\n', "", 1, "error: 1:7: wrong number of arguments"),
+     (MIN + 'print str(5) + "!", str(-5), str("x"), str(0), str(m), str(9223372036854775807), str(str(1)), str("") + "|"\n',
+      "5! -5 x 0 -9223372036854775808 9223372036854775807 1 |\n", 0, None),
+-    ('print str(7) + str(8), str(1 + 2) * 2, len(str(-100)), str(007), str("a") == "a", str(1) == 1\n',
+-     "78 33 4 7 1 0\n", 0, None),
++    ('print str(7) + str(8), str(1 + 2) * 2, len(str(-100)), str(007), str("a") == "a", str(1) == "1"\n',
++     "78 33 4 7 1 1\n", 0, None),
++    ('print str(1) == 1\n', "", 1, "error: 1:14: type error"),
+     ('print int("123") + 1, int(-5), int("+5"), int("-0"), int("+0"), int("007"), int("-007"), int(int("3"))\n',
+      "124 -5 5 0 0 7 -7 3\n", 0, None),
+     ('print int("9223372036854775807"), int("-9223372036854775808"), int("+9223372036854775807"), '
+@@ -394,11 +400,11 @@ NEST = "fn nest(n, a) = if n == 0 then a else nest(n - 1, [a])\n"
+ 
+ LIST_CASES = [
+     # printing
+-    ('print [1, "a b", [2, []]]\n', "[1, a b, [2, []]]\n", 0, None),
+-    ('print [], [[]], [[], []], [""], ["", ""], [[""]]\n', "[] [[]] [[], []] [] [, ] [[]]\n", 0, None),
++    ('print [1, "a b", [2, []]]\n', "[1, \"a b\", [2, []]]\n", 0, None),
++    ('print [], [[]], [[], []], [""], ["", ""], [[""]]\n', "[] [[]] [[], []] [\"\"] [\"\", \"\"] [[\"\"]]\n", 0, None),
+     ("print [-1, 9223372036854775807, -9223372036854775807 - 1]\n",
+      "[-1, 9223372036854775807, -9223372036854775808]\n", 0, None),
+-    ('print ["a\\nb", "t\\tq\\"", "\u00e9"], [007]\n', '[a\nb, t\tq", \u00e9] [7]\n', 0, None),
++    ('print ["a\\nb", "t\\tq\\"", "\u00e9"], [007]\n', '["a\\nb", "t\\tq\\"", "\u00e9"] [7]\n', 0, None),
+     ('print [1,2,3]\t,[ 4 , [ 5 ] ] # c ]\n', "[1, 2, 3] [4, [5]]\n", 0, None),
+     ("print [if 1 then 2 else 3, 4], [1, 2][if 0 then 0 else 1], [1 == 1, not 0, 1 and 2]\n",
+      "[2, 4] 2 [1, 1, 1]\n", 0, None),
+@@ -494,7 +500,7 @@ LIST_CASES = [
+     ("print [1] + [2, 3], [] + [], [1] + [], [] + [1], [[1]] + [[2]], [1] + [2] + [3]\n",
+      "[1, 2, 3] [] [1] [1] [[1], [2]] [1, 2, 3]\n", 0, None),
+     ('print [1, 2] * 2, 2 * [1, 2], [1] * 0, 0 * [1], [] * 5, 5 * [], [[1], "a"] * 2, [1] * 1\n',
+-     "[1, 2, 1, 2] [1, 2, 1, 2] [] [] [] [] [[1], a, [1], a] [1]\n", 0, None),
++     "[1, 2, 1, 2] [1, 2, 1, 2] [] [] [] [] [[1], \"a\", [1], \"a\"] [1]\n", 0, None),
+     ("print [1] * -1\n", "", 1, "error: 1:11: negative repeat count"),
+     ("print -1 * [1]\n", "", 1, "error: 1:10: negative repeat count"),
+     ("print [] * -1\n", "", 1, "error: 1:10: negative repeat count"),
+@@ -544,8 +550,13 @@ LIST_CASES = [
+     ("print 0 and [1], 1 or [], if 1 then [1] else 2, if 0 then 1 else [2], len([]) == 0 and 5\n",
+      "0 1 [1] [2] 1\n", 0, None),
+     # equality
+-    ('print [1, [2]] == [1, [2]], [1] != [1, 1], [1] == ["1"], [] == "", [] == 0, [1] == 1, 1 == [1], "" != []\n',
+-     "1 1 0 0 0 0 0 1\n", 0, None),
++    ('print [1, [2]] == [1, [2]], [1] != [1, 1], [1] == [2], [] == [[]]\n', "1 1 0 0\n", 0, None),
++    ('print [1] == ["1"]\n', "", 1, "error: 1:11: type error"),
++    ('print [] == ""\n', "", 1, "error: 1:10: type error"),
++    ('print [] == 0\n', "", 1, "error: 1:10: type error"),
++    ('print [1] == 1\n', "", 1, "error: 1:11: type error"),
++    ('print 1 == [1]\n', "", 1, "error: 1:9: type error"),
++    ('print "" != []\n', "", 1, "error: 1:10: type error"),
+     ('print [] == [], [] != [], ["a"] == ["a"], [1, 2] == [1, 3], [[1], 2] != [[1], 2], [1] == [1, 1], [[]] == [], [[]] == [[]]\n',
+      "1 0 1 0 0 0 0 1\n", 0, None),
+     ('print [1, "a", [2, "b"]] == [1, "a", [2, "b"]], [1, "a", [2, "b"]] == [1, "a", [2, "c"]], ["\u00e9"] == ["e"], [0] == [-0]\n',
+@@ -561,14 +572,14 @@ LIST_CASES = [
+     ("print len([1], [2])\n", "", 1, "error: 1:7: wrong number of arguments"),
+     ('print str([1, "a", [2]]), len(str([1, "a", [2]])), str([]) == "[]", len(str(["\u00e9"])), str([[]]) + "!", '
+      'str(["1"]) == str([1]), str([-5]), str([""])\n',
+-     "[1, a, [2]] 11 1 3 [[]]! 1 [-5] []\n", 0, None),
+-    ("print len(str([0] * 333333)), len(str([0] * 333332 + [10])), len(str([\"\"] * 500001))\n",
++     "[1, \"a\", [2]] 13 1 5 [[]]! 0 [-5] [\"\"]\n", 0, None),
++    ("print len(str([0] * 333333)), len(str([0] * 333332 + [10])), len(str([\"\"] * 250001))\n",
+      "", 1, "error: 1:66: string too long"),
+-    ("print len(str([0] * 333333)), len(str([0] * 333332 + [10])), len(str([\"\"] * 500000))\n",
++    ("print len(str([0] * 333333)), len(str([0] * 333332 + [10])), len(str([\"\"] * 250000))\n",
+      "999999 1000000 1000000\n", 0, None),
+     ("print 1\nprint len(str([0] * 333334))\n", "1\n", 1, "error: 2:11: string too long"),
+     ("print len(str([0] * 333332 + [100]))\n", "", 1, "error: 1:11: string too long"),
+-    ('let s = "a" * 999998\nprint len(str([s])), len(str(s))\nprint len(str([s, ""]))\n', "1000000 999998\n", 1,
++    ('let s = "a" * 999996\nprint len(str([s])), len(str(s))\nprint len(str([s, 1]))\n', "1000000 999996\n", 1,
+      "error: 3:11: string too long"),
+     ('let s = "a" * 1000000\nprint len(str(s)), len(s)\nprint str([s])\n', "1000000 1000000\n", 1,
+      "error: 3:7: string too long"),
+@@ -580,7 +591,7 @@ LIST_CASES = [
+     ("print gcd([1], 2)\n", "", 1, "error: 1:7: type error"),
+     # push
+     ('print push([], 1), push([1], [2]), push([1, 2], "x"), push(push([], 1), 2), push([[]], []), len(push([], []))\n',
+-     "[1] [1, [2]] [1, 2, x] [1, 2] [[], []] 1\n", 0, None),
++     "[1] [1, [2]] [1, 2, \"x\"] [1, 2] [[], []] 1\n", 0, None),
+     ("print push(1, 2)\n", "", 1, "error: 1:7: type error"),
+     ('print 0 + push("a", "b")\n', "", 1, "error: 1:11: type error"),
+     ("print push([1])\n", "", 1, "error: 1:7: wrong number of arguments"),
+@@ -661,11 +672,11 @@ LIST_CASES = [
+     ("fn cat(n, a) = if n == 0 then a else cat(n - 1, a + [n, n])\nprint len(cat(9999, [])), cat(3, [0])\n",
+      "19998 [0, 3, 3, 2, 2, 1, 1]\n", 0, None),
+     ("fn rev(x) = if len(x) == 0 then x else push(rev(slice(x, 1, len(x))), x[0])\nlet r = rev(range(0, 9000))\n"
+-     "print r[0], r[8999], len(r), rev([1, [2, 3], \"x\"])\n", "8999 0 9000 [x, [2, 3], 1]\n", 0, None),
++     "print r[0], r[8999], len(r), rev([1, [2, 3], \"x\"])\n", "8999 0 9000 [\"x\", [2, 3], 1]\n", 0, None),
+     ("fn q(n, a) = if n == 0 then a else q(n - 1, slice(push(a, n), 1, len(a) + 1))\nprint q(9999, [0, 0, 0])\n",
+      "[3, 2, 1]\n", 0, None),
+     ("fn chars(s, i, a) = if i == len(s) then a else chars(s, i + 1, push(a, s[i]))\nprint chars(\"h\u00e9y\", 0, []), "
+-     "len(chars(\"\u00e9x\" * 4000, 0, []))\n", "[h, \u00e9, y] 8000\n", 0, None),
++     "len(chars(\"\u00e9x\" * 4000, 0, []))\n", "[\"h\", \"\u00e9\", \"y\"] 8000\n", 0, None),
+     ("fn dbl(n, a) = if n == 0 then a else dbl(n - 1, a + a)\nprint len(dbl(19, [1])), len(dbl(10, [1, 2, 3]))\n"
+      "print len(dbl(20, [1]))\n", "524288 3072\n", 1, "error: 1:51: list too long"),
+     # deep nesting of values
+diff --git a/tests/edge_dict.py b/tests/edge_dict.py
+new file mode 100644
+index 0000000..27fcdde
+--- /dev/null
++++ b/tests/edge_dict.py
+@@ -0,0 +1,330 @@
++#!/usr/bin/env python3
++"""Hand-written cases for dictionaries, strict equality and quoted printing.
++Each case: program text, expected stdout, expected exit code, expected stderr
++prefix (None = stderr empty). Expectations come from the README, not from
++running the program."""
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++EXE = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(ROOT, "build", "ember")
++
++
++def at(src, needle, nth=1, line=1):
++    """'error: LINE:COL:' for the nth occurrence of needle on the given line."""
++    text = src.split("\n")[line - 1]
++    i = -1
++    for _ in range(nth):
++        i = text.index(needle, i + 1)
++    return "error: %d:%d:" % (line, i + 1)
++
++
++def bad(src, needle, nth=1, line=1, out=""):
++    return (src + "\n", out, 1, at(src, needle, nth, line))
++
++
++def end(src, line=1, out=""):
++    """A line that ends too early."""
++    return (src + "\n", out, 1, "error: %d:%d:" % (line, len(src.split("\n")[line - 1]) + 1))
++
++
++def ok(src, out):
++    return (src + "\n", out + "\n", 0, None)
++
++
++D = 'let d = {"b": 1, "a": [2, "x"], 3: {"in": abs}}\n'
++
++CASES = [
++    # ---- syntax
++    bad("print {1}", "}"),
++    end("print {1: 2"),
++    end("print {"),
++    end("print {1:"),
++    end("print {1: 2,"),
++    bad("print {1: 2,}", "}"),
++    bad("print {:1}", ":"),
++    bad("print }", "}"),
++    bad("print 1 : 2", ":"),
++    bad("print {1: 2 3: 4}", "3"),
++    bad("print {1, 2}", ","),
++    bad("print {1: 2: 3}", ":", 2),
++    bad("print {1: 2]", "]"),
++    bad("print [1: 2]", ":"),
++    bad("print {1: 2} 3", "3"),
++    bad("print {1: 2}}", "}", 2),
++    bad("print {,}", ","),
++    bad("print {1: }", "}"),
++    bad('print {"a": 1}.a', "."),
++    bad("print {1: if 1 then 2}", "}"),
++    bad("print {1 + : 2}", ":"),
++    bad("let keys = 1", "keys"),
++    bad("let values = 1", "values"),
++    bad("let items = 1", "items"),
++    bad("fn put(x) = x", "put"),
++    bad("fn f(has) = 1", "has"),
++    bad("fn f(a, remove) = 1", "remove"),
++    bad("print let remove = 1 in 2", "remove"),
++    bad("print fn(values) => 1", "values"),
++    bad("print fn(a, items) => 1", "items"),
++    end("print 1\nprint {1: 2\nprint nope", 2),
++    ("print {\"a\": 1,\n\"b\": 2}\n", "", 1, "error: 1:15:"),
++    ok('print {"#": 1} # c', '{"#": 1}'),
++    ok("print {1:2}, {  1  :  2  }, {\t}", "{1: 2} {1: 2} {}"),
++    ok('print {"é😀": 1}["é😀"]', "1"),
++    bad('print {"é😀": 1}[2]', "["),
++    bad('print {"é😀": [1]} + 1', "+"),
++
++    # ---- literals, printing
++    ok("print {}, [{}], {1: {}}, len({}), keys({}), values({}), items({})", "{} [{}] {1: {}} 0 [] [] []"),
++    ok('print {"a": 1, 2: ["x"]}', '{"a": 1, 2: ["x"]}'),
++    ok('print {"b": 1, "a": 2, "c": 0}', '{"b": 1, "a": 2, "c": 0}'),
++    ok('print {"a": 1, "b": 2, "a": 3}, len({"a": 1, "b": 2, "a": 3})', '{"a": 3, "b": 2} 2'),
++    ok('print {1: "a", "1": "b"}[1], {1: "a", "1": "b"}["1"], {1: "a", "1": "b"}', 'a b {1: "a", "1": "b"}'),
++    ok('print {-1: 5}[-1], {0: 1, -1: 2}, {007: 1}', "5 {0: 1, -1: 2} {7: 1}"),
++    ok('print {-9223372036854775807 - 1: "min", 9223372036854775807: "max"}',
++       '{-9223372036854775808: "min", 9223372036854775807: "max"}'),
++    ok('print {"": 0}[""], {"é": 1, "😀": 2}["😀"], has({"é": 1}, "e")', "0 2 0"),
++    ok('print {"k": abs, "g": fn(x) => x, "l": [abs]}', '{"k": <fn abs>, "g": <fn>, "l": [<fn abs>]}'),
++    ok('print {"a\\tb": "c\\nd", "q\\"": "\\\\"}', '{"a\\tb": "c\\nd", "q\\"": "\\\\"}'),
++    ok('print ["a\\\\b", "q\\"", "n\\nl", "t\\tb", "é"], "a\\\\b", "q\\""', '["a\\\\b", "q\\"", "n\\nl", "t\\tb", "é"] a\\b q"'),
++    ok('print [1, "1"], ["a b"], [[""]], "a b", ""', '[1, "1"] ["a b"] [[""]] a b '),
++    ok('print [1, "a b", [2, []]], "a b"', '[1, "a b", [2, []]] a b'),
++    ok('print str(["a"]) == "[\\"a\\"]", len(str(["a\\n"])), str({"k": "v"})[1], str("a"), str({1: "v"})',
++       '1 7 " a {1: "v"}'),
++    ok('print [str(1)], [str([1, "a"])], str([str(["a"])])', '["1"] ["[1, \\"a\\"]"] ["[\\"a\\"]"]'),
++    ok('print {if 1 then "a" else "b": if 0 then 1 else 2, let k = 3 in k: 4}', '{"a": 2, 3: 4}'),
++    ok('print {"a": 1}["a"] + 1, {"a": [1, 2]}["a"][1], {"f": abs}["f"](-2)', "2 2 2"),
++    ok('print {"k": [1, {"z": "s"}]}["k"][1]["z"], [{"a": {"b": 7}}][0]["a"]["b"]', "s 7"),
++    ok('print (let d = {"a": 1} in fn(k) => d[k])("a")', "1"),
++    ok('fn mk(k, v) = {k: v, "n": 1}\nprint mk("x", [1]), mk("n", 2), mk(0, mk(1, 2))',
++       '{"x": [1], "n": 1} {"n": 1} {0: {1: 2, "n": 1}, "n": 1}'),
++
++    # ---- literal errors
++    bad("print {[1]: 2}", ":"),
++    bad("print {abs: nope}", ":"),
++    bad("print {{}: 1}", ":"),
++    bad("print {nope: 1}", "nope"),
++    bad("print {1: 2, {}: 3}", ":", 2),
++    bad("print {1: 1/0, nope: 2}", "/"),
++    bad("print {[1]: 1/0}", ":"),
++    bad("print {1: nope, [2]: 3}", "nope"),
++    bad('print {"a": 1, fn(x) => x: 2}', ":", 2),
++    bad("print 1\nprint 2, {[]: 1}", ":", 1, 2, "1\n"),
++
++    # ---- indexing
++    bad('print {"a": 1}["b"]', "["),
++    bad('print {"a": 1}[[1]]', "["),
++    bad('print {"a": 1}[abs]', "["),
++    bad('print {"a": 1}[{}]', "["),
++    bad("print {1: 1}[-1]", "["),
++    bad('print {1: 1}["1"]', "["),
++    bad("print {}[0]", "["),
++    bad('print {"a": {"b": 1}}["a"]["c"]', "[", 2),
++    bad('print "abc"["a"]', "["),
++    bad('print [1]["a"]', "[", 2),
++    bad("print 5[{}]", "["),
++    bad('print {"f": 1}["f"](2)', "("),
++    bad(D + "print d[3], d[4]", "[", 2, 2),
++    bad(D + 'print d["a"][5]', "[", 2, 2),
++    bad("print {1: 2}[nope]", "nope"),
++
++    # ---- built-ins
++    ok(D + "print keys(d), values(d), len(d)", '["b", "a", 3] [1, [2, "x"], {"in": <fn abs>}] 3'),
++    ok(D + "print items(d)", '[["b", 1], ["a", [2, "x"]], [3, {"in": <fn abs>}]]'),
++    ok(D + 'print has(d, "a"), has(d, "zz"), has(d, 3), has(d, "3"), has({}, 0)', "1 0 1 0 0"),
++    ok('print put({"a": 1, "b": 2}, "a", 9), put(remove({"a": 1, "b": 2}, "a"), "a", 9)',
++       '{"a": 9, "b": 2} {"b": 2, "a": 9}'),
++    ok('print remove({"a": 1}, "a"), remove({}, 1), remove({1: 2}, "1"), remove({1: 2, 3: 4, 5: 6}, 3)',
++       "{} {} {1: 2} {1: 2, 5: 6}"),
++    ok('let d = {"a": 1}\nlet e = put(d, "b", 2)\nlet f = remove(e, "a")\nprint d, e, f, put(f, "a", 0)',
++       '{"a": 1} {"a": 1, "b": 2} {"b": 2} {"b": 2, "a": 0}'),
++    ok('print put({}, 1, put({}, "x", [{}])), put({}, "", ""), put({1: 1}, -1, {})',
++       '{1: {"x": [{}]}} {"": ""} {1: 1, -1: {}}'),
++    ok('print items({"a": 1, 2: "b"}), items({"a": 1})[0][0], keys({"b": 1, "a": 2, "b": 3})',
++       '[["a", 1], [2, "b"]] a ["b", "a"]'),
++    ok('print fold(fn(m, k) => put(m, k, len(m)), {}, ["x", "y", "x", 1, 1, "1"])',
++       '{"x": 2, "y": 1, 1: 3, "1": 3}'),
++    ok('let k = keys\nprint k({"a": 1}), (keys)({1: 2}), map(keys, [{1: 2}, {}]), map(len, [{1: 2}, {}])',
++       '["a"] [1] [[1], []] [1, 0]'),
++    ok("print [keys, values, items, has, put, remove], str(put)",
++       "[<fn keys>, <fn values>, <fn items>, <fn has>, <fn put>, <fn remove>] <fn put>"),
++    ok('print fold(put, {}, []), fold(fn(m, p) => put(m, p[0], p[1]), {}, [["a", 1], ["b", 2], ["a", 3]])',
++       '{} {"a": 3, "b": 2}'),
++    ok('print sort([{"n": 2}, {"n": 1}], fn(r) => r["n"]), sort(keys({"b": 1, "a": 2}))',
++       '[{"n": 1}, {"n": 2}] ["a", "b"]'),
++    ok('print map(fn(p) => p[0], items({"x": 1, "y": 2})), filter(fn(k) => has({"a": 1}, k), ["a", "b", 1])',
++       '["x", "y"] ["a"]'),
++    ok('print str({"a": "b"}) + "!", len(str({"a": "b"})), len(str({})), str({}) == "{}"', '{"a": "b"}! 10 2 1'),
++] + [("print " + e + "\n", "", 1, "error: 1:7:") for e in [
++    "sort({})", "map(abs, {})", "filter(abs, {})", "fold(abs, 0, {})", "push({}, 1)", "slice({}, 0, 1)",
++    "int({})", "abs({})", "min({}, 1)", "gcd(1, {})", "range({}, 1)", "keys([])", 'values("")', "items(1)",
++    "keys(abs)", "has([], 1)", "put([], 1, 2)", "remove(abs, 1)", "has({}, [])", "put({}, {}, 1)",
++    "remove({}, abs)", "has(1, 1)", 'put("", 1, 1)', "remove([1], 0)", "keys()", "keys({}, {})", "has({})",
++    "has({}, 1, 2)", "put({}, 1)", "put({}, 1, 2, 3)", "remove({})", "remove({}, 1, 2)", "values()",
++    "items({}, 1)", "sort({}, abs)", "sort([{}, {}])", "sort([1], fn(x) => {})", "len(abs)", "len(1)",
++]] + [
++    bad("print (keys)(1)", "(", 2),
++    bad("print [has][0]({})", "(", 1),
++    bad("print map(keys, [1])", "map"),
++    bad("print map(put, [{}])", "map"),
++    bad('print {"f": keys}["f"](1)', "("),
++
++    # ---- operators and conditions
++    bad("print {} + {}", "+"),
++    bad("print {} + 1", "+"),
++    bad('print "a" + {}', "+"),
++    bad("print [] + {}", "+"),
++    bad("print {} * 2", "*"),
++    bad("print 2 * {}", "*"),
++    bad("print {} * -1", "*"),
++    bad("print {} - {}", "-"),
++    bad("print {} / 1", "/"),
++    bad("print {} % 1", "%"),
++    bad("print {} ** 1", "**"),
++    bad("print -{}", "-"),
++    bad("print not {}", "not"),
++    bad("print if {} then 1 else 2", "if"),
++    bad("print {} and 1", "and"),
++    bad("print 1 and {}", "and"),
++    bad("print {} or 1", "or"),
++    bad("print 0 or {}", "or"),
++    ok("print 0 and {}, 1 or {}", "0 1"),
++    bad("print {} < {}", "<"),
++    bad("print {} >= 1", ">="),
++    bad("print {1: 2}(1)", "("),
++
++    # ---- equality
++    ok('print {"a": 1, "b": 2} == {"b": 2, "a": 1}, {"a": 1} == {"a": 2}, {"a": 1} != {"b": 1}, {} == {}, {} != {}',
++       "1 0 1 1 0"),
++    ok('print {"a": [1, {"x": "y"}]} == {"a": [1, {"x": "y"}]}, {"a": [1, {"x": "y"}]} != {"a": [1, {"x": "z"}]}',
++       "1 1"),
++    ok('print {"a": 1, "b": abs} == {"b": abs, "a": 2}', "0"),
++    bad('print {"b": abs, "a": 1} == {"a": 2, "b": abs}', "=="),
++    ok('print {"a": 1} == {"b": abs}, {"a": abs} == {"a": abs, "b": 1}, {"a": abs} != {"b": abs}', "0 0 1"),
++    ok('print {1: 1} == {"1": 1}, {1: "x"} == {2: 3}, {1: 1, 2: "x"} == {1: 1, 3: 4}', "0 0 0"),
++    bad('print {"a": 1} == {"a": "1"}', "=="),
++    bad('print {"a": 1} != {"a": []}', "!="),
++    bad('print {"a": abs} == {"a": abs}', "=="),
++    bad('print {"a": {}} == {"a": []}', "=="),
++    ok('print {"a": 1, "b": "x"} == {"a": 2, "b": 3}, {"b": "x", "a": 1} != {"a": 2, "b": "x"}', "0 1"),
++    bad('print {"a": 1, "b": "x"} == {"a": 1, "b": 3}', "=="),
++    bad('print {"b": "x", "a": 1} == {"a": 2, "b": 3}', "=="),
++    ok('print [{"a": 1}] == [{"a": 1}], [{}] != [{}], {"a": [{}]} == {"a": [{}]}', "1 0 1"),
++    ok('let d = {"a": [1]}\nprint d == d, d != d, [d] == [d], {"k": d} == {"k": d}', "1 0 1 1"),
++    bad('let d = {"a": abs}\nprint d == d', "==", 1, 2),
++    bad('let d = {"a": [abs]}\nlet l = [d]\nprint l == l', "==", 1, 3),
++    bad('let d = {"a": {"b": [1, fn(x) => x]}}\nprint d != d', "!=", 1, 2),
++    bad("print {} == []", "=="),
++    bad("print {} == 0", "=="),
++    bad('print {} != ""', "!="),
++    bad("print {} == abs", "=="),
++    bad("print 0 == {}", "=="),
++    bad("print [{}] == [[]]", "=="),
++    bad('print 1 == "1"', "=="),
++    bad('print "" != 0', "!="),
++    bad('print [1] == ["1"]', "=="),
++    bad('print [] == ""', "=="),
++    bad("print [] != 0", "!="),
++    bad("print abs == abs", "=="),
++    bad("print abs != 1", "!="),
++    bad("print 1 == abs", "=="),
++    bad("print [] == abs", "=="),
++    bad("print [abs] == [abs]", "=="),
++    bad('print [1, "a"] == [1, 3]', "=="),
++    bad('print [[1, "a"]] == [[1, 3]]', "=="),
++    bad('print [1, [2, "x"]] != [1, [2, []]]', "!="),
++    ok('print [1, "a"] == [2, 3], [1, abs] == [2, abs], [1, 2] == [1, "2", 3], [[1], "a"] == [[2], 3]', "0 0 0 0"),
++    ok('print [[1, 2], "a"] == [[1], 3], [] == [abs], [abs] != [], [[]] == [[]], [] != [1]', "0 0 1 1 1"),
++    ok('print "a" == "a", "" != "", [] == [], 1 == 1, 1 != 2, "é" == "é", "a" != "b"', "1 0 1 1 1 1 1"),
++    ok('print not 1 == 2, 1 == 1 and "a" == "a", [1, [2, [3]]] == [1, [2, [3]]]', "1 1 1"),
++
++    # ---- lists and dictionaries share storage safely
++    ok('let xs = [1, 2]\nlet d = {"l": xs}\nlet ys = push(xs, 3)\nlet zs = push(xs, 4)\nprint d, xs, ys, zs',
++       '{"l": [1, 2]} [1, 2] [1, 2, 3] [1, 2, 4]'),
++    ok('let xs = [1]\nlet d = {"l": xs}\nlet ys = push(xs, d)\nprint ys, d\nlet zs = push(ys, {"y": ys})\nprint zs',
++       '[1, {"l": [1]}] {"l": [1]}\n[1, {"l": [1]}, {"y": [1, {"l": [1]}]}]'),
++    ok('let xs = [1]\nlet d = {"l": xs}\nlet ys = xs + [d]\nlet ws = [d] + xs\nprint ys, ws, d',
++       '[1, {"l": [1]}] [{"l": [1]}, 1] {"l": [1]}'),
++    bad('let xs = [1]\nlet d = {"l": xs}\nlet ys = push(xs, abs)\nprint d == d, xs == xs\nprint ys == ys',
++        "==", 1, 5, "1 1\n"),
++    bad('let xs = [1]\nlet d = {"l": xs}\nlet e = put(d, "f", abs)\nprint d == d\nprint e == e', "==", 1, 5, "1\n"),
++    ok('let xs = [1]\nlet d = {"l": xs}\nlet ys = push(xs, abs)\nlet e = put(d, "m", ys)\nprint d == d, remove(e, "m") == d',
++       "1 1"),
++    bad('let xs = [1]\nlet d = {"l": xs}\nlet ys = push(xs, abs)\nlet e = put(d, "m", ys)\nprint e == e', "==", 1, 5),
++    ok('fn grow(n, a, d) = if n == 0 then [a, d] else grow(n - 1, push(a, put(d, n, a)), put(d, n, a))\n'
++       'print grow(3, [], {})',
++       '[[{3: []}, {3: [], 2: [{3: []}]}, {3: [], 2: [{3: []}], 1: [{3: []}, {3: [], 2: [{3: []}]}]}], '
++       '{3: [], 2: [{3: []}], 1: [{3: []}, {3: [], 2: [{3: []}]}]}]'),
++
++    # ---- text limits
++    ok('let s = "a" * 999990\nprint len(str({1: s})), len(str([s]))', "999997 999994"),
++    bad('let s = "a" * 999990\nprint len(str({1: s, 2: 3}))', "str", 1, 2),
++    ok('let s = "\\n" * 499998\nprint len(str([s])), len(s)', "1000000 499998"),
++    bad('let s = "\\n" * 499999\nprint len(s)\nprint len(str([s]))', "str", 1, 3, "499999\n"),
++    bad('let s = "\\"" * 499999\nprint len(str({s: 1}))', "str", 1, 2),
++    ok('print len(str([""] * 250000)), len(str(["\\\\"] * 166666))', "1000000 999996"),
++    bad('print len(str([""] * 250001))', "str"),
++
++    # ---- size and depth
++    ok("let d = fold(fn(m, i) => put(m, i, i * 2), {}, range(0, 200000))\n"
++       "print len(d), d[199999], has(d, 200000), keys(d) == range(0, 200000), d[0], d[77777]\n"
++       "let e = fold(fn(m, i) => remove(m, i), d, range(0, 199997))\nprint e, len(d)",
++       "200000 399998 0 1 0 155554\n{199997: 399994, 199998: 399996, 199999: 399998} 200000"),
++    ok("let d = fold(fn(m, i) => put(m, str(i), i), {}, range(0, 100000))\n"
++       'print len(d), d["99999"], has(d, "100000"), has(d, 5), keys(d)[77], values(d)[99999], items(d)[3]\n'
++       'let e = fold(fn(m, i) => put(m, str(i * 7 % 100000), 0 - i), d, range(0, 100000))\n'
++       'print len(e), e["7"], keys(e) == keys(d), e == d, d == d',
++       '100000 99999 0 0 77 99999 ["3", 3]\n100000 -1 1 0 1'),
++    ok("let d = fold(fn(m, i) => put(m, 0 - i, [i]), {}, range(0, 1000))\n"
++       "let e = fold(fn(m, i) => put(m, 0 - i, [i]), {}, range(0, 1000) + range(0, 1000))\n"
++       "let f = fold(fn(m, i) => put(m, i - 999, [999 - i]), {}, range(0, 1000))\n"
++       "print d == e, d == f, keys(d) == keys(f), keys(d)[1], keys(f)[1], len(str(d)) == len(str(f))",
++       "1 1 0 -1 -998 1"),
++    ok('let d = fold(fn(m, i) => {"k": m}, {}, range(0, 100000))\n'
++       'let e = fold(fn(m, i) => {"k": m}, {}, range(0, 100000))\n'
++       'print len(str(d)), d == d, d == e, d != {"k": e}, len(d), len(keys(d["k"]["k"]))',
++       "700002 1 1 1 1 1"),
++    bad('let d = fold(fn(m, i) => {"k": m}, {}, range(0, 200000))\nprint len(d)\nprint len(str(d))',
++        "str", 1, 3, "1\n"),
++    ok('let d = fold(fn(m, i) => [{"k": m}], {}, range(0, 100000))\n'
++       'let e = fold(fn(m, i) => [{"k": m}], {}, range(0, 100000))\nprint d == e, len(str(d))', "1 900002"),
++    ok('fn nest(n) = if n == 0 then {} else {"a": nest(n - 1), n: [n]}\nlet d = nest(9000)\n'
++       'print len(d), d == nest(9000), d != nest(8999), len(d["a"]["a"])', "2 1 1 2"),
++    ok("print {" + ", ".join("%d: %d" % (i, i * i) for i in range(3000)) + "}[2999], "
++       "len({" + ", ".join('"k%d": [%d]' % (i % 1500, i) for i in range(3000)) + "})", "8994001 1500"),
++    ok("print " + "{1: " * 1000 + "2" + "}" * 1000 + "[1]" * 1000, "2"),
++]
++
++
++def main():
++    fails = 0
++    with tempfile.TemporaryDirectory() as d:
++        path = os.path.join(d, "p.em")
++        for src, out, code, err in CASES:
++            with open(path, "wb") as f:
++                f.write(src.encode("utf-8"))
++            try:
++                p = subprocess.run([EXE, path], capture_output=True, timeout=30)
++            except subprocess.TimeoutExpired:
++                fails += 1
++                print("TIMEOUT", repr(src[:120]))
++                continue
++            gout, gerr = p.stdout.decode(), p.stderr.decode()
++            good = gout == out and p.returncode == code
++            if err is None:
++                good = good and gerr == ""
++            else:
++                good = good and gerr.startswith(err) and gerr.endswith("\n") and gerr.count("\n") == 1
++            if not good:
++                fails += 1
++                print("FAIL", repr(src[:160]))
++                print("   want", repr(out[:100]), code, err)
++                print("   got ", repr(gout[:100]), p.returncode, repr(gerr[:80]))
++    print("%d cases, %d failed" % (len(CASES), fails))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/edge_fn.py b/tests/edge_fn.py
+index f91ddbf..60ea553 100644
+--- a/tests/edge_fn.py
++++ b/tests/edge_fn.py
+@@ -285,10 +285,13 @@ for src_, needle in [("print abs + 1\n", "+"), ("print 1 + abs\n", "+"), ("print
+                      ("print [abs, 1] == [len, 2]\n", "==")]:
+     k = 1 if src_ == "print [1][abs]\n" else 0
+     case(err(src_, "", at(src_, needle, k), "type error"))
+-case(ok("print 0 and abs, 1 or abs, [1, abs] == [2, abs], [abs] == 5, [abs] != [abs, abs], [abs] == []\n",
+-        "0 1 0 0 1 0\n"))
+-case(ok("print [[1, abs], 5] == [[2, abs], 6], [1, [abs]] == [1, 2], [1, [abs]] != [2, [abs]]\n", "0 0 1\n"))
+-case(ok("print [[1], abs] == [[1, 2], abs], [\"a\", abs] == [1, abs], [[], abs] != [[0], abs]\n", "0 0 1\n"))
++case(ok("print 0 and abs, 1 or abs, [1, abs] == [2, abs], [abs] != [abs, abs], [abs] == []\n",
++        "0 1 0 1 0\n"))
++s = "print [abs] == 5\n"; case(err(s, "", at(s, "=="), "type error"))
++case(ok("print [[1, abs], 5] == [[2, abs], 6], [1, [abs]] != [2, [abs]]\n", "0 1\n"))
++s = "print [1, [abs]] == [1, 2]\n"; case(err(s, "", at(s, "=="), "type error"))
++case(ok("print [[1], abs] == [[1, 2], abs], [\"a\", abs] == [\"b\", abs], [[], abs] != [[0], abs]\n", "0 0 1\n"))
++s = "print [\"a\", abs] == [1, abs]\n"; case(err(s, "", at(s, "=="), "type error"))
+ s = "let xs = [abs]\nprint xs == xs\n"; case(err(s, "", at(s, "=="), "type error"))
+ s = "let xs = [1, [2, fn() => 1]]\nlet ys = xs\nprint ys != xs\n"; case(err(s, "", at(s, "!="), "type error"))
+ s = "let xs = [[1, 2], [abs]]\nprint slice(xs, 0, 1) == slice(xs, 0, 1), xs == xs\n"
+@@ -306,9 +309,9 @@ case(ok("print map(fn(x) => x * 2, [1, 2, 3]), filter(fn(x) => x % 2, range(0, 6
+         "fold(fn(a, x) => a + x, 0, [1, 2, 3]), sort([3, 1, 2])\n", "[2, 4, 6] [1, 3, 5] 6 [1, 2, 3]\n"))
+ case(ok("print map(abs, []), filter(abs, []), fold(abs, 7, []), map(fn(a, b) => a, [])\n", "[] [] 7 []\n"))
+ case(ok("print map(str, [1, 2]), map(len, [\"ab\", [1]]), map(abs, [-1, 2]), map(sort, [[2, 1], []])\n",
+-        "[1, 2] [2, 1] [1, 2] [[1, 2], []]\n"))
++        "[\"1\", \"2\"] [2, 1] [1, 2] [[1, 2], []]\n"))
+ case(ok("print filter(fn(x) => x > 1, [1, 2, 3]), filter(len, [\"\", \"a\", [], [0]]), filter(abs, [0, -1, 2])\n",
+-        "[2, 3] [a, [0]] [-1, 2]\n"))
++        "[2, 3] [\"a\", [0]] [-1, 2]\n"))
+ case(ok("print fold(max, 0, [3, 9, 2]), fold(push, [], [1, 2]), fold(fn(a, s) => a + len(s), 0, [\"ab\", \"c\"])\n",
+         "9 [1, 2] 3\n"))
+ case(ok("print fold(fn(a, x) => a + x, \"\", [\"a\", \"b\", \"c\"]), fold(fn(a, x) => [x] + a, [], [1, 2, 3])\n",
+@@ -319,7 +322,7 @@ case(ok("print fold(map, abs, [[-1, 2]]), fold(filter, abs, [[0, -1]]), fold(sor
+         "[1, 2] [-1] [-1, 2, 3]\n"))
+ case(ok("print map(fn(x) => map(fn(y) => x * y, [1, 2]), [1, 2, 3])\n", "[[1, 2], [2, 4], [3, 6]]\n"))
+ case(ok("print map(fn(f) => f(-3), [abs, fn(x) => x * 2, str]), map(fn(x) => fn() => x, [1, 2])[1]()\n",
+-        "[3, -6, -3] 2\n"))
++        "[3, -6, \"-3\"] 2\n"))
+ case(ok("fn adder(n) = fn(x) => x + n\nprint map(fn(f) => f(1), map(adder, [1, 2, 3]))\n", "[2, 3, 4]\n"))
+ # order of calls is element order
+ case(ok("print fold(fn(a, x) => push(a, x * 2), [], [1, 2, 3]), map(fn(x) => [x], [3, 1, 2])\n",
+@@ -398,21 +401,21 @@ s = "print filter(fn(x) => if x == 1 then \"s\" else 1 / 0, [1, 2])\n"; case(err
+ 
+ # ---- sort ----
+ case(ok("print sort([3, 1, 2]), sort([\"b\", \"a\", \"ab\", \"\", \"B\"]), sort([]), sort([5]), sort([\"x\"])\n",
+-        "[1, 2, 3] [, B, a, ab, b] [] [5] [x]\n"))
++        "[1, 2, 3] [\"\", \"B\", \"a\", \"ab\", \"b\"] [] [5] [\"x\"]\n"))
+ case(ok("print sort([3, -1, 2], abs), sort([-3, 3, -1, 1, 2], abs), sort([1, 2, 3], fn(x) => 0 - x)\n",
+         "[-1, 2, 3] [-1, 1, 2, -3, 3] [3, 2, 1]\n"))
+ case(ok("print sort([[2, \"a\"], [1, \"b\"], [2, \"c\"], [1, \"d\"]], fn(p) => p[0])\n",
+-        "[[1, b], [1, d], [2, a], [2, c]]\n"))
++        "[[1, \"b\"], [1, \"d\"], [2, \"a\"], [2, \"c\"]]\n"))
+ case(ok("print sort([\"bb\", \"a\", \"ccc\", \"dd\", \"e\"], len), sort([\"bb\", \"a\", \"ccc\"], fn(s) => s)\n",
+-        "[a, e, bb, dd, ccc] [a, bb, ccc]\n"))
++        "[\"a\", \"e\", \"bb\", \"dd\", \"ccc\"] [\"a\", \"bb\", \"ccc\"]\n"))
+ case(ok("print sort([[3], [1, 1], []], len), sort([abs, len, str], fn(f) => len(str(f)))\n",
+         "[[], [3], [1, 1]] [<fn abs>, <fn len>, <fn str>]\n"))
+ case(ok("print sort([abs, 5, \"x\", [1]], fn(v) => 0), sort([[1]], len), sort([abs], fn(f) => \"k\")\n",
+-        "[<fn abs>, 5, x, [1]] [[1]] [<fn abs>]\n"))
++        "[<fn abs>, 5, \"x\", [1]] [[1]] [<fn abs>]\n"))
+ case(ok("let xs = [3, 1, 2]\nlet ys = sort(xs)\nprint xs, ys, sort(ys), sort(sort(xs), fn(x) => 0 - x)\n",
+         "[3, 1, 2] [1, 2, 3] [1, 2, 3] [3, 2, 1]\n"))
+ case(ok("print sort([\"\u00e9\", \"z\", \"e\", \"\U0001f600\", \"\u4e2d\", \"Z\"]), sort([\"ab\", \"a\", \"abc\", \"\"])\n",
+-        "[Z, e, z, \u00e9, \u4e2d, \U0001f600] [, a, ab, abc]\n"))
++        "[\"Z\", \"e\", \"z\", \"\u00e9\", \"\u4e2d\", \"\U0001f600\"] [\"\", \"a\", \"ab\", \"abc\"]\n"))
+ case(ok("print sort([9223372036854775807, -9223372036854775807 - 1, 0, -1, 1])\n",
+         "[-9223372036854775808, -1, 0, 1, 9223372036854775807]\n"))
+ case(ok("print sort([2, 1, 2, 1, 2, 1, 3, 0, 3, 0], fn(x) => x / 2)\n", "[1, 1, 1, 0, 0, 2, 2, 2, 3, 3]\n"))
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+index 910c00b..55f5c11 100644
+--- a/tests/fuzz.py
++++ b/tests/fuzz.py
+@@ -3,9 +3,10 @@
+ through build/ember and the reference model in ref.py; any difference in
+ stdout, exit code or error position/message is reported.
+ 
+-usage: fuzz.py [COUNT] [SEED] [MUTATE] [EXE]
++usage: fuzz.py [COUNT] [SEED] [MUTATE] [EXE] [DICTS]
+   MUTATE  per-line probability of a random token mutation (default 0.12)
+   EXE     binary to test (default build/ember)
++  DICTS   share of programs that are about dictionaries (default 0.4)
+ """
+ import os
+ import random
+@@ -22,7 +23,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ EXE = os.path.join(ROOT, "build", "ember")
+ 
+ NAMES = ["a", "b", "c", "f", "g", "h", "x", "y", "n", "abs", "min", "max", "gcd", "_t1", "If",
+-         "push", "slice", "range", "map", "filter", "fold", "sort"]
++         "push", "slice", "range", "map", "filter", "fold", "sort",
++         "keys", "values", "items", "has", "put", "remove"]
+ INTS = ["0", "1", "2", "3", "7", "10", "007", "63", "64", "9223372036854775807",
+         "9223372036854775808", "4611686018427387904", "3037000500", "99999999999999999999999"]
+ BINOPS = ["+", "-", "*", "/", "%", "**", "==", "!=", "<", "<=", ">", ">=", "and", "or"]
+@@ -36,11 +38,12 @@ BADSTRS = ['"abc', '"a\\qb"', '"a\\', '"\u00e9\u00e9\\x"', '"\\"', '"a\\ b"', '"
+ SNAMES = ["s", "t", "u"]
+ ALLTOK = BINOPS + ["(", ")", ",", "=", "not", "if", "then", "else", "let", "fn", "print",
+                    "-", "-", "(", ")", "in", "=>", "let", "fn", "in", "=>", "(", ")", "map", "sort"] + NAMES + INTS + STRS + SNAMES + ["len", "str", "int"] + [
+-                       "[", "]", "[", "]", "[", "]", "xs", "ys", "zs"]
++                       "[", "]", "[", "]", "[", "]", "xs", "ys", "zs", "{", "}", ":", "{", "}", ":"]
+ FUNCS = 0.0    # share of nodes that use let-in, fn or calls of values; set per program
+ STRINGS = 0.5  # share of programs that use strings at all; set per program
+ LISTS = 0.0    # share of atoms that involve lists or indexing; set per program
+ LISTY = False  # clean programs: whether lists take part; set per program
++DICTS = float(sys.argv[5]) if len(sys.argv) > 5 else 0.4  # share of programs about dictionaries
+ LNAMES = ["xs", "ys", "zs"]
+ 
+ 
+@@ -814,11 +817,205 @@ def gen_fn_program(r):
+     return ("\n".join(lines) + "\n").encode("utf-8")
+ 
+ 
++# ---- programs built around dictionaries ----
++
++D_PRELUDE = [
++    'let d = {"a": 1, "b": [2, "x"], 3: "three"}', "let e = {}",
++    'let g = {1: {"k": 2}, "1": abs, -1: [1, {"z": []}], "q\\"t\\n": "v\\\\w\\t"}',
++    "let xs = [3, 1, 2]", 'let ks = ["a", "b", 3, "zz", -1, 1, "1", ""]', "let n = 5",
++    'let h = {0: "z", "h": [1, 2], "b": {"a": 1}, "a": 1}',
++    "fn inc(x) = x + 1", "fn add(x, y) = x + y",
++    "fn setk(m, k) = put(m, k, len(m))", "fn drop(m, k) = remove(m, k)",
++    "fn count(m, k) = put(m, k, if has(m, k) then m[k] + 1 else 1)",
++    "fn build(k) = fold(fn(m, i) => put(m, i * 7 % 13, i), {}, range(0, k))",
++    "fn sbuild(k) = fold(fn(m, i) => put(m, str(i * 5 % 11), [i]), {}, range(0, k))",
++    "fn churn(m, k) = fold(fn(q, i) => if i % 3 == 0 then remove(q, i / 3) else put(q, i, [i, len(q)]), m, range(0, k))",
++]
++D_NAMES = ["d", "e", "g", "d", "h", "nd"]
++D_SAFE = False  # leave out what usually fails (functions, missing keys); set per program
++D_KEYS = ['"a"', '"b"', '"zz"', '""', '"1"', "1", "3", "-1", "0", "n", "str(n)", '"a" + "b"', "n - 4",
++          "len(d)", '"\u00e9"', '"q\\"t\\n"', "9223372036854775807", "-n", "2", '"k"', '"z"']
++D_EQ_VALS = ["1", "2", '"x"', '"1"', "abs", "[1]", "[abs]", "{}", '{"a": 1}', "[]", '{"a": abs}',
++             '{"a": "1"}', '[1, "x"]', "inc"]
++D_EQ_KINDS = [["1", "2", "3"], ['"x"', '"1"', '""'], ["[1]", "[]", "[1, 2]"], ["{}", '{"a": 1}', '{"a": 2}']]
++
++
++def dk_key(r, slip):
++    if r.random() < slip:
++        return r.choice(["[1]", "abs", "{}", "d", "[]", "fn(x) => x", "nope", "ks"])
++    if r.random() < 0.15:
++        return "ks[%d]" % r.randint(0, 7)
++    return r.choice(D_KEYS)
++
++
++def dk_literal(r, d, slip):
++    return "{" + ", ".join("%s: %s" % (dk_key(r, slip), dk_val(r, d, slip))
++                           for _ in range(r.choice([0, 1, 1, 2, 2, 3, 4, 6]))) + "}"
++
++
++def dk_val(r, d, slip):
++    """Text of a value of any kind."""
++    d -= 1
++    k = r.random()
++    if d < 0 or k < 0.35:
++        return r.choice(["0", "1", "n", '"v"', '"a b"', '"t\\tq\\\\"', "[]", "{}", "xs", '[1, "s"]', "-2", '""'])
++    if k < 0.55:
++        return dk_dict(r, d, slip)
++    if k < 0.65:
++        return "[%s, %s]" % (dk_val(r, d, slip), dk_val(r, d, slip))
++    if k < 0.72:
++        return r.choice(["7", "[n]"] if D_SAFE else ["abs", "inc", "fn(x) => x", "keys", "fn(x) => fn() => x"])
++    if k < 0.85:
++        return dk_int(r, d, slip)
++    return dk_list(r, d, slip)
++
++
++def dk_dict(r, d, slip):
++    """Text of a postfix expression that (mostly) is a dictionary."""
++    d -= 1
++    if r.random() < slip:
++        return r.choice(["xs", "1", '"s"', "abs", "nope", "ks"])
++    k = r.random()
++    if d < 0 or k < 0.22:
++        return r.choice(["d", "e", "h"] if D_SAFE else D_NAMES)
++    if k < 0.40:
++        return dk_literal(r, d, slip)
++    if k < 0.58:
++        return "put(%s, %s, %s)" % (dk_dict(r, d, slip), dk_key(r, slip), dk_val(r, d, slip))
++    if k < 0.68:
++        return "remove(%s, %s)" % (dk_dict(r, d, slip), dk_key(r, slip))
++    if k < 0.76:
++        return "fold(%s, %s, %s)" % (
++            r.choice(["setk", "count", "drop", "fn(m, k) => put(m, k, keys(m))", "fn(m, k) => put(m, k, [k])",
++                      "fn(m, k) => remove(put(m, k, 1), n)"]),
++            dk_dict(r, d, slip),
++            r.choice(["ks", "xs", "keys(%s)" % dk_dict(r, d, slip), "range(0, 20)", '["a", "a", "b"]',
++                      "range(-3, 3)", 'ks + ks']))
++    if k < 0.83:
++        size = r.choice([0, 1, 5, 13, 40, 200])
++        return r.choice(["build(%d)" % size, "sbuild(%d)" % size,
++                         "churn(" + dk_dict(r, d, slip) + ", %d)" % size])
++    if k < 0.87:
++        return "(if %s then %s else %s)" % (dk_int(r, d, slip), dk_dict(r, d, slip), dk_dict(r, d, slip))
++    if k < 0.91:
++        return "(let m = %s in put(m, %s, m))" % (dk_dict(r, d, slip), dk_key(r, slip))
++    if k < 0.96:
++        if D_SAFE:
++            return r.choice(["g[1]", 'h["b"]', "put(e, 0, d)[0]"])
++        return r.choice(["g[1]", "%s[%s]" % (dk_dict(r, d, slip), dk_key(r, slip))])
++    return "fold(fn(m, p) => put(m, p[0], p[1]), {}, items(%s))" % dk_dict(r, d, slip)
++
++
++def dk_list(r, d, slip):
++    """Text of an expression that (mostly) is a list."""
++    d -= 1
++    a = dk_dict(r, d, slip)
++    return r.choice(["keys(%s)", "values(%s)", "items(%s)", "map(fn(p) => p[0], items(%s))",
++                     "map(fn(k) => has(%s, k), ks)", "filter(fn(k) => has(%s, k), ks)", "[%s, 1]",
++                     "sort(items(%s), fn(p) => str(p[0]))", "map(str, values(%s))", "push(keys(%s), %s)",
++                     "sort(map(str, keys(%s)))", "map(fn(k) => if has(%s, k) then %s[k] else 0, ks)",
++                     "sort(map(str, keys(%s)))" if D_SAFE else "sort(keys(%s))",
++                     "map(fn(p) => p[1], items(%s))" if D_SAFE else "map(fn(k) => %s[k], ks)"]).replace("%s", a)
++
++
++def dk_eq(r):
++    """Two dictionary literals over a few keys: equal or nearly so, in any order."""
++    keys = r.sample(['"a"', '"b"', "1", '"1"', "0"], r.randint(1, 4))
++    if D_SAFE:
++        # each key keeps to one kind of value, and no functions
++        pools = [r.choice(D_EQ_KINDS) for _ in keys]
++        left = [(k, r.choice(pool)) for k, pool in zip(keys, pools)]
++        right = [(k, v if r.random() < 0.7 else r.choice(pool)) for (k, v), pool in zip(left, pools)]
++    else:
++        left = [(k, r.choice(D_EQ_VALS)) for k in keys]
++        right = [(k, v if r.random() < 0.7 else r.choice(D_EQ_VALS)) for k, v in left]
++    if r.random() < 0.2:
++        right[r.randrange(len(right))] = (r.choice(['"c"', "2"]), r.choice(D_EQ_VALS))
++    if r.random() < 0.1:
++        right.pop()
++    r.shuffle(right)
++    show = lambda es: "{" + ", ".join("%s: %s" % e for e in es) + "}"
++    return "(%s %s %s)" % (show(left), r.choice(["==", "!="]), show(right))
++
++
++def dk_int(r, d, slip):
++    """Text of an expression that (mostly) is an integer."""
++    d -= 1
++    k = r.random()
++    if k < 0.2:
++        return dk_eq(r)
++    a, b = dk_dict(r, d, slip), dk_dict(r, d, slip)
++    return r.choice(["len(%(a)s)", "has(%(a)s, %(k)s)", "(%(a)s == %(b)s)", "(%(a)s != %(b)s)",
++                     "len(str(%(a)s))", "len(items(%(a)s))" if D_SAFE else "%(a)s[%(k)s]", "len(keys(%(a)s))", "(keys(%(a)s) == keys(%(b)s))",
++                     "([%(a)s, 1] == [%(b)s, \"x\"])", "(values(%(a)s) == values(%(b)s))",
++                     "(%(a)s == %(a)s)", "(items(%(a)s) != items(%(b)s))", "({\"k\": %(a)s} == {\"k\": %(b)s})",
++                     "(put(%(a)s, %(k)s, 1) == put(%(b)s, %(k)s, 1))", "has(%(a)s, %(k)s) + len(%(b)s)",
++                     "(%(a)s == fold(fn(m, p) => put(m, p[0], p[1]), {}, sort(items(%(a)s), fn(p) => str(p[0]))))",
++                     ]) % dict(a=a, b=b, k=dk_key(r, slip))
++
++
++def dk_misc(r, d, slip):
++    """Dictionaries where they do not belong, wrong arities, bad keys."""
++    d -= 1
++    a, b = dk_dict(r, d, slip), dk_dict(r, d, slip)
++    v = dk_val(r, d, slip)
++    forms = [
++        "%(a)s + %(b)s", "%(a)s * 2", "2 * %(a)s", "-%(a)s", "(not %(a)s)", "(if %(a)s then 1 else 2)",
++        "(%(a)s and 1)", "(0 or %(a)s)", "(%(a)s < %(b)s)", "(%(a)s >= 1)", "sort(%(a)s)", "map(inc, %(a)s)",
++        "filter(inc, %(a)s)", "fold(add, 0, %(a)s)", "push(%(a)s, 1)", "slice(%(a)s, 0, 1)", "int(%(a)s)",
++        "abs(%(a)s)", "keys(%(v)s)", "values(%(v)s)", "items(%(v)s)", "has(%(v)s, %(k)s)", "len(%(v)s)",
++        "put(%(v)s, %(k)s, 1)", "remove(%(v)s, %(k)s)", "put(%(a)s, %(v)s, 1)", "has(%(a)s, %(v)s)",
++        "remove(%(a)s, %(v)s)", "%(a)s[%(v)s]", "%(v)s[%(k)s]", "{%(v)s: 1}", "{%(v)s: nope}",
++        "{%(k)s: nope, %(v)s: 1}", "{1: 2, [3]: nope(4)}", "{nope: [1][5]}", "keys()", "keys(%(a)s, 1)",
++        "has(%(a)s)", "put(%(a)s, %(k)s)", "put(%(a)s, %(k)s, 1, 2)", "remove(%(a)s)", "values()",
++        "items(%(a)s, %(b)s)", "(%(a)s == %(v)s)", "(%(v)s != %(a)s)", "([%(a)s] == [%(v)s])",
++        "(%(a)s == 1)", "(\"\" != %(a)s)", "(%(a)s == [])", "str(%(a)s) + \"!\"", "str(%(v)s)",
++        "%(a)s(1)", "%(a)s[%(k)s](1)", "%(a)s[%(k)s][%(k)s]", "%(a)s[%(k)s][0]", "{%(k)s: %(v)s}[%(k)s]",
++        "{}[0]", "{0: 1}[-1]", "{-1: 1}[-1]", "[%(a)s][0][%(k)s]", "map(keys, [%(a)s, %(b)s])",
++        "map(fn(m) => len(m), [%(a)s, %(v)s])", "sort([%(a)s, %(b)s], len)", "sort([%(a)s])",
++        "(let keys2 = keys in keys2(%(a)s))", "[keys, values, items, has, put, remove]",
++        "fold(put, %(a)s, ks)", "fold(remove, %(a)s, ks)", "map(has, [%(a)s])", "{%(k)s: 1, %(k)s: 2, %(k)s: %(v)s}",
++        "len({%(k)s: 1, %(k)s: 2})", "keys({\"b\": 1, \"a\": 2, \"b\": 3})",
++    ]
++    return r.choice(forms) % dict(a=a, b=b, v=v, k=dk_key(r, slip))
++
++
++def gen_dict_program(r):
++    """Programs about dictionaries: mostly well-typed, with an optional rate of
++    kind slips and token mutations."""
++    global D_SAFE
++    lines = list(D_PRELUDE)
++    D_SAFE = safe = r.random() < 0.4
++    slip = 0 if safe else r.choice([0, 0, 0.03, 0.08])
++    mut = 0 if safe else r.choice([0, 0, 0, 0.1])
++    gens = [dk_dict, dk_dict, dk_list, dk_int, dk_val] + ([] if safe else [dk_misc, dk_misc])
++    for _ in range(r.randint(1, 7)):
++        k = r.random()
++        depth = r.choice([2, 3, 3, 4])
++        if k < 0.22:
++            line = "let %s = %s" % (r.choice(["d", "e", "g", "h", "h"]), dk_dict(r, depth, slip))
++        elif k < 0.27:
++            line = "let %s = %s" % (r.choice(["ks", "xs", "n"] if safe else ["ks", "xs", "n", "keys", "put"]),
++                                    dk_list(r, depth, slip))
++        elif k < 0.31 and not safe:
++            line = "fn %s(%s) = %s" % (r.choice(["setk", "has", "f"]), r.choice(["m, k", "m", "m, values", "m, m"]),
++                                       dk_dict(r, depth, slip))
++        else:
++            line = "print " + ", ".join(r.choice(gens)(r, depth, slip) for _ in range(r.randint(1, 3)))
++        toks = TOKEN_RE.findall(line)
++        if r.random() < mut:
++            toks = mutate(r, toks)
++        lines.append(render(r, toks) if r.random() < 0.5 else " ".join(toks) if mut else line)
++    return ("\n".join(lines) + "\n").encode("utf-8")
++
++
+ def gen_program(r):
+     global STRINGS, LISTS, LISTY, FUNCS
+     k = r.random()
+     LISTY = False
+     FUNCS = 0.0
++    if DICTS and r.random() < DICTS:
++        return gen_dict_program(r)
+     if k < 0.10:
+         return gen_alias_program(r)
+     if k < 0.30:
+@@ -900,7 +1097,7 @@ def main():
+                                     "undefined name", "not a value", "not a function",
+                                     "wrong number of arguments", "recursion limit", "type error",
+                                     "negative repeat count", "string too long", "invalid integer",
+-                                    "list too long", "index out of range"))
++                                    "list too long", "index out of range", "key not found"))
+             stats["ok" if werr is None else "syntax" if is_syntax else "runtime"] += 1
+             with open(path, "wb") as f:
+                 f.write(data)
+diff --git a/tests/ref.py b/tests/ref.py
+index b1e7f94..a3d1f17 100644
+--- a/tests/ref.py
++++ b/tests/ref.py
+@@ -4,7 +4,8 @@ README grammar and rules. Slow and recursive on purpose; it exists only to be
+ compared against build/ember (see fuzz.py).
+ 
+ Values are Python ints, strs (a str is a sequence of code points, which is
+-exactly the README's model), lists and Fn objects (functions).
++exactly the README's model), lists, dicts (insertion ordered, like Ember's
++dictionaries; int and str keys never collide) and Fn objects (functions).
+ 
+ run(data: bytes) -> (stdout: str, exit_code: int, stderr_line: str | None)
+ """
+@@ -16,9 +17,9 @@ MINV = -9223372036854775808
+ MAXLEN = 1000000
+ KEYWORDS = {"let", "fn", "print", "if", "then", "else", "and", "or", "not", "in"}
+ BUILTINS = {"abs", "min", "max", "gcd", "len", "str", "int", "push", "slice", "range",
+-            "map", "filter", "fold", "sort"}
++            "map", "filter", "fold", "sort", "keys", "values", "items", "has", "put", "remove"}
+ SYMBOLS = ["**", "==", "!=", "<=", ">=", "=>", "+", "-", "*", "/", "%", "<", ">", "=", "(", ")", ",",
+-           "[", "]"]
++           "[", "]", "{", "}", ":"]
+ ESCAPES = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
+ DIGITS = "0123456789"
+ 
+@@ -310,6 +311,22 @@ class Parser:
+                     items.append(self.expr())
+             self.take("]")
+             return ("list", items, pos)
++        if self.kind == "{":
++            pos = self.pos()
++            self.i += 1
++            entries = []
++            if self.kind != "}":
++                while True:
++                    k = self.expr()
++                    cpos = self.pos()
++                    self.take(":")
++                    entries.append((k, cpos, self.expr()))
++                    if self.kind == ",":
++                        self.i += 1
++                        continue
++                    break
++            self.take("}")
++            return ("dict", entries, pos)
+         if self.kind == "int":
+             return ("int", self.take("int")[1])
+         if self.kind == "str":
+@@ -348,31 +365,51 @@ def is_list(v):
+     return isinstance(v, list)
+ 
+ 
++def is_dict(v):
++    return isinstance(v, dict)
++
++
++def is_key(v):
++    return is_int(v) or is_str(v)
++
++
+ def kind(v):
+-    return 0 if is_int(v) else 1 if is_str(v) else 2 if is_list(v) else 3
++    return 0 if is_int(v) else 1 if is_str(v) else 2 if is_list(v) else 3 if is_dict(v) else 4
+ 
+ 
+ class FnCompared(Exception):
+-    pass
++    """Two values that == may not compare: a function, or different kinds."""
+ 
+ 
+ def equal(a, b):
+     """== as the README defines it, spelled out rather than trusting Python."""
+-    if is_fn(a) or is_fn(b):
++    if is_fn(a) or is_fn(b) or kind(a) != kind(b):
+         raise FnCompared()
+-    if kind(a) != kind(b):
+-        return False
+-    if not is_list(a):
+-        return a == b
+-    if len(a) != len(b):
+-        return False
+-    for x, y in zip(a, b):
+-        if not equal(x, y):
++    if is_list(a):
++        if len(a) != len(b):
++            return False
++        for x, y in zip(a, b):
++            if not equal(x, y):
++                return False
++        return True
++    if is_dict(a):
++        if len(a) != len(b) or any(k not in b for k in a):
+             return False
+-    return True
++        for k in a:
++            if not equal(a[k], b[k]):
++                return False
++        return True
++    return a == b
++
++
++QUOTED = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t"}
+ 
+ 
+-def fmt(v, room=None):
++def quote(s):
++    return '"' + "".join(QUOTED.get(ch, ch) for ch in s) + '"'
++
++
++def fmt(v, room=None, inner=False):
+     """The text print writes. `room` is a one-element list holding how many
+     more characters may be produced; running out raises OverflowError."""
+     if is_list(v):
+@@ -380,11 +417,19 @@ def fmt(v, room=None):
+             room[0] -= 2 * max(len(v), 1)
+             if room[0] < 0:
+                 raise OverflowError()
+-        return "[" + ", ".join(fmt(x, room) for x in v) + "]"
++        return "[" + ", ".join(fmt(x, room, True) for x in v) + "]"
++    if is_dict(v):
++        if room is not None:
++            room[0] -= max(4 * len(v), 2)
++            if room[0] < 0:
++                raise OverflowError()
++        return "{" + ", ".join(fmt(k, room, True) + ": " + fmt(x, room, True) for k, x in v.items()) + "}"
+     if is_fn(v):
+         t = "<fn %s>" % v.name if v.name is not None else "<fn>"
++    elif is_str(v):
++        t = quote(v) if inner else v
+     else:
+-        t = v if is_str(v) else str(v)
++        t = str(v)
+     if room is not None:
+         room[0] -= len(t)
+         if room[0] < 0:
+@@ -431,10 +476,24 @@ class Interp:
+             if len(items) > MAXLEN:
+                 raise RuntimeErr(n[2], "list too long")
+             return items
++        if k == "dict":
++            d = {}
++            for ke, cpos, ve in n[1]:
++                key = self.ev(ke, env)
++                if not is_key(key):
++                    raise RuntimeErr(cpos, "type error")
++                d[key] = self.ev(ve, env)
++            return d
+         if k == "index":
+             pos = n[3]
+             x = self.ev(n[1], env)
+             i = self.ev(n[2], env)
++            if is_dict(x):
++                if not is_key(i):
++                    raise RuntimeErr(pos, "type error")
++                if i not in x:
++                    raise RuntimeErr(pos, "key not found")
++                return x[i]
+             if not (is_list(x) or is_str(x)) or not is_int(i):
+                 raise RuntimeErr(pos, "type error")
+             if i < 0:
+@@ -492,7 +551,7 @@ class Interp:
+             op, pos = n[1], n[4]
+             a = self.ev(n[2], env)
+             b = self.ev(n[3], env)
+-            if is_fn(a) or is_fn(b):
++            if is_fn(a) or is_fn(b) or is_dict(a) or is_dict(b):
+                 raise RuntimeErr(pos, "type error")
+             if not (is_int(a) and is_int(b)):
+                 too_long = "string too long" if is_str(a) or is_str(b) else "list too long"
+@@ -595,7 +654,8 @@ class Interp:
+         if name in ("min", "max"):
+             if not vals:
+                 raise RuntimeErr(pos, "wrong number of arguments")
+-        elif len(vals) != {"gcd": 2, "push": 2, "range": 2, "slice": 3}.get(name, 1):
++        elif len(vals) != {"gcd": 2, "push": 2, "range": 2, "slice": 3, "has": 2, "put": 3,
++                           "remove": 2}.get(name, 1):
+             raise RuntimeErr(pos, "wrong number of arguments")
+         if name in ("abs", "min", "max", "gcd") and not all(is_int(v) for v in vals):
+             raise RuntimeErr(pos, "type error")
+@@ -608,12 +668,31 @@ class Interp:
+         if name == "gcd":
+             return check(math.gcd(vals[0], vals[1]), pos)
+         v = vals[0]
++        if name in ("keys", "values", "items", "has", "put", "remove"):
++            if not is_dict(v) or (len(vals) > 1 and not is_key(vals[1])):
++                raise RuntimeErr(pos, "type error")
++            if name in ("keys", "values", "items") and len(v) > MAXLEN:
++                raise RuntimeErr(pos, "list too long")
++            if name == "keys":
++                return list(v.keys())
++            if name == "values":
++                return list(v.values())
++            if name == "items":
++                return [[k, x] for k, x in v.items()]
++            if name == "has":
++                return 1 if vals[1] in v else 0
++            d = dict(v)
++            if name == "put":
++                d[vals[1]] = vals[2]
++            else:
++                d.pop(vals[1], None)
++            return d
+         if name == "len":
+-            if not (is_str(v) or is_list(v)):
++            if not (is_str(v) or is_list(v) or is_dict(v)):
+                 raise RuntimeErr(pos, "type error")
+             return len(v)
+         if name == "str":
+-            if not is_list(v):
++            if not (is_list(v) or is_dict(v)):
+                 return fmt(v)
+             try:
+                 return fmt(v, [MAXLEN])

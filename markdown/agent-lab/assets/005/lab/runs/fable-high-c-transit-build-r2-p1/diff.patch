@@ -1,0 +1,2007 @@
+ .gitignore            |   2 +
+ Makefile              |  13 +
+ src/main.c            | 982 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ tests/edge.py         | 263 ++++++++++++++
+ tests/fuzz.py         | 392 ++++++++++++++++++++
+ tests/medium.py       | 142 ++++++++
+ tests/mutate.py       |  56 +++
+ tests/perf.py         |  39 ++
+ tests/run_examples.py |  50 +++
+ 9 files changed, 1937 insertions(+), 2 deletions(-)
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..3d43339
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,2 @@
++build/
++__pycache__/
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..99bbace
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,13 @@
++CC ?= gcc
++
++build/transit: src/main.c
++	mkdir -p build
++	$(CC) -std=c17 -O2 -Wall -Wextra -pedantic -o $@ src/*.c -lm
++
++test: build/transit
++	python3 tests/run_examples.py
++	python3 tests/edge.py
++	python3 tests/fuzz.py 5000
++	python3 tests/medium.py 100
++
++.PHONY: test
+diff --git a/src/main.c b/src/main.c
+index b274105..7ea1b0f 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1,6 +1,984 @@
++/*
++ * transit - fastest routes through a network of stops and timed one-way links.
++ *
++ *   transit route FILE FROM TO [--avoid STOP]...
++ *   transit reach FILE FROM MINUTES
++ *   transit batch FILE QUERIES [--avoid STOP]...
++ *
++ * See README.md for the full contract.
++ */
++#include <errno.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <stdarg.h>
++#include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+-int main(void) {
+-    fputs("not implemented yet\n", stderr);
++#define EXIT_OK 0
++#define EXIT_DATA 1
++#define EXIT_USAGE 2
++#define EXIT_NOROUTE 3
++
++#define MAX_MINUTES INT64_C(1000000000000)
++#define INF INT64_MAX
++#define NONE UINT32_MAX
++
++/* ------------------------------------------------------------------ */
++/* Small utilities                                                     */
++/* ------------------------------------------------------------------ */
++
++static void die_oom(void) {
++    fputs("error: out of memory\n", stderr);
++    exit(EXIT_DATA);
++}
++
++static void *xmalloc(size_t n) {
++    void *p = malloc(n ? n : 1);
++    if (!p) die_oom();
++    return p;
++}
++
++static void *xcalloc(size_t n, size_t sz) {
++    void *p = calloc(n ? n : 1, sz ? sz : 1);
++    if (!p) die_oom();
++    return p;
++}
++
++static void *xrealloc(void *p, size_t n) {
++    void *q = realloc(p, n ? n : 1);
++    if (!q) die_oom();
++    return q;
++}
++
++static void usage(void) {
++    fputs("usage: transit route FILE FROM TO [--avoid STOP]... | "
++          "transit reach FILE FROM MINUTES | "
++          "transit batch FILE QUERIES [--avoid STOP]...\n",
++          stderr);
++    exit(EXIT_USAGE);
++}
++
++/* Copy up to `n` bytes of `s` into `out`, replacing control bytes so that a
++ * diagnostic always stays on one line.  Long input is truncated with "...". */
++static void sanitize(char *out, size_t outsz, const char *s, size_t n) {
++    size_t max = outsz - 4, i;
++    size_t m = n < max ? n : max;
++    for (i = 0; i < m; i++) {
++        unsigned char c = (unsigned char)s[i];
++        out[i] = (c < 0x20 || c == 0x7f) ? '?' : (char)c;
++    }
++    if (n > max) {
++        memcpy(out + i, "...", 3);
++        i += 3;
++    }
++    out[i] = '\0';
++}
++
++/* Read a whole file.  Returns NULL (with errno set) if it cannot be read. */
++static char *read_file(const char *path, size_t *len_out) {
++    FILE *f = fopen(path, "rb");
++    size_t cap = 1 << 16, len = 0;
++    char *buf;
++    long size;
++    if (!f) return NULL;
++    /* Size hint only: the loop below copes with any actual length. */
++    if (fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 0 && size < LONG_MAX) {
++        if ((unsigned long)size + 1 > cap) cap = (size_t)size + 1;
++    }
++    rewind(f);
++    buf = xmalloc(cap);
++    for (;;) {
++        size_t got;
++        if (len == cap) {
++            cap *= 2;
++            buf = xrealloc(buf, cap);
++        }
++        errno = 0;
++        got = fread(buf + len, 1, cap - len, f);
++        len += got;
++        if (got == 0) {
++            if (ferror(f)) {
++                int e = errno ? errno : EIO;
++                fclose(f);
++                free(buf);
++                errno = e;
++                return NULL;
++            }
++            break;
++        }
++    }
++    fclose(f);
++    *len_out = len;
++    return buf;
++}
++
++static void die_unreadable(const char *path, int err) {
++    char name[260];
++    sanitize(name, sizeof name, path, strlen(path));
++    fprintf(stderr, "error: cannot read '%s': %s\n", name, strerror(err));
++    exit(EXIT_DATA);
++}
++
++/* ------------------------------------------------------------------ */
++/* Lines and fields                                                    */
++/* ------------------------------------------------------------------ */
++
++typedef struct {
++    const char *p;
++    size_t n;
++} Tok;
++
++typedef struct {
++    const char *buf;
++    size_t len, pos;
++    uint64_t lineno;
++} Lines;
++
++static int is_blank(char c) { return c == ' ' || c == '\t'; }
++
++/* Next line, already stripped of one trailing CR and of surrounding spaces
++ * and tabs.  Returns 0 at end of input. */
++static int next_line(Lines *L, const char **sp, const char **ep) {
++    const char *s, *e, *nl;
++    if (L->pos >= L->len) return 0;
++    s = L->buf + L->pos;
++    nl = memchr(s, '\n', L->len - L->pos);
++    if (nl) {
++        e = nl;
++        L->pos = (size_t)(nl - L->buf) + 1;
++    } else {
++        e = L->buf + L->len;
++        L->pos = L->len;
++    }
++    L->lineno++;
++    if (e > s && e[-1] == '\r') e--;
++    while (s < e && is_blank(*s)) s++;
++    while (e > s && is_blank(e[-1])) e--;
++    *sp = s;
++    *ep = e;
++    return 1;
++}
++
++static int next_tok(const char **pp, const char *e, Tok *t) {
++    const char *p = *pp;
++    while (p < e && is_blank(*p)) p++;
++    if (p == e) {
++        *pp = p;
++        return 0;
++    }
++    t->p = p;
++    while (p < e && !is_blank(*p)) p++;
++    t->n = (size_t)(p - t->p);
++    *pp = p;
++    return 1;
++}
++
++/* Split a line into at most `max` fields; returns the number found, or
++ * max + 1 if there are more. */
++static int split(const char *s, const char *e, Tok *t, int max) {
++    int n = 0;
++    Tok x;
++    while (next_tok(&s, e, &x)) {
++        if (n == max) return max + 1;
++        t[n++] = x;
++    }
++    return n;
++}
++
++static int tok_is(const Tok *t, const char *lit) {
++    size_t n = strlen(lit);
++    return t->n == n && memcmp(t->p, lit, n) == 0;
++}
++
++static int valid_id(const char *p, size_t n) {
++    size_t i;
++    if (n == 0) return 0;
++    for (i = 0; i < n; i++) {
++        unsigned char c = (unsigned char)p[i];
++        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++              (c >= '0' && c <= '9') || c == '_' || c == '-'))
++            return 0;
++    }
++    return 1;
++}
++
++/* Parse a run of ASCII digits (leading zeros allowed) with a value of at
++ * most `max`.  Returns 0 if malformed or too large. */
++static int parse_uint(const char *p, size_t n, uint64_t max, uint64_t *out) {
++    uint64_t v = 0;
++    size_t i;
++    if (n == 0) return 0;
++    for (i = 0; i < n; i++)
++        if (p[i] < '0' || p[i] > '9') return 0;
++    while (n > 1 && *p == '0') {
++        p++;
++        n--;
++    }
++    if (n > 19) return 0; /* 10^19 and up never fits */
++    for (i = 0; i < n; i++) v = v * 10 + (uint64_t)(p[i] - '0');
++    if (v > max) return 0;
++    *out = v;
++    return 1;
++}
++
++/* ------------------------------------------------------------------ */
++/* Stops                                                               */
++/* ------------------------------------------------------------------ */
++
++typedef struct {
++    const char *id;
++    const char *name; /* raw text after the ID, inner whitespace not yet collapsed */
++    uint32_t idn;
++    uint32_t namen;
++} Stop;
++
++static Stop *stops;
++static uint32_t nstops, cap_stops;
++
++/* Open-addressing table from ID to stop index.  Each slot keeps the hash and
++ * a copy of a short ID, so that a lookup usually touches one cache line. */
++#define SLOT_INLINE 20
++
++typedef struct {
++    uint32_t hash;
++    uint32_t stop; /* stop index + 1, 0 = empty */
++    uint32_t len;
++    char id[SLOT_INLINE]; /* the ID itself when len <= SLOT_INLINE */
++} Slot;
++
++static Slot *htab;
++static uint32_t hmask;
++
++static uint32_t hash_bytes(const char *p, size_t n) {
++    uint32_t h = 2166136261u;
++    size_t i;
++    for (i = 0; i < n; i++) {
++        h ^= (unsigned char)p[i];
++        h *= 16777619u;
++    }
++    /* final avalanche, so the low bits used for the slot are well mixed */
++    h ^= h >> 16;
++    h *= 0x85ebca6bu;
++    h ^= h >> 13;
++    h *= 0xc2b2ae35u;
++    h ^= h >> 16;
++    return h;
++}
++
++static uint32_t find_stop(const char *p, size_t n) {
++    uint32_t h, i;
++    if (!htab) return NONE;
++    h = hash_bytes(p, n);
++    for (i = h & hmask;; i = (i + 1) & hmask) {
++        uint32_t s = htab[i].stop;
++        if (!s) return NONE;
++        if (htab[i].hash != h || htab[i].len != n) continue;
++        s--;
++        if (memcmp(n <= SLOT_INLINE ? htab[i].id : stops[s].id, p, n) == 0) return s;
++    }
++}
++
++static void htab_put(uint32_t s, uint32_t h) {
++    uint32_t i = h & hmask;
++    while (htab[i].stop) i = (i + 1) & hmask;
++    htab[i].hash = h;
++    htab[i].stop = s + 1;
++    htab[i].len = stops[s].idn;
++    if (stops[s].idn <= SLOT_INLINE) memcpy(htab[i].id, stops[s].id, stops[s].idn);
++}
++
++static uint32_t add_stop(const char *id, size_t idn, const char *name, size_t namen) {
++    uint32_t s;
++    if (nstops == cap_stops) {
++        if (cap_stops > UINT32_MAX / 4) die_oom();
++        cap_stops = cap_stops ? cap_stops * 2 : 256;
++        stops = xrealloc(stops, (size_t)cap_stops * sizeof *stops);
++    }
++    if (!htab || (uint64_t)(nstops + 1) * 2 > (uint64_t)hmask + 1) {
++        uint32_t size = htab ? (hmask + 1) * 2 : 1024, old = htab ? hmask + 1 : 0, i;
++        Slot *prev = htab;
++        /* 64-byte alignment keeps every 32-byte slot within one cache line */
++        htab = aligned_alloc(64, (size_t)size * sizeof *htab);
++        if (!htab) die_oom();
++        memset(htab, 0, (size_t)size * sizeof *htab);
++        hmask = size - 1;
++        for (i = 0; i < old; i++)
++            if (prev[i].stop) htab_put(prev[i].stop - 1, prev[i].hash);
++        free(prev);
++    }
++    s = nstops++;
++    stops[s].id = id;
++    stops[s].idn = (uint32_t)idn;
++    stops[s].name = name;
++    stops[s].namen = (uint32_t)namen;
++    htab_put(s, hash_bytes(id, idn));
++    return s;
++}
++
++static int cmp_id(uint32_t a, uint32_t b) {
++    const Stop *x = &stops[a], *y = &stops[b];
++    uint32_t m = x->idn < y->idn ? x->idn : y->idn;
++    int c = memcmp(x->id, y->id, m);
++    if (c) return c;
++    return (x->idn > y->idn) - (x->idn < y->idn);
++}
++
++static void put_id(uint32_t s) { fwrite(stops[s].id, 1, stops[s].idn, stdout); }
++
++/* The name is its fields joined with single spaces. */
++static void put_name(uint32_t s) {
++    const char *p = stops[s].name, *e = p + stops[s].namen;
++    Tok t;
++    int first = 1;
++    while (next_tok(&p, e, &t)) {
++        if (!first) putc(' ', stdout);
++        fwrite(t.p, 1, t.n, stdout);
++        first = 0;
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Network file                                                        */
++/* ------------------------------------------------------------------ */
++
++static uint32_t *e_from, *e_to;
++static int64_t *e_w;
++static size_t n_edges, cap_edges;
++static uint64_t *closes;
++static size_t n_closes, cap_closes;
++
++static void add_edge(uint32_t a, uint32_t b, int64_t w) {
++    if (n_edges == cap_edges) {
++        cap_edges = cap_edges ? cap_edges * 2 : 1024;
++        e_from = xrealloc(e_from, cap_edges * sizeof *e_from);
++        e_to = xrealloc(e_to, cap_edges * sizeof *e_to);
++        e_w = xrealloc(e_w, cap_edges * sizeof *e_w);
++    }
++    e_from[n_edges] = a;
++    e_to[n_edges] = b;
++    e_w[n_edges] = w;
++    n_edges++;
++}
++
++static void add_close(uint32_t a, uint32_t b) {
++    if (n_closes == cap_closes) {
++        cap_closes = cap_closes ? cap_closes * 2 : 64;
++        closes = xrealloc(closes, cap_closes * sizeof *closes);
++    }
++    closes[n_closes++] = ((uint64_t)a << 32) | b;
++}
++
++static int cmp_u64(const void *a, const void *b) {
++    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
++    return (x > y) - (x < y);
++}
++
++typedef struct {
++    uint64_t line; /* 0 = no error */
++    char msg[160];
++} LineErr;
++
++static void set_err(LineErr *e, uint64_t line, const char *fmt, ...) {
++    va_list ap;
++    e->line = line;
++    va_start(ap, fmt);
++    vsnprintf(e->msg, sizeof e->msg, fmt, ap);
++    va_end(ap);
++}
++
++/* Resolve a FROM/TO pair.  Returns 0 and fills `err` on failure. */
++static int resolve_pair(const Tok *a, const Tok *b, uint64_t line, LineErr *err,
++                        uint32_t *ua, uint32_t *ub) {
++    const Tok *t[2];
++    uint32_t r[2];
++    char tmp[64];
++    int i;
++    t[0] = a;
++    t[1] = b;
++    for (i = 0; i < 2; i++) {
++        if (!valid_id(t[i]->p, t[i]->n)) {
++            sanitize(tmp, sizeof tmp, t[i]->p, t[i]->n);
++            set_err(err, line, "invalid stop ID '%s'", tmp);
++            return 0;
++        }
++        r[i] = find_stop(t[i]->p, t[i]->n);
++        if (r[i] == NONE) {
++            sanitize(tmp, sizeof tmp, t[i]->p, t[i]->n);
++            set_err(err, line, "undeclared stop '%s'", tmp);
++            return 0;
++        }
++    }
++    if (r[0] == r[1]) {
++        sanitize(tmp, sizeof tmp, a->p, a->n);
++        set_err(err, line, "FROM and TO are the same stop '%s'", tmp);
++        return 0;
++    }
++    *ua = r[0];
++    *ub = r[1];
+     return 1;
+ }
++
++/* Parse the network.  On a content error, prints it and exits. */
++static void load_network(const char *buf, size_t len) {
++    Lines L;
++    const char *s, *e;
++    LineErr err1, err2;
++    char tmp[64];
++
++    err1.line = 0;
++    err2.line = 0;
++
++    /* Pass 1: stop declarations.  Stops may be declared after the lines that
++     * use them, so every declaration is collected before links are resolved. */
++    memset(&L, 0, sizeof L);
++    L.buf = buf;
++    L.len = len;
++    while (next_line(&L, &s, &e)) {
++        const char *p = s;
++        Tok d, id;
++        if (s == e || *s == '#') continue;
++        next_tok(&p, e, &d);
++        if (!tok_is(&d, "stop")) continue;
++        if (!next_tok(&p, e, &id)) {
++            if (!err1.line) set_err(&err1, L.lineno, "stop needs an ID");
++            continue;
++        }
++        if (!valid_id(id.p, id.n)) {
++            if (!err1.line) {
++                sanitize(tmp, sizeof tmp, id.p, id.n);
++                set_err(&err1, L.lineno, "invalid stop ID '%s'", tmp);
++            }
++            continue;
++        }
++        if (id.n > UINT32_MAX || (size_t)(e - p) > UINT32_MAX) {
++            if (!err1.line) set_err(&err1, L.lineno, "line too long");
++            continue;
++        }
++        if (find_stop(id.p, id.n) != NONE) {
++            if (!err1.line) {
++                sanitize(tmp, sizeof tmp, id.p, id.n);
++                set_err(&err1, L.lineno, "stop '%s' declared twice", tmp);
++            }
++            continue;
++        }
++        while (p < e && is_blank(*p)) p++;
++        add_stop(id.p, id.n, p, (size_t)(e - p));
++    }
++
++    /* Pass 2: every other directive, in order; stop at the first problem. */
++    memset(&L, 0, sizeof L);
++    L.buf = buf;
++    L.len = len;
++    while (next_line(&L, &s, &e)) {
++        Tok t[5];
++        int n;
++        uint32_t a, b;
++        uint64_t w;
++        if (err1.line && L.lineno >= err1.line) break;
++        if (s == e || *s == '#') continue;
++        n = split(s, e, t, 5);
++        if (tok_is(&t[0], "stop")) continue;
++        if (tok_is(&t[0], "link") || tok_is(&t[0], "both")) {
++            int both = t[0].p[0] == 'b';
++            if (n != 4) {
++                set_err(&err2, L.lineno, "%s needs exactly FROM TO MINUTES",
++                        both ? "both" : "link");
++                break;
++            }
++            if (!resolve_pair(&t[1], &t[2], L.lineno, &err2, &a, &b)) break;
++            if (!parse_uint(t[3].p, t[3].n, (uint64_t)MAX_MINUTES, &w) || w < 1) {
++                sanitize(tmp, sizeof tmp, t[3].p, t[3].n);
++                set_err(&err2, L.lineno,
++                        "invalid minutes '%s' (must be 1 to 1000000000000)", tmp);
++                break;
++            }
++            add_edge(a, b, (int64_t)w);
++            if (both) add_edge(b, a, (int64_t)w);
++        } else if (tok_is(&t[0], "close")) {
++            if (n != 3) {
++                set_err(&err2, L.lineno, "close needs exactly FROM TO");
++                break;
++            }
++            if (!resolve_pair(&t[1], &t[2], L.lineno, &err2, &a, &b)) break;
++            add_close(a, b);
++        } else {
++            sanitize(tmp, sizeof tmp, t[0].p, t[0].n);
++            set_err(&err2, L.lineno, "unknown directive '%s'", tmp);
++            break;
++        }
++    }
++
++    {
++        const LineErr *err = err2.line ? &err2 : (err1.line ? &err1 : NULL);
++        if (err) {
++            fprintf(stderr, "error: line %" PRIu64 ": %s\n", err->line, err->msg);
++            exit(EXIT_DATA);
++        }
++    }
++
++    /* Apply the closures: they remove links declared anywhere in the file. */
++    if (n_closes) {
++        size_t i, k = 0;
++        qsort(closes, n_closes, sizeof *closes, cmp_u64);
++        for (i = 0; i < n_edges; i++) {
++            uint64_t key = ((uint64_t)e_from[i] << 32) | e_to[i];
++            if (bsearch(&key, closes, n_closes, sizeof *closes, cmp_u64)) continue;
++            e_from[k] = e_from[i];
++            e_to[k] = e_to[i];
++            e_w[k] = e_w[i];
++            k++;
++        }
++        n_edges = k;
++    }
++    free(closes);
++    closes = NULL;
++}
++
++/* ------------------------------------------------------------------ */
++/* Graph (compressed adjacency) and Dijkstra                           */
++/* ------------------------------------------------------------------ */
++
++typedef struct {
++    size_t *off; /* nstops + 1 */
++    uint32_t *to;
++    int64_t *w;
++} Graph;
++
++/* Build the adjacency lists; `reverse` swaps the direction of every link. */
++static void build_graph(Graph *g, int reverse) {
++    const uint32_t *src = reverse ? e_to : e_from;
++    const uint32_t *dst = reverse ? e_from : e_to;
++    size_t i, *fill;
++    g->off = xcalloc((size_t)nstops + 2, sizeof *g->off);
++    g->to = xmalloc(n_edges * sizeof *g->to);
++    g->w = xmalloc(n_edges * sizeof *g->w);
++    for (i = 0; i < n_edges; i++) g->off[src[i] + 1]++;
++    for (i = 0; i < nstops; i++) g->off[i + 1] += g->off[i];
++    fill = xmalloc(((size_t)nstops + 1) * sizeof *fill);
++    memcpy(fill, g->off, ((size_t)nstops + 1) * sizeof *fill);
++    for (i = 0; i < n_edges; i++) {
++        size_t k = fill[src[i]]++;
++        g->to[k] = dst[i];
++        g->w[k] = e_w[i];
++    }
++    free(fill);
++}
++
++typedef struct {
++    int64_t d;
++    uint32_t h;
++    uint32_t v;
++} HItem;
++
++static HItem *heap;
++static size_t heap_n, heap_cap;
++
++/* Best known label of a stop, kept together so a relaxation costs one
++ * cache miss. */
++typedef struct {
++    int64_t d;  /* fastest minutes found, INF = none */
++    uint32_t h; /* fewest links among the fastest */
++} Label;
++
++static Label *lab;
++static uint32_t *order;    /* stops in the order they were settled */
++static uint32_t n_order;
++static uint32_t *touched;  /* stops whose label was set, for cheap resets */
++static uint32_t n_touched;
++
++static int item_less(const HItem *a, const HItem *b) {
++    return a->d < b->d || (a->d == b->d && a->h < b->h);
++}
++
++static void heap_push(int64_t d, uint32_t h, uint32_t v) {
++    size_t i;
++    HItem x;
++    if (heap_n == heap_cap) {
++        heap_cap = heap_cap ? heap_cap * 2 : 1024;
++        heap = xrealloc(heap, heap_cap * sizeof *heap);
++    }
++    x.d = d;
++    x.h = h;
++    x.v = v;
++    i = heap_n++;
++    while (i > 0) {
++        size_t p = (i - 1) / 2;
++        if (!item_less(&x, &heap[p])) break;
++        heap[i] = heap[p];
++        i = p;
++    }
++    heap[i] = x;
++}
++
++static HItem heap_pop(void) {
++    HItem top = heap[0], x = heap[--heap_n];
++    size_t i = 0;
++    for (;;) {
++        size_t c = 2 * i + 1;
++        if (c >= heap_n) break;
++        if (c + 1 < heap_n && item_less(&heap[c + 1], &heap[c])) c++;
++        if (!item_less(&heap[c], &x)) break;
++        heap[i] = heap[c];
++        i = c;
++    }
++    heap[i] = x;
++    return top;
++}
++
++static void search_init(void) {
++    uint32_t i;
++    lab = xmalloc((size_t)nstops * sizeof *lab);
++    order = xmalloc((size_t)nstops * sizeof *order);
++    touched = xmalloc((size_t)nstops * sizeof *touched);
++    for (i = 0; i < nstops; i++) lab[i].d = INF;
++}
++
++static void search_reset(void) {
++    uint32_t i;
++    for (i = 0; i < n_touched; i++) lab[touched[i]].d = INF;
++    n_touched = 0;
++    n_order = 0;
++    heap_n = 0;
++}
++
++/*
++ * Dijkstra over (minutes, links) pairs compared lexicographically, so that
++ * each label holds the fastest time and, among fastest routes, the fewest links.
++ *
++ * avoid   - optional flags; an avoided stop other than `src` can be arrived
++ *           at (it may be a route's last stop) but is never passed through.
++ * limit   - stops farther than this many minutes are not explored.
++ * target  - stop the search once this stop is settled (NONE = no target).
++ * tmark/stamp/remaining - stop once `remaining` stops carrying `stamp` in
++ *           tmark have been settled (tmark NULL = unused).
++ */
++static void search(const Graph *g, uint32_t src, const uint8_t *avoid, int64_t limit,
++                   uint32_t target, const uint32_t *tmark, uint32_t stamp,
++                   uint32_t remaining) {
++    lab[src].d = 0;
++    lab[src].h = 0;
++    touched[n_touched++] = src;
++    heap_push(0, 0, src);
++    while (heap_n) {
++        HItem it = heap_pop();
++        uint32_t v = it.v;
++        size_t k, end;
++        if (it.d != lab[v].d || it.h != lab[v].h) continue; /* superseded */
++        order[n_order++] = v;
++        if (v == target) break;
++        if (tmark && tmark[v] == stamp && --remaining == 0) break;
++        if (avoid && avoid[v] && v != src) continue;
++        end = g->off[v + 1];
++        for (k = g->off[v]; k < end; k++) {
++            uint32_t u = g->to[k];
++            int64_t nd = it.d + g->w[k];
++            uint32_t nh = it.h + 1;
++            if (nd > limit) continue;
++            if (nd < lab[u].d || (nd == lab[u].d && nh < lab[u].h)) {
++                if (lab[u].d == INF) touched[n_touched++] = u;
++                lab[u].d = nd;
++                lab[u].h = nh;
++                heap_push(nd, nh, u);
++            }
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Commands                                                            */
++/* ------------------------------------------------------------------ */
++
++static uint32_t arg_stop(const char *s) {
++    uint32_t r = find_stop(s, strlen(s));
++    if (r == NONE) {
++        char tmp[200];
++        sanitize(tmp, sizeof tmp, s, strlen(s));
++        fprintf(stderr, "error: unknown stop %s\n", tmp);
++        exit(EXIT_USAGE);
++    }
++    return r;
++}
++
++static uint8_t *avoid_flags(char **avoid, int n_avoid) {
++    uint8_t *f;
++    int i;
++    /* Validate all of them even when there are no stops to flag. */
++    f = xcalloc((size_t)nstops + 1, 1);
++    for (i = 0; i < n_avoid; i++) f[arg_stop(avoid[i])] = 1;
++    return f;
++}
++
++static int cmd_route(const char *from_s, const char *to_s, char **avoid, int n_avoid) {
++    uint32_t from = arg_stop(from_s), to = arg_stop(to_s);
++    uint8_t *av = avoid_flags(avoid, n_avoid);
++    Graph g;
++    uint8_t *good;
++    uint32_t i, cur;
++
++    if (from == to) {
++        fputs("route: ", stdout);
++        put_id(from);
++        fputs("\nminutes: 0\nlinks: 0\n", stdout);
++        return EXIT_OK;
++    }
++
++    build_graph(&g, 0);
++    search_init();
++    search(&g, from, av, INF, to, NULL, 0, 0);
++    if (lab[to].d == INF) {
++        fputs("no route\n", stdout);
++        return EXIT_NOROUTE;
++    }
++
++    /* good[v]: some best route from FROM to TO passes through v.  A link
++     * u -> v is "tight" when it continues a best route to v; tight links only
++     * lead to stops settled later, so walking the settle order backwards sees
++     * every successor before its predecessors. */
++    good = xcalloc(nstops, 1);
++    good[to] = 1;
++    for (i = n_order; i-- > 0;) {
++        uint32_t u = order[i];
++        size_t k, end = g.off[u + 1];
++        if (u == to || (av[u] && u != from)) continue;
++        for (k = g.off[u]; k < end; k++) {
++            uint32_t v = g.to[k];
++            if (good[v] && lab[u].d + g.w[k] == lab[v].d && lab[u].h + 1 == lab[v].h) {
++                good[u] = 1;
++                break;
++            }
++        }
++    }
++
++    /* All best routes have the same number of stops, so the smallest stop
++     * sequence is found by taking the smallest next stop at every step. */
++    fputs("route: ", stdout);
++    put_id(from);
++    cur = from;
++    while (cur != to) {
++        uint32_t best = NONE;
++        size_t k, end = g.off[cur + 1];
++        for (k = g.off[cur]; k < end; k++) {
++            uint32_t v = g.to[k];
++            if (good[v] && lab[cur].d + g.w[k] == lab[v].d && lab[cur].h + 1 == lab[v].h &&
++                (best == NONE || cmp_id(v, best) < 0))
++                best = v;
++        }
++        if (best == NONE) { /* cannot happen: good[cur] guarantees a successor */
++            fputs("\n", stdout);
++            fflush(stdout);
++            fputs("error: internal error\n", stderr);
++            return EXIT_DATA;
++        }
++        fputs(" -> ", stdout);
++        put_id(best);
++        cur = best;
++    }
++    printf("\nminutes: %" PRId64 "\nlinks: %" PRIu32 "\n", lab[to].d, lab[to].h);
++    return EXIT_OK;
++}
++
++static int cmp_reach(const void *a, const void *b) {
++    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
++    if (lab[x].d != lab[y].d) return lab[x].d < lab[y].d ? -1 : 1;
++    return cmp_id(x, y);
++}
++
++static int cmd_reach(const char *from_s, int64_t budget) {
++    uint32_t from = arg_stop(from_s), i;
++    Graph g;
++    build_graph(&g, 0);
++    search_init();
++    search(&g, from, NULL, budget, NONE, NULL, 0, 0);
++    qsort(order, n_order, sizeof *order, cmp_reach);
++    for (i = 0; i < n_order; i++) {
++        uint32_t v = order[i];
++        printf("%" PRId64 " ", lab[v].d);
++        put_id(v);
++        if (stops[v].namen) {
++            putc(' ', stdout);
++            put_name(v);
++        }
++        putc('\n', stdout);
++    }
++    return EXIT_OK;
++}
++
++static const uint32_t *sort_key;
++
++static int cmp_query(const void *a, const void *b) {
++    size_t x = *(const size_t *)a, y = *(const size_t *)b;
++    if (sort_key[x] != sort_key[y]) return sort_key[x] < sort_key[y] ? -1 : 1;
++    return (x > y) - (x < y);
++}
++
++static int cmd_batch(const char *qpath, char **avoid, int n_avoid) {
++    uint8_t *av = avoid_flags(avoid, n_avoid);
++    size_t qlen = 0, nq = 0, capq = 0, i, j;
++    uint32_t *qf = NULL, *qt = NULL;
++    char *qbuf = read_file(qpath, &qlen);
++    Lines L;
++    const char *s, *e;
++
++    if (!qbuf) die_unreadable(qpath, errno);
++
++    memset(&L, 0, sizeof L);
++    L.buf = qbuf;
++    L.len = qlen;
++    while (next_line(&L, &s, &e)) {
++        Tok t[3];
++        int n, k;
++        uint32_t r[2];
++        char tmp[64];
++        if (s == e || *s == '#') continue;
++        n = split(s, e, t, 3);
++        if (n != 2) {
++            fprintf(stderr, "error: queries line %" PRIu64 ": expected exactly FROM TO\n",
++                    L.lineno);
++            return EXIT_DATA;
++        }
++        for (k = 0; k < 2; k++) {
++            r[k] = find_stop(t[k].p, t[k].n);
++            if (r[k] == NONE) {
++                sanitize(tmp, sizeof tmp, t[k].p, t[k].n);
++                fprintf(stderr, "error: queries line %" PRIu64 ": unknown stop '%s'\n",
++                        L.lineno, tmp);
++                return EXIT_DATA;
++            }
++        }
++        if (nq == capq) {
++            capq = capq ? capq * 2 : 256;
++            qf = xrealloc(qf, capq * sizeof *qf);
++            qt = xrealloc(qt, capq * sizeof *qt);
++        }
++        qf[nq] = r[0];
++        qt[nq] = r[1];
++        nq++;
++    }
++    if (nq == 0) return EXIT_OK;
++
++    {
++        /* One search answers every query that shares its starting stop - or,
++         * searching the reversed network, every query that shares its end.
++         * Use whichever needs fewer searches. */
++        int64_t *res_d = xmalloc(nq * sizeof *res_d);
++        uint32_t *res_h = xmalloc(nq * sizeof *res_h);
++        size_t *idx = xmalloc(nq * sizeof *idx);
++        uint32_t *mark = xcalloc(nstops, sizeof *mark);
++        uint32_t stamp = 0;
++        size_t nfrom = 0, nto = 0;
++        const uint32_t *key, *other;
++        int reverse;
++        Graph g;
++
++        for (i = 0; i < nq; i++)
++            if (!(mark[qf[i]] & 1)) mark[qf[i]] |= 1, nfrom++;
++        for (i = 0; i < nq; i++)
++            if (!(mark[qt[i]] & 2)) mark[qt[i]] |= 2, nto++;
++        memset(mark, 0, (size_t)nstops * sizeof *mark);
++        reverse = nto < nfrom;
++        key = reverse ? qt : qf;
++        other = reverse ? qf : qt;
++
++        for (i = 0; i < nq; i++) idx[i] = i;
++        sort_key = key;
++        qsort(idx, nq, sizeof *idx, cmp_query);
++
++        build_graph(&g, reverse);
++        search_init();
++        for (i = 0; i < nq; i = j) {
++            uint32_t src = key[idx[i]], distinct = 0;
++            stamp++;
++            for (j = i; j < nq && key[idx[j]] == src; j++) {
++                uint32_t o = other[idx[j]];
++                if (mark[o] != stamp) mark[o] = stamp, distinct++;
++            }
++            search(&g, src, av, INF, NONE, mark, stamp, distinct);
++            for (j = i; j < nq && key[idx[j]] == src; j++) {
++                uint32_t o = other[idx[j]];
++                res_d[idx[j]] = lab[o].d;
++                res_h[idx[j]] = lab[o].h;
++            }
++            search_reset();
++        }
++
++        for (i = 0; i < nq; i++) {
++            put_id(qf[i]);
++            putc(' ', stdout);
++            put_id(qt[i]);
++            if (res_d[i] == INF)
++                fputs(" -\n", stdout);
++            else
++                printf(" %" PRId64 " %" PRIu32 "\n", res_d[i], res_h[i]);
++        }
++    }
++    return EXIT_OK;
++}
++
++int main(int argc, char **argv) {
++    enum { ROUTE, REACH, BATCH } cmd;
++    const char *pos[3];
++    char **avoid;
++    int npos = 0, n_avoid = 0, want, i, rc;
++    uint64_t budget = 0;
++    char *buf;
++    size_t len = 0;
++
++    /* 1. Arguments. */
++    if (argc < 2) usage();
++    if (strcmp(argv[1], "route") == 0) {
++        cmd = ROUTE;
++        want = 3;
++    } else if (strcmp(argv[1], "reach") == 0) {
++        cmd = REACH;
++        want = 3;
++    } else if (strcmp(argv[1], "batch") == 0) {
++        cmd = BATCH;
++        want = 2;
++    } else {
++        usage();
++        return EXIT_USAGE;
++    }
++    avoid = xmalloc((size_t)argc * sizeof *avoid);
++    for (i = 2; i < argc; i++) {
++        if (strcmp(argv[i], "--avoid") == 0) {
++            if (i + 1 >= argc) usage();
++            avoid[n_avoid++] = argv[++i];
++        } else if (strncmp(argv[i], "--", 2) == 0) {
++            usage();
++        } else {
++            if (npos == want) usage();
++            pos[npos++] = argv[i];
++        }
++    }
++    if (npos != want) usage();
++    if (cmd == REACH) {
++        if (n_avoid) usage();
++        if (!parse_uint(pos[2], strlen(pos[2]), (uint64_t)INT64_MAX, &budget)) usage();
++    }
++
++    /* 2. The network file. */
++    buf = read_file(pos[0], &len);
++    if (!buf) die_unreadable(pos[0], errno);
++    load_network(buf, len);
++
++    /* 3 and 4: stop IDs on the command line, then the queries file. */
++    {
++        static char outbuf[1 << 16];
++        setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
++    }
++    switch (cmd) {
++    case ROUTE:
++        rc = cmd_route(pos[1], pos[2], avoid, n_avoid);
++        break;
++    case REACH:
++        rc = cmd_reach(pos[1], (int64_t)budget);
++        break;
++    default:
++        rc = cmd_batch(pos[1], avoid, n_avoid);
++        break;
++    }
++    fflush(stdout);
++    return rc;
++}
+diff --git a/tests/edge.py b/tests/edge.py
+new file mode 100644
+index 0000000..6650fe4
+--- /dev/null
++++ b/tests/edge.py
+@@ -0,0 +1,263 @@
++#!/usr/bin/env python3
++"""Hand-written edge cases for build/transit.  usage: edge.py [BINARY]"""
++import os, subprocess, sys, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "transit"))
++ENV = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
++
++DEMO = (b"# demo network\nstop S Central Square\nstop A\nstop B\nstop T Town Hall\n"
++        b"both S A 5\nlink A T 20\nlink S B 10\nlink B T 15\n")
++USAGE = (2, b"", b"usage: ")
++UNKNOWN = (2, b"", b"error: unknown stop ")
++
++CASES = []
++
++
++def case(name, args, files, want):
++    CASES.append((name, args, files, want))
++
++
++def ok(out):
++    return (0, out, None)
++
++
++def line_err(n):
++    return (1, b"", b"error: line %d: " % n)
++
++
++# ---- arguments
++case("no args", [], {}, USAGE)
++case("unknown command", ["routes", "n", "S", "T"], {"n": DEMO}, USAGE)
++case("command is case-sensitive", ["Route", "n", "S", "T"], {"n": DEMO}, USAGE)
++case("option before command", ["--avoid", "A", "route", "n", "S", "T"], {"n": DEMO}, USAGE)
++case("route too many", ["route", "n", "S", "T", "A"], {"n": DEMO}, USAGE)
++case("route too few, missing file", ["route", "missing", "S"], {}, USAGE)
++case("avoid without value", ["route", "n", "S", "T", "--avoid"], {"n": DEMO}, USAGE)
++case("unknown option", ["route", "n", "S", "T", "--fast"], {"n": DEMO}, USAGE)
++case("bare --", ["route", "n", "--", "S", "T"], {"n": DEMO}, USAGE)
++case("--avoid=X", ["route", "n", "S", "T", "--avoid=A"], {"n": DEMO}, USAGE)
++case("usage beats bad file", ["route", "bad", "S", "T", "--x"], {"bad": b"bogus\n"}, USAGE)
++case("reach with avoid", ["reach", "n", "S", "5", "--avoid", "A"], {"n": DEMO}, USAGE)
++case("reach bad budget beats missing file", ["reach", "missing", "S", "-1"], {}, USAGE)
++case("reach budget empty", ["reach", "n", "S", ""], {"n": DEMO}, USAGE)
++case("reach budget plus", ["reach", "n", "S", "+5"], {"n": DEMO}, USAGE)
++case("reach budget decimal", ["reach", "n", "S", "5.0"], {"n": DEMO}, USAGE)
++case("reach budget space", ["reach", "n", "S", " 5"], {"n": DEMO}, USAGE)
++case("reach budget too big", ["reach", "n", "S", "9223372036854775808"], {"n": DEMO}, USAGE)
++case("reach budget way too big", ["reach", "n", "S", "1" + "0" * 40], {"n": DEMO}, USAGE)
++case("reach budget max", ["reach", "n", "S", "9223372036854775807"], {"n": DEMO},
++     ok(b"0 S Central Square\n5 A\n10 B\n25 T Town Hall\n"))
++case("reach budget leading zeros", ["reach", "n", "S", "0" * 30 + "25"], {"n": DEMO},
++     ok(b"0 S Central Square\n5 A\n10 B\n25 T Town Hall\n"))
++case("reach budget 0", ["reach", "n", "S", "0"], {"n": DEMO}, ok(b"0 S Central Square\n"))
++case("reach inclusive", ["reach", "n", "S", "5"], {"n": DEMO}, ok(b"0 S Central Square\n5 A\n"))
++case("reach just under", ["reach", "n", "S", "4"], {"n": DEMO}, ok(b"0 S Central Square\n"))
++case("reach from sink", ["reach", "n", "T", "100"], {"n": DEMO}, ok(b"0 T Town Hall\n"))
++case("batch too few", ["batch", "n"], {"n": DEMO}, USAGE)
++case("batch too many", ["batch", "n", "q", "x"], {"n": DEMO, "q": b""}, USAGE)
++case("options first", ["route", "--avoid", "A", "n", "S", "T"], {"n": DEMO},
++     ok(b"route: S -> B -> T\nminutes: 25\nlinks: 2\n"))
++case("options in the middle", ["route", "n", "--avoid", "A", "S", "--avoid", "B", "T"], {"n": DEMO},
++     (3, b"no route\n", None))
++case("avoid FROM and TO has no effect", ["route", "n", "S", "T", "--avoid", "S", "--avoid", "T"],
++     {"n": DEMO}, ok(b"route: S -> A -> T\nminutes: 25\nlinks: 2\n"))
++case("avoid value may start with --", ["route", "n", "S", "T", "--avoid", "--x"],
++     {"n": DEMO + b"stop --x\n"}, ok(b"route: S -> A -> T\nminutes: 25\nlinks: 2\n"))
++case("avoid value --avoid", ["route", "n", "S", "T", "--avoid", "--avoid"], {"n": DEMO}, UNKNOWN)
++case("stop id starting with one dash", ["route", "n", "-a", "-a"], {"n": b"stop -a\n"},
++     ok(b"route: -a\nminutes: 0\nlinks: 0\n"))
++
++# ---- check order
++case("missing network", ["route", "missing", "S", "T"], {}, (1, b"", b"error: "))
++case("network is a directory", ["route", ".", "S", "T"], {}, (1, b"", b"error: "))
++case("file error beats unknown stop", ["route", "n", "nope", "T"], {"n": b"stop T\nbogus\n"}, line_err(2))
++case("unknown FROM", ["route", "n", "nope", "T"], {"n": DEMO}, UNKNOWN)
++case("unknown TO", ["route", "n", "S", "s"], {"n": DEMO}, UNKNOWN)
++case("unknown avoid", ["route", "n", "S", "T", "--avoid", "Z"], {"n": DEMO}, UNKNOWN)
++case("unknown avoid, same stop", ["route", "n", "S", "S", "--avoid", "Z"], {"n": DEMO}, UNKNOWN)
++case("empty stop arg", ["route", "n", "", "T"], {"n": DEMO}, UNKNOWN)
++case("reach unknown", ["reach", "n", "Q", "5"], {"n": DEMO}, UNKNOWN)
++case("batch unknown avoid beats missing queries", ["batch", "n", "missing", "--avoid", "Z"],
++     {"n": DEMO}, UNKNOWN)
++case("batch missing queries", ["batch", "n", "missing"], {"n": DEMO}, (1, b"", b"error: "))
++case("batch network error beats queries", ["batch", "n", "missing"], {"n": b"x\n"}, line_err(1))
++case("empty network, unknown stop", ["route", "n", "S", "T"], {"n": b""}, UNKNOWN)
++case("empty network, empty batch", ["batch", "n", "q"], {"n": b"", "q": b""}, ok(b""))
++
++# ---- network syntax
++case("blank and comment lines count", ["route", "n", "A", "A"],
++     {"n": b"\n# c\n\n  \t\nstop A\n\nbad\n"}, line_err(7))
++case("comment after indent", ["route", "n", "A", "A"], {"n": b"  \t# c\nstop A\n"},
++     ok(b"route: A\nminutes: 0\nlinks: 0\n"))
++case("hash inside line is text", ["reach", "n", "A", "0"], {"n": b"stop A #1 # x\n"}, ok(b"0 A #1 # x\n"))
++case("hash as id", ["route", "n", "A", "A"], {"n": b"stop A\nstop #B\n"},
++     line_err(2))
++case("trailing comment on link is extra fields", ["route", "n", "A", "B"],
++     {"n": b"stop A\nstop B\nlink A B 5 # x\n"}, line_err(3))
++case("no final newline", ["route", "n", "A", "B"], {"n": b"stop A\nstop B\nlink A B 5"},
++     ok(b"route: A -> B\nminutes: 5\nlinks: 1\n"))
++case("crlf", ["reach", "n", "A", "9"], {"n": b"stop A  Big   Name \r\nstop B\r\nlink A B 5\r\n"},
++     ok(b"0 A Big Name\n5 B\n"))
++case("only one CR removed", ["route", "n", "A", "B"], {"n": b"stop A\nstop B\nlink A B 5\r\r\n"}, line_err(3))
++case("CR inside name kept", ["reach", "n", "A", "0"], {"n": b"stop A x\ry\n"}, ok(b"0 A x\ry\n"))
++case("CR then space is not stripped", ["route", "n", "A", "A"], {"n": b"stop A\r \n"}, line_err(1))
++case("lone CR line is blank", ["route", "n", "A", "A"], {"n": b"\r\nstop A\n\r"},
++     ok(b"route: A\nminutes: 0\nlinks: 0\n"))
++case("CR does not split lines", ["route", "n", "A", "A"], {"n": b"stop A\rstop B\nbad\n"}, line_err(1))
++case("nbsp is not whitespace", ["route", "n", "A", "A"], {"n": b"stop A\n\xc2\xa0stop B\n"}, line_err(2))
++case("nbsp in name", ["reach", "n", "A", "0"], {"n": b"stop A x\xc2\xa0y \xc2\xa0\n"}, ok(b"0 A x\xc2\xa0y \xc2\xa0\n"))
++case("vertical tab and form feed are not whitespace", ["route", "n", "A", "A"],
++     {"n": b"stop A\n\x0bstop B\n"}, line_err(2))
++case("bom", ["route", "n", "A", "A"], {"n": b"\xef\xbb\xbfstop A\n"}, line_err(1))
++case("nul in directive", ["route", "n", "A", "A"], {"n": b"stop A\nst\x00op B\n"}, line_err(2))
++case("nul in id", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\x00\n"}, line_err(2))
++case("nul in name", ["reach", "n", "A", "0"], {"n": b"stop A a\x00b  c\n"}, ok(b"0 A a\x00b c\n"))
++case("invalid utf-8 in name", ["reach", "n", "A", "0"], {"n": b"stop A \xff\xfe\n"}, ok(b"0 A \xff\xfe\n"))
++case("non-ascii id", ["route", "n", "A", "A"], {"n": "stop A\nstop \u00e9\n".encode()}, line_err(2))
++case("non-ascii digit minutes", ["route", "n", "A", "B"],
++     {"n": "stop A\nstop B\nlink A B \u0663\n".encode()}, line_err(3))
++case("id with dot", ["route", "n", "A", "A"], {"n": b"stop A\nstop B.C\n"}, line_err(2))
++case("uppercase directive", ["route", "n", "A", "A"], {"n": b"stop A\nSTOP B\n"}, line_err(2))
++case("stop alone", ["route", "n", "A", "A"], {"n": b"stop A\n stop \n"}, line_err(2))
++case("stop prefix directive", ["route", "n", "A", "A"], {"n": b"stop A\nstops B\n"}, line_err(2))
++case("duplicate stop reported on second", ["route", "n", "A", "A"],
++     {"n": b"stop A\nstop B\nstop A again\n"}, line_err(3))
++case("case-sensitive ids", ["batch", "n", "q"], {"n": b"stop a\nstop A\nlink a A 3\n", "q": b"a A\nA a\n"},
++     ok(b"a A 3 1\nA a -\n"))
++case("stop declared after use", ["route", "n", "A", "B"], {"n": b"link A B 5\nstop B\nstop A\n"},
++     ok(b"route: A -> B\nminutes: 5\nlinks: 1\n"))
++case("undeclared is on the using line", ["route", "n", "A", "A"],
++     {"n": b"stop A\nlink A B 5\nstop C\nstop C\n"}, line_err(2))
++case("earliest of several, dup first", ["route", "n", "A", "A"],
++     {"n": b"stop A\nstop A\nlink A B 5\n"}, line_err(2))
++case("earliest of several, link first", ["route", "n", "A", "A"],
++     {"n": b"stop A\nlink A B 5\nstop A\n"}, line_err(2))
++case("self link", ["route", "n", "A", "A"], {"n": b"stop A\nlink A A 5\n"}, line_err(2))
++case("self both", ["route", "n", "A", "A"], {"n": b"stop A\nboth A A 5\n"}, line_err(2))
++case("self close", ["route", "n", "A", "A"], {"n": b"stop A\nclose A A\n"}, line_err(2))
++case("close undeclared", ["route", "n", "A", "A"], {"n": b"stop A\nclose A B\n"}, line_err(2))
++case("close extra field", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nclose A B 5\n"}, line_err(3))
++case("close missing field", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nclose A\n"}, line_err(3))
++case("link missing minutes", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B\n"}, line_err(3))
++case("minutes 0", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B 0\n"}, line_err(3))
++case("minutes 000", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B 000\n"}, line_err(3))
++case("minutes negative", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B -1\n"}, line_err(3))
++case("minutes plus", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B +1\n"}, line_err(3))
++case("minutes decimal", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B 1.0\n"}, line_err(3))
++case("minutes separator", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B 1_000\n"}, line_err(3))
++case("minutes hex", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B 0x10\n"}, line_err(3))
++case("minutes too big", ["route", "n", "A", "A"], {"n": b"stop A\nstop B\nlink A B 1000000000001\n"}, line_err(3))
++case("minutes wraps 2^64", ["route", "n", "A", "A"],
++     {"n": b"stop A\nstop B\nlink A B 18446744073709551617\n"}, line_err(3))
++case("minutes huge digits", ["route", "n", "A", "A"],
++     {"n": b"stop A\nstop B\nlink A B " + b"9" * 500 + b"\n"}, line_err(3))
++case("minutes max", ["route", "n", "A", "B"], {"n": b"stop A\nstop B\nlink A B 1000000000000\n"},
++     ok(b"route: A -> B\nminutes: 1000000000000\nlinks: 1\n"))
++case("minutes leading zeros", ["route", "n", "A", "B"],
++     {"n": b"stop A\nstop B\nlink A B " + b"0" * 300 + b"7\n"}, ok(b"route: A -> B\nminutes: 7\nlinks: 1\n"))
++case("name that looks like a directive", ["reach", "n", "A", "0"], {"n": b"stop A link A B 5\n"},
++     ok(b"0 A link A B 5\n"))
++case("tabs in name collapse", ["reach", "n", "A", "0"], {"n": b"\tstop\tA\tx \t y\t\n"}, ok(b"0 A x y\n"))
++
++# ---- close
++case("close before link", ["route", "n", "A", "B"], {"n": b"stop A\nstop B\nclose A B\nlink A B 5\n"},
++     (3, b"no route\n", None))
++case("close one direction of both", ["batch", "n", "q"],
++     {"n": b"stop A\nstop B\nboth A B 5\nclose A B\n", "q": b"A B\nB A\n"}, ok(b"A B -\nB A 5 1\n"))
++case("close removes all parallel links", ["batch", "n", "q"],
++     {"n": b"stop A\nstop B\nlink A B 5\nlink A B 3\nboth B A 9\nclose A B\n", "q": b"A B\nB A\n"},
++     ok(b"A B -\nB A 9 1\n"))
++case("close of nothing", ["route", "n", "A", "B"], {"n": b"stop A\nstop B\nclose B A\nlink A B 5\n"},
++     ok(b"route: A -> B\nminutes: 5\nlinks: 1\n"))
++case("parallel links use fastest", ["route", "n", "A", "B"],
++     {"n": b"stop A\nstop B\nlink A B 5\nlink A B 3\nlink A B 4\n"}, ok(b"route: A -> B\nminutes: 3\nlinks: 1\n"))
++
++# ---- tie-breaks
++case("fewest links among fastest", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop X\nstop A\nstop B\nstop T\nlink S X 1\nlink X A 1\nlink A T 2\nlink S B 3\nlink B T 1\n"},
++     ok(b"route: S -> B -> T\nminutes: 4\nlinks: 2\n"))
++case("faster beats fewer links", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop A\nstop T\nlink S T 10\nlink S A 4\nlink A T 5\n"},
++     ok(b"route: S -> A -> T\nminutes: 9\nlinks: 2\n"))
++case("ascii order B < a", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop a\nstop B\nstop T\nlink S a 1\nlink S B 1\nlink a T 1\nlink B T 1\n"},
++     ok(b"route: S -> B -> T\nminutes: 2\nlinks: 2\n"))
++case("S10 < S9", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop S9\nstop S10\nstop T\nlink S S9 1\nlink S S10 1\nlink S9 T 1\nlink S10 T 1\n"},
++     ok(b"route: S -> S10 -> T\nminutes: 2\nlinks: 2\n"))
++case("prefix is smaller", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop AB\nstop A\nstop T\nlink S AB 1\nlink S A 1\nlink AB T 1\nlink A T 1\n"},
++     ok(b"route: S -> A -> T\nminutes: 2\nlinks: 2\n"))
++# forward comparison: S -> A -> Z -> T beats S -> B -> C -> T although C < Z
++case("compare from FROM forward", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop A\nstop B\nstop C\nstop Z\nstop T\n"
++            b"link S B 1\nlink B C 1\nlink C T 1\nlink S A 1\nlink A Z 1\nlink Z T 1\n"},
++     ok(b"route: S -> A -> Z -> T\nminutes: 3\nlinks: 3\n"))
++# the smallest first step must still be able to finish optimally
++case("smallest neighbour that is a dead end", ["route", "n", "S", "T"],
++     {"n": b"stop S\nstop A\nstop B\nstop T\nlink S A 1\nlink S B 1\nlink B T 1\nlink A T 5\n"},
++     ok(b"route: S -> B -> T\nminutes: 2\nlinks: 2\n"))
++case("avoid changes the winner", ["route", "n", "S", "T", "--avoid", "B"],
++     {"n": b"stop S\nstop A\nstop B\nstop T\nlink S A 1\nlink S B 1\nlink B T 1\nlink A T 5\n"},
++     ok(b"route: S -> A -> T\nminutes: 6\nlinks: 2\n"))
++case("avoided TO can be reached", ["batch", "n", "q", "--avoid", "A"],
++     {"n": DEMO, "q": b"S A\nA T\nS T\nA S\n"}, ok(b"S A 5 1\nA T 20 1\nS T 25 2\nA S 5 1\n"))
++
++# ---- big totals
++chain = [b"stop n%d" % i for i in range(60)] + [b"link n%d n%d 1000000000000" % (i, i + 1) for i in range(59)]
++case("totals beyond 2^32", ["route", "n", "n0", "n59"], {"n": b"\n".join(chain) + b"\n"},
++     ok(b"route: " + b" -> ".join(b"n%d" % i for i in range(60)) + b"\nminutes: 59000000000000\nlinks: 59\n"))
++case("reach with big totals", ["reach", "n", "n57", "2000000000000"], {"n": b"\n".join(chain) + b"\n"},
++     ok(b"0 n57\n1000000000000 n58\n2000000000000 n59\n"))
++
++# ---- reach ordering
++case("reach ties sorted by id", ["reach", "n", "S", "9"],
++     {"n": b"stop S\nstop b B\nstop a\nstop S9\nstop S10 ten\nstop B\nstop AB\nstop A\n"
++            b"link S b 2\nlink S a 2\nlink S S9 2\nlink S S10 2\nlink S B 2\nlink S AB 2\nlink S A 2\n"},
++     ok(b"0 S\n2 A\n2 AB\n2 B\n2 S10 ten\n2 S9\n2 a\n2 b B\n"))
++case("reach uses fastest not fewest", ["reach", "n", "S", "9"],
++     {"n": b"stop S\nstop A\nstop T\nlink S T 10\nlink S A 4\nlink A T 5\n"}, ok(b"0 S\n4 A\n9 T\n"))
++case("isolated stop", ["reach", "n", "A", "100"], {"n": b"stop A\nstop B\n"}, ok(b"0 A\n"))
++
++# ---- batch / queries
++case("empty queries", ["batch", "n", "q"], {"n": DEMO, "q": b""}, ok(b""))
++case("comment-only queries", ["batch", "n", "q"], {"n": DEMO, "q": b"# x\n\n  \t\r\n"}, ok(b""))
++case("queries crlf, tabs, no final newline", ["batch", "n", "q"], {"n": DEMO, "q": b"\tS\t T \r\n#c\r\nT S"},
++     ok(b"S T 25 2\nT S -\n"))
++case("queries one field", ["batch", "n", "q"], {"n": DEMO, "q": b"S T\n\nS\n"}, (1, b"", b"error: queries line 3: "))
++case("queries three fields", ["batch", "n", "q"], {"n": DEMO, "q": b"S T 5\n"}, (1, b"", b"error: queries line 1: "))
++case("queries unknown stop after good ones", ["batch", "n", "q"], {"n": DEMO, "q": b"S T\nA B\n#\nS s\nQ Q Q\n"},
++     (1, b"", b"error: queries line 4: "))
++case("queries is a directory", ["batch", "n", "."], {"n": DEMO}, (1, b"", b"error: "))
++case("batch avoid", ["batch", "--avoid", "A", "n", "--avoid", "B", "q"], {"n": DEMO, "q": b"S T\nS A\nB T\nS S\n"},
++     ok(b"S T -\nS A 5 1\nB T 15 1\nS S 0 0\n"))
++case("batch repeated queries", ["batch", "n", "q"], {"n": DEMO, "q": b"S T\nS T\nA T\nS T\n"},
++     ok(b"S T 25 2\nS T 25 2\nA T 20 1\nS T 25 2\n"))
++
++
++def main():
++    bad = 0
++    for name, args, files, want in CASES:
++        with tempfile.TemporaryDirectory() as d:
++            for fn, content in files.items():
++                with open(os.path.join(d, fn), "wb") as f:
++                    f.write(content)
++            p = subprocess.run([BIN] + args, cwd=d, capture_output=True, env=ENV)
++        good = p.returncode == want[0] and p.stdout == want[1]
++        if want[2] is None:
++            good = good and p.stderr == b""
++        else:
++            good = good and p.stderr.startswith(want[2]) and p.stderr.endswith(b"\n") \
++                and p.stderr.count(b"\n") == 1
++        if not good:
++            bad += 1
++            print("FAIL", name, args)
++            print("   want", want)
++            print("   got ", (p.returncode, p.stdout, p.stderr))
++    print("%d/%d edge cases passed" % (len(CASES) - bad, len(CASES)))
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+new file mode 100644
+index 0000000..cdef995
+--- /dev/null
++++ b/tests/fuzz.py
+@@ -0,0 +1,392 @@
++#!/usr/bin/env python3
++"""Differential test: build/transit against a slow, independent reference.
++
++The reference follows README.md literally: it finds every problem line of a
++file and takes the earliest, and it picks routes by enumerating all simple
++paths and taking min((minutes, links, stop sequence)).
++
++usage: fuzz.py [ITERATIONS] [SEED] [BINARY]
++"""
++import os, random, subprocess, sys, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.abspath(os.environ.get("TRANSIT_BIN") or os.path.join(ROOT, "build", "transit"))
++ENV = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
++IDCHARS = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
++
++
++# ---------------------------------------------------------------- reference
++
++def lines_of(data):
++    parts = data.split(b"\n")
++    if parts and parts[-1] == b"":
++        parts.pop()
++    out = []
++    for i, ln in enumerate(parts, 1):
++        if ln.endswith(b"\r"):
++            ln = ln[:-1]
++        ln = ln.strip(b" \t")
++        fields = [x for x in ln.replace(b"\t", b" ").split(b" ") if x]
++        out.append((i, ln, fields))
++    return out
++
++
++def valid_id(x):
++    return len(x) > 0 and all(c in IDCHARS for c in x)
++
++
++def minutes_of(x, lo, hi):
++    if not x or any(c not in b"0123456789" for c in x):
++        return None
++    v = int(x)
++    return v if lo <= v <= hi else None
++
++
++class Net:
++    pass
++
++
++def parse_network(data):
++    """Returns (net, None) or (None, first_error_line)."""
++    lines = lines_of(data)
++    stops, bad = {}, set()
++    for no, ln, f in lines:
++        if not ln or ln[:1] == b"#":
++            continue
++        if f[0] == b"stop":
++            if len(f) < 2 or not valid_id(f[1]) or f[1] in stops:
++                bad.add(no)
++            else:
++                stops[f[1]] = b" ".join(f[2:])
++    links, closed = [], set()
++    for no, ln, f in lines:
++        if not ln or ln[:1] == b"#" or f[0] == b"stop":
++            continue
++        if f[0] in (b"link", b"both"):
++            if len(f) != 4 or f[1] not in stops or f[2] not in stops or f[1] == f[2]:
++                bad.add(no)
++                continue
++            m = minutes_of(f[3], 1, 10 ** 12)
++            if m is None:
++                bad.add(no)
++                continue
++            links.append((f[1], f[2], m))
++            if f[0] == b"both":
++                links.append((f[2], f[1], m))
++        elif f[0] == b"close":
++            if len(f) != 3 or f[1] not in stops or f[2] not in stops or f[1] == f[2]:
++                bad.add(no)
++                continue
++            closed.add((f[1], f[2]))
++        else:
++            bad.add(no)
++    if bad:
++        return None, min(bad)
++    net = Net()
++    net.stops = stops
++    net.adj = {s: {} for s in stops}
++    for a, b, m in links:
++        if (a, b) in closed:
++            continue
++        if b not in net.adj[a] or m < net.adj[a][b]:
++            net.adj[a][b] = m
++    return net, None
++
++
++def best_route(net, src, dst, avoid):
++    """Exhaustive: every simple path, then the README's three rules."""
++    if src == dst:
++        return (0, 0, [src])
++    best = [None]
++    path = [src]
++
++    def dfs(u, total):
++        for v, m in net.adj[u].items():
++            if v in path:
++                continue
++            if v == dst:
++                cand = (total + m, len(path), path + [v])
++                if best[0] is None or cand < best[0]:
++                    best[0] = cand
++            elif v not in avoid:
++                path.append(v)
++                dfs(v, total + m)
++                path.pop()
++
++    dfs(src, 0)
++    return best[0]
++
++
++def reach(net, src):
++    d = {src: 0}
++    changed = True
++    while changed:
++        changed = False
++        for u in list(d):
++            for v, m in net.adj[u].items():
++                if v not in d or d[u] + m < d[v]:
++                    d[v] = d[u] + m
++                    changed = True
++    return d
++
++
++USAGE = (2, b"", b"usage: ")
++
++
++def expected(args, files):
++    """Returns (exit, stdout, stderr_prefix)."""
++    if not args or args[0] not in ("route", "reach", "batch"):
++        return USAGE
++    cmd, pos, avoid = args[0], [], []
++    i = 1
++    while i < len(args):
++        a = args[i]
++        if a == "--avoid":
++            if i + 1 >= len(args):
++                return USAGE
++            avoid.append(args[i + 1])
++            i += 2
++            continue
++        if a.startswith("--"):
++            return USAGE
++        pos.append(a)
++        i += 1
++    if len(pos) != (2 if cmd == "batch" else 3):
++        return USAGE
++    if cmd == "reach":
++        if avoid:
++            return USAGE
++        budget = minutes_of(pos[2].encode(), 0, 2 ** 63 - 1)
++        if budget is None:
++            return USAGE
++    if pos[0] not in files:
++        return (1, b"", b"error: ")
++    net, errline = parse_network(files[pos[0]])
++    if net is None:
++        return (1, b"", b"error: line %d: " % errline)
++    ids = {"route": pos[1:3], "reach": pos[1:2], "batch": []}[cmd] + avoid
++    for s in ids:
++        if s.encode() not in net.stops:
++            return (2, b"", b"error: unknown stop ")
++    av = set(x.encode() for x in avoid)
++    if cmd == "route":
++        r = best_route(net, pos[1].encode(), pos[2].encode(), av)
++        if r is None:
++            return (3, b"no route\n", None)
++        return (0, b"route: " + b" -> ".join(r[2]) +
++                b"\nminutes: %d\nlinks: %d\n" % (r[0], r[1]), None)
++    if cmd == "reach":
++        d = reach(net, pos[1].encode())
++        out = []
++        for m, s in sorted((m, s) for s, m in d.items() if m <= budget):
++            name = net.stops[s]
++            out.append(b"%d %s" % (m, s) + (b" " + name if name else b"") + b"\n")
++        return (0, b"".join(out), None)
++    if pos[1] not in files:
++        return (1, b"", b"error: ")
++    qs = []
++    for no, ln, f in lines_of(files[pos[1]]):
++        if not ln or ln[:1] == b"#":
++            continue
++        if len(f) != 2 or f[0] not in net.stops or f[1] not in net.stops:
++            return (1, b"", b"error: queries line %d: " % no)
++        qs.append(f)
++    out = []
++    for a, b in qs:
++        r = best_route(net, a, b, av)
++        out.append(b"%s %s " % (a, b) + (b"-" if r is None else b"%d %d" % (r[0], r[1])) + b"\n")
++    return (0, b"".join(out), None)
++
++
++# ---------------------------------------------------------------- generator
++
++def ws(rng):
++    return rng.choice([" ", " ", " ", "  ", "\t", " \t "])
++
++
++def gen_ids(rng, n):
++    pools = ["ABab", "S1 S10 S9 S2 A AB B a b".split(), "x-y _ -a a_b 0 00 7".split()]
++    ids = set()
++    while len(ids) < n:
++        p = rng.choice(pools)
++        if isinstance(p, str):
++            ids.add("".join(rng.choice(p) for _ in range(rng.randint(1, 3))))
++        else:
++            ids.add(rng.choice(p))
++    return sorted(ids)
++
++
++def gen_network(rng, dirty):
++    metric = rng.random() < 0.4
++    n = rng.randint(4, 8) if metric else rng.randint(1, 7)
++    ids = gen_ids(rng, n)
++    lines = []
++    wmode = rng.choice(["tiny", "tiny", "small", "huge"])
++
++    def minutes():
++        if wmode == "tiny":
++            v = rng.randint(1, 3)
++        elif wmode == "small":
++            v = rng.randint(1, 12)
++        else:
++            v = rng.choice([10 ** 12, 10 ** 12 - 1, 5 * 10 ** 11, 1])
++        s = str(v)
++        if rng.random() < 0.1:
++            s = "0" * rng.randint(1, 25) + s
++        return s
++
++    for s in ids:
++        name = ""
++        if rng.random() < 0.5:
++            name = ws(rng).join(rng.choice(["Main", "St", "#1", "\u00e9t\u00e9", "x\u00a0y", "link"])
++                                for _ in range(rng.randint(1, 3)))
++        lines.append("stop" + ws(rng) + s + (ws(rng) + name if name else ""))
++    # "metric" mode: stops sit on a line and a link costs the distance between
++    # its ends, so many routes tie on minutes but differ in links and stops.
++    if metric:
++        where = {s: rng.randint(0, 9) for s in ids}
++        for _ in range(rng.randint(n, 3 * n)):
++            a, b = rng.sample(ids, 2)
++            gap = abs(where[a] - where[b]) or rng.randint(1, 2)
++            if rng.random() < 0.03:
++                gap += 1
++            lines.append(rng.choice(["link", "link", "both"]) + ws(rng) + a + ws(rng) + b +
++                         ws(rng) + str(gap))
++    for _ in range(rng.randint(0, 3 * n)):
++        if n < 2 or metric:
++            break
++        a, b = rng.sample(ids, 2)
++        r = rng.random()
++        if r < 0.6:
++            lines.append("link" + ws(rng) + a + ws(rng) + b + ws(rng) + minutes())
++        elif r < 0.9:
++            lines.append("both" + ws(rng) + a + ws(rng) + b + ws(rng) + minutes())
++        else:
++            lines.append("close" + ws(rng) + a + ws(rng) + b)
++    for _ in range(rng.randint(0, 3)):
++        lines.append(rng.choice(["", "# note", "   ", "#stop Q", "\t#x y z w v"]))
++    rng.shuffle(lines)
++
++    if dirty:
++        for _ in range(rng.randint(1, 3)):
++            a = rng.choice(ids)
++            b = rng.choice(ids)
++            badline = rng.choice([
++                "stop", "stop " + a, "stop b@d", "stop \u00e9", "Stop Z9", "STOP Z9",
++                "link %s %s" % (a, b), "link %s %s 0" % (a, b), "link %s %s 000" % (a, b),
++                "link %s %s 1000000000001" % (a, b), "link %s %s -5" % (a, b),
++                "link %s %s +5" % (a, b), "link %s %s 1.5" % (a, b), "link %s %s 5 6" % (a, b),
++                "link %s %s 1,000" % (a, b), "link %s %s 99999999999999999999999" % (a, b),
++                "link %s nowhere 5" % a, "link nowhere %s 5" % a, "link %s %s 5" % (a, a),
++                "both %s %s" % (a, b), "both %s %s x" % (a, b), "both %s %s 3" % (a, a),
++                "close %s" % a, "close %s %s 4" % (a, b), "close %s %s" % (a, a),
++                "close %s ghost" % a, "route %s %s" % (a, b), "link", "both", "close",
++                "x # y", "link %s %s 5 # fast" % (a, b), "\u00a0stop Q1", "stop\u00a0Q2",
++                "link %s %s 5\r" % (a, b), "linkk %s %s 5" % (a, b), "lin",
++                "link %s %s \u0665" % (a, b), "stop a\rb",
++            ])
++            lines.insert(rng.randint(0, len(lines)), badline)
++
++    eol = rng.choice(["\n", "\n", "\r\n"])
++    lines = [(rng.choice(["", "", " ", "\t"]) + ln + rng.choice(["", "", " ", "\t "])) for ln in lines]
++    text = eol.join(lines)
++    if rng.random() < 0.8:
++        text += eol
++    return ids, text.encode("utf-8")
++
++
++def gen_case(rng):
++    dirty = rng.random() < 0.3
++    ids, net = gen_network(rng, dirty)
++    files = {"net.txt": net}
++    pick = lambda: rng.choice(ids) if rng.random() < 0.95 else rng.choice(["ghost", "", "a b", "--x"])
++    cmd = rng.choice(["route", "route", "reach", "batch"])
++    if cmd == "route":
++        args = ["route", "net.txt", pick(), pick()]
++    elif cmd == "reach":
++        b = rng.choice([str(rng.randint(0, 20)), "0", "9223372036854775807", "9223372036854775808",
++                        "007", "-1", "", "1e3", "3000000000000", "+4", "00000000000000000000000012"])
++        if rng.random() < 0.8:
++            b = str(rng.randint(0, 20))
++        args = ["reach", "net.txt", pick(), b]
++    else:
++        qlines = []
++        if rng.random() < 0.4:  # every ordered pair
++            qlines = [a + ws(rng) + b for a in ids for b in ids]
++            rng.shuffle(qlines)
++        for _ in range(rng.randint(0, 6)):
++            r = rng.random()
++            if r < 0.8:
++                qlines.append(rng.choice(ids) + ws(rng) + rng.choice(ids))
++            elif r < 0.92:
++                qlines.append(rng.choice(["", "# q", "  \t", "#" + ids[0]]))
++            else:
++                qlines.append(rng.choice([ids[0], ids[0] + " ghost", "ghost " + ids[0],
++                                          "%s %s %s" % (ids[0], ids[0], ids[0]), "a,b c"]))
++        eol = rng.choice(["\n", "\r\n"])
++        q = eol.join(qlines) + (eol if rng.random() < 0.8 and qlines else "")
++        files["q.txt"] = q.encode()
++        args = ["batch", "net.txt", "q.txt" if rng.random() < 0.97 else "missing.txt"]
++    # options, anywhere after the command name
++    if rng.random() < 0.45:
++        for _ in range(rng.randint(1, 3)):
++            at = rng.randint(1, len(args))
++            args[at:at] = ["--avoid", pick()]
++    r = rng.random()
++    if r < 0.03:
++        args.append("--avoid")
++    elif r < 0.06:
++        args.insert(rng.randint(0, len(args)), rng.choice(["--verbose", "--", "--avoid=A", "extra"]))
++    elif r < 0.08:
++        del args[rng.randint(0, len(args) - 1)]
++    elif r < 0.09:
++        args[1] = "missing.txt"
++    return args, files, ids
++
++
++def main():
++    global BIN
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 3000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    if len(sys.argv) > 3:
++        BIN = os.path.abspath(sys.argv[3])
++    rng = random.Random(seed)
++    fails = 0
++    with tempfile.TemporaryDirectory() as d:
++        for it in range(iters):
++            args, files, ids = gen_case(rng)
++            for f in os.listdir(d):
++                os.unlink(os.path.join(d, f))
++            for name, content in files.items():
++                with open(os.path.join(d, name), "wb") as f:
++                    f.write(content)
++            runs = [args]
++            if args[0] == "route" and len(args) >= 4 and args[1] == "net.txt" \
++                    and args[2] in ids and args[3] in ids:
++                # the same network and options, other FROM/TO pairs
++                for _ in range(5):
++                    runs.append(args[:2] + [rng.choice(ids), rng.choice(ids)] + args[4:])
++            for args in runs:
++                want = expected(args, files)
++                p = subprocess.run([BIN] + args, cwd=d, capture_output=True, env=ENV)
++                ok = p.returncode == want[0] and p.stdout == want[1]
++                if want[2] is None:
++                    ok = ok and p.stderr == b""
++                else:
++                    ok = ok and p.stderr.startswith(want[2]) and p.stderr.count(b"\n") == 1 \
++                        and p.stderr.endswith(b"\n")
++                if not ok:
++                    fails += 1
++                    print("MISMATCH iteration", it, "args", args)
++                    for name, content in files.items():
++                        print("  file", name, repr(content))
++                    print("  want", want)
++                    print("  got ", (p.returncode, p.stdout, p.stderr))
++            if fails >= 5:
++                break
++    print("%d iterations, %d mismatches" % (it + 1, fails))
++    return 1 if fails else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/medium.py b/tests/medium.py
+new file mode 100644
+index 0000000..dec03e4
+--- /dev/null
++++ b/tests/medium.py
+@@ -0,0 +1,142 @@
++#!/usr/bin/env python3
++"""Differential test on medium networks (tens to hundreds of stops).
++
++The reference is a label-correcting search that carries the whole
++(minutes, links, stop sequence) triple for every stop and iterates to a
++fixpoint - slow, and structured differently from the program's search.
++
++usage: medium.py [ITERATIONS] [SEED] [BINARY]
++"""
++import os, random, subprocess, sys, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.abspath(sys.argv[3] if len(sys.argv) > 3 else os.path.join(ROOT, "build", "transit"))
++ENV = dict(os.environ, ASAN_OPTIONS="detect_leaks=0")
++
++
++def best_from(adj, src, avoid):
++    """best[v] = min (minutes, links, sequence) over routes src -> v."""
++    best = {src: (0, 0, (src,))}
++    work = [src]
++    while work:
++        nxt = set()
++        for u in work:
++            if u != src and u in avoid:
++                continue  # may be arrived at, never passed through
++            d, h, seq = best[u]
++            for v, m in adj[u]:
++                if v == src:
++                    continue
++                cand = (d + m, h + 1, seq + (v,))
++                if v not in best or cand < best[v]:
++                    best[v] = cand
++                    nxt.add(v)
++        work = list(nxt)
++    return best
++
++
++def run(args, d):
++    p = subprocess.run([BIN] + args, cwd=d, capture_output=True, env=ENV)
++    return p.returncode, p.stdout.decode(), p.stderr.decode()
++
++
++def main():
++    iters = int(sys.argv[1]) if len(sys.argv) > 1 else 150
++    rng = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
++    fails = 0
++    with tempfile.TemporaryDirectory() as d:
++        for it in range(iters):
++            n = rng.randint(10, 250)
++            ids = ["%s%d" % (rng.choice("ABab_-"), i) for i in range(n)]
++            rng.shuffle(ids)
++            names = {s: ("Stop %s" % s if rng.random() < 0.5 else "") for s in ids}
++            wmax = rng.choice([1, 2, 3, 10, 10 ** 12])
++            adj = {s: [] for s in ids}
++            lines = ["stop %s %s" % (s, names[s]) for s in ids]
++            links = []
++            for _ in range(rng.randint(n, 5 * n)):
++                a, b = rng.sample(ids, 2)
++                m = rng.randint(1, wmax)
++                both = rng.random() < 0.3
++                lines.append("%s %s %s %d" % ("both" if both else "link", a, b, m))
++                links.append((a, b, m))
++                if both:
++                    links.append((b, a, m))
++            closed = set()
++            for _ in range(rng.randint(0, 5)):
++                a, b, _m = rng.choice(links)
++                closed.add((a, b))
++                lines.append("close %s %s" % (a, b))
++            for a, b, m in links:
++                if (a, b) not in closed:
++                    adj[a].append((b, m))
++            rng.shuffle(lines)
++            with open(os.path.join(d, "net.txt"), "w") as f:
++                f.write("\n".join(lines) + "\n")
++
++            avoid = rng.sample(ids, rng.randint(0, 4)) if rng.random() < 0.5 else []
++            avargs = [x for s in avoid for x in ("--avoid", s)]
++            cache = {}
++
++            def best(a, b):
++                if a not in cache:
++                    cache[a] = best_from(adj, a, set(avoid))
++                return cache[a].get(b)
++
++            problems = []
++            # route
++            for _ in range(6):
++                a, b = rng.choice(ids), rng.choice(ids)
++                r = best(a, b)
++                want = (3, "no route\n") if r is None else \
++                    (0, "route: %s\nminutes: %d\nlinks: %d\n" % (" -> ".join(r[2]), r[0], r[1]))
++                got = run(["route", "net.txt", a, b] + avargs, d)
++                if got[:2] != want or got[2]:
++                    problems.append((["route", a, b] + avargs, want, got))
++            # batch: few sources / few targets / scattered, to hit both search directions
++            mode = rng.choice(["from", "to", "any"])
++            few = rng.sample(ids, 3)
++            qs = []
++            for _ in range(rng.randint(1, 60)):
++                a, b = rng.choice(ids), rng.choice(ids)
++                if mode == "from":
++                    a = rng.choice(few)
++                elif mode == "to":
++                    b = rng.choice(few)
++                qs.append((a, b))
++            with open(os.path.join(d, "q.txt"), "w") as f:
++                f.write("".join("%s %s\n" % q for q in qs))
++            want = ""
++            for a, b in qs:
++                r = best(a, b)
++                want += "%s %s %s\n" % (a, b, "-" if r is None else "%d %d" % (r[0], r[1]))
++            got = run(["batch", "net.txt", "q.txt"] + avargs, d)
++            if got != (0, want, ""):
++                problems.append((["batch", mode] + avargs, want[:300], (got[0], got[1][:300], got[2])))
++            # reach
++            a = rng.choice(ids)
++            full = best_from(adj, a, set())
++            ds = sorted(v[0] for v in full.values())
++            budget = rng.choice([0, ds[len(ds) // 2], ds[-1], ds[-1] + 1, max(ds[len(ds) // 3] - 1, 0), 2 ** 63 - 1])
++            rows = sorted((v[0], s.encode()) for s, v in full.items() if v[0] <= budget)
++            want = "".join("%d %s%s\n" % (m, s.decode(), " " + names[s.decode()] if names[s.decode()] else "")
++                           for m, s in rows)
++            got = run(["reach", "net.txt", a, str(budget)], d)
++            if got != (0, want, ""):
++                problems.append((["reach", a, budget], want[:300], (got[0], got[1][:300], got[2])))
++
++            for pr in problems:
++                fails += 1
++                print("MISMATCH iteration", it, pr[0])
++                print("  want", pr[1])
++                print("  got ", pr[2])
++            if fails >= 5:
++                with open(os.path.join(d, "net.txt")) as f:
++                    print(f.read()[:3000])
++                break
++    print("%d iterations, %d mismatches" % (it + 1, fails))
++    return 1 if fails else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/mutate.py b/tests/mutate.py
+new file mode 100644
+index 0000000..fcc06e4
+--- /dev/null
++++ b/tests/mutate.py
+@@ -0,0 +1,56 @@
++#!/usr/bin/env python3
++"""Sanity check of the fuzzer: each deliberately broken build must be caught."""
++import os, subprocess, sys, tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++SRC = open(os.path.join(ROOT, "src", "main.c")).read()
++
++MUTANTS = [
++    ("largest-id", "cmp_id(v, best) < 0", "cmp_id(v, best) > 0"),
++    ("no-lookahead", "if (good[v] && lab[cur].d", "if (lab[cur].d"),
++    ("no-hops-tiebreak", " || (nd == lab[u].d && nh < lab[u].h)", ""),
++    ("avoid-blocks-target", "if (avoid && avoid[v] && v != src) continue;",
++     "if (avoid && avoid[v] && v != src) { lab[v].d = INF; continue; }"),
++    ("avoid-blocks-source", "if (avoid && avoid[v] && v != src) continue;",
++     "if (avoid && avoid[v]) continue;"),
++    ("budget-exclusive", "if (nd > limit) continue;", "if (nd >= limit) continue;"),
++    ("close-ignored", "if (bsearch(&key, closes, n_closes, sizeof *closes, cmp_u64)) continue;", ""),
++    ("no-cr-strip", "if (e > s && e[-1] == '\\r') e--;", ""),
++    ("reach-sort-by-settle", "qsort(order, n_order, sizeof *order, cmp_reach);", ""),
++    ("minutes-max-off", "#define MAX_MINUTES INT64_C(1000000000000)",
++     "#define MAX_MINUTES INT64_C(999999999999)"),
++    ("first-error-not-earliest", "const LineErr *err = err2.line ? &err2 : (err1.line ? &err1 : NULL);",
++     "const LineErr *err = err1.line ? &err1 : (err2.line ? &err2 : NULL);"),
++    ("batch-reverse-broken", "build_graph(&g, reverse);", "build_graph(&g, 0);"),
++    ("batch-no-reset", "            search_reset();\n", ""),
++    ("pass2-ignores-pass1", "if (err1.line && L.lineno >= err1.line) break;", ""),
++]
++
++
++def main():
++    iters = sys.argv[1] if len(sys.argv) > 1 else "3000"
++    missed = 0
++    with tempfile.TemporaryDirectory() as d:
++        binp = os.path.join(d, "transit")
++        fz = os.path.join(ROOT, "tests", "fuzz.py")
++        env = dict(os.environ, TRANSIT_BIN=binp)
++        for name, old, new in MUTANTS:
++            if len(sys.argv) > 2 and name not in sys.argv[2:]:
++                continue
++            if old not in SRC:
++                print("%-26s mutation does not apply" % name)
++                missed += 1
++                continue
++            with open(os.path.join(d, "m.c"), "w") as f:
++                f.write(SRC.replace(old, new, 1))
++            subprocess.run(["gcc", "-std=c17", "-O2", "-w", "-o", binp, os.path.join(d, "m.c"), "-lm"],
++                           check=True)
++            p = subprocess.run([sys.executable, fz, iters, "7"], capture_output=True, text=True, env=env)
++            caught = p.returncode != 0
++            missed += not caught
++            print("%-26s %s" % (name, "caught" if caught else "NOT CAUGHT"))
++    return 1 if missed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/perf.py b/tests/perf.py
+new file mode 100644
+index 0000000..ad1e9a8
+--- /dev/null
++++ b/tests/perf.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++"""Time build/transit on large inputs.  usage: perf.py DIR  (DIR holds the generated files)"""
++import os, resource, subprocess, sys, time
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "transit")
++
++RUNS = [
++    ["route", "rand.txt", "s0", "s999999"],
++    ["route", "rand.txt", "s0", "s999999", "--avoid", "s1", "--avoid", "s500000"],
++    ["reach", "rand.txt", "s500000", "9223372036854775807"],
++    ["reach", "rand.txt", "s500000", "50"],
++    ["batch", "rand.txt", "q_many.txt"],
++    ["batch", "rand.txt", "q_to.txt", "--avoid", "s7"],
++    ["batch", "rand.txt", "q_scatter.txt"],
++    ["route", "chain.txt", "c0", "c999999"],
++    ["route", "chain.txt", "c999999", "c0"],
++    ["reach", "chain.txt", "c0", "9223372036854775807"],
++    ["route", "grid.txt", "g0_0", "g699_699"],
++    ["reach", "grid.txt", "g350_350", "2000"],
++]
++
++
++def main():
++    d = sys.argv[1]
++    for args in RUNS:
++        t = time.time()
++        p = subprocess.run([BIN] + args, cwd=d, capture_output=True)
++        dt = time.time() - t
++        out = p.stdout
++        tail = out[-90:].decode("utf-8", "replace").replace("\n", " | ")
++        print("%-62s %6.2fs exit=%d out=%d bytes  ...%s" % (" ".join(args), dt, p.returncode, len(out), tail))
++        if p.stderr:
++            print("   stderr:", p.stderr[:200])
++    print("peak child RSS: %d MB" % (resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+new file mode 100644
+index 0000000..80f0f95
+--- /dev/null
++++ b/tests/run_examples.py
+@@ -0,0 +1,50 @@
++#!/usr/bin/env python3
++"""Run every case in examples/ against build/transit."""
++import json, os, subprocess, sys, tempfile, glob
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, "build", "transit")
++
++
++def run_case(case):
++    with tempfile.TemporaryDirectory() as d:
++        for name, content in (case.get("files") or {}).items():
++            with open(os.path.join(d, name), "w", newline="") as f:
++                f.write(content)
++        stdin = case.get("stdin")
++        p = subprocess.run([BIN] + case["args"], cwd=d, input=(stdin or "").encode(),
++                           capture_output=True)
++    problems = []
++    if p.stdout.decode("utf-8", "replace") != case["stdout"]:
++        problems.append("stdout %r != %r" % (p.stdout, case["stdout"]))
++    if p.returncode != case["exit"]:
++        problems.append("exit %d != %d" % (p.returncode, case["exit"]))
++    pref = case.get("stderr_prefix")
++    err = p.stderr.decode("utf-8", "replace")
++    if pref is not None and not err.startswith(pref):
++        problems.append("stderr %r lacks prefix %r" % (err, pref))
++    if pref is None and err:
++        problems.append("unexpected stderr %r" % err)
++    if pref is not None and err.count("\n") != 1:
++        problems.append("stderr is not exactly one line: %r" % err)
++    return problems
++
++
++def main():
++    bad = 0
++    files = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
++    for path in files:
++        with open(path) as f:
++            case = json.load(f)
++        problems = run_case(case)
++        if problems:
++            bad += 1
++            print("FAIL", case["name"])
++            for x in problems:
++                print("   ", x)
++    print("%d/%d examples passed" % (len(files) - bad, len(files)))
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

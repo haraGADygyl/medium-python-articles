@@ -1,0 +1,3161 @@
+ build.sh                                  |   12 +
+ build/main.o                              |  Bin 0 -> 16248 bytes
+ build/tally                               |  Bin 0 -> 18048 bytes
+ src/main.s                                | 1857 ++++++++++++++++++++++++++++-
+ tests/__pycache__/harness.cpython-312.pyc |  Bin 0 -> 3432 bytes
+ tests/__pycache__/ref.cpython-312.pyc     |  Bin 0 -> 17316 bytes
+ tests/cases.py                            |  323 +++++
+ tests/fuzz.py                             |  353 ++++++
+ tests/harness.py                          |   53 +
+ tests/ref.py                              |  319 +++++
+ tests/run_all.sh                          |   10 +
+ tests/run_examples.py                     |   29 +
+ tests/stress.py                           |  110 ++
+ 13 files changed, 3058 insertions(+), 8 deletions(-)
+
+diff --git a/build.sh b/build.sh
+new file mode 100644
+index 0000000..6eeb1f6
+--- /dev/null
++++ b/build.sh
+@@ -0,0 +1,12 @@
++#!/bin/sh
++# Assemble every src/*.s and link build/tally (static, entry point _start).
++set -e
++cd "$(dirname "$0")"
++mkdir -p build
++objs=""
++for f in src/*.s; do
++    o="build/$(basename "$f" .s).o"
++    as --64 "$f" -o "$o"
++    objs="$objs $o"
++done
++ld -static -o build/tally $objs
+diff --git a/build/main.o b/build/main.o
+new file mode 100644
+index 0000000..89043e8
+Binary files /dev/null and b/build/main.o differ
+diff --git a/build/tally b/build/tally
+new file mode 100755
+index 0000000..00212cf
+Binary files /dev/null and b/build/tally differ
+diff --git a/src/main.s b/src/main.s
+index 28a2c96..4d4cd22 100644
+--- a/src/main.s
++++ b/src/main.s
+@@ -1,19 +1,1860 @@
+ # tally: x86-64 Linux, GNU assembler (AT&T syntax), Linux system calls only.
++#
++# Layout of this file:
++#   _start            command line, then read -> validate -> report
++#   read_file/alloc   brk based memory (the file is read whole, then a bump heap)
++#   validate          line splitter and classifier
++#   do_directive, do_header, do_posting, parse_number, finalize_txn
++#   acct_get/bal_get  account hash table and per-account balance lists
++#   report_*          the three reports
++#   out_*             buffered standard output, number formatting
++#   err_*/die_line    error exits
++#
++# Internal calling convention: arguments in rdi, rsi, rdx, rcx; result in rax;
++# rbx, rbp, r12-r15 are preserved by every routine unless noted.
++
++    .set NCUR, 17576                # 26^3 possible currency codes
++    .set NBUCKET, 16384
++    .set OUTSZ, 65536
++
++    # account node
++    .set A_NEXT, 0                  # hash chain
++    .set A_NAME, 8
++    .set A_LEN, 16
++    .set A_PARENT, 24
++    .set A_BAL, 32                  # balance list, sorted by currency index
++    .set A_ALL, 40                  # list of all accounts
++    .set A_SIZE, 48
++    # balance node
++    .set B_NEXT, 0
++    .set B_CUR, 8
++    .set B_OWN, 16                  # postings of this very account
++    .set B_ROLL, 24                 # this account and all its sub-accounts
++    .set B_SIZE, 32
++    # transaction
++    .set T_LINE, 0
++    .set T_DATE, 8
++    .set T_DESC, 16
++    .set T_DLEN, 24
++    .set T_SIZE, 32
++    # posting
++    .set P_NEXT, 0
++    .set P_LINE, 8
++    .set P_ACCT, 16
++    .set P_AMT, 24
++    .set P_WEIGHT, 32
++    .set P_CUR, 40                  # dword
++    .set P_WCUR, 44                 # dword
++    .set P_HAS, 48                  # 0 while the amount is missing
++    .set P_TXN, 56
++    .set P_SIZE, 64
++
++# ---------------------------------------------------------------- macros
++
++.macro OUTLIT text
++    .section .rodata
++.Llit\@:
++    .ascii "\text"
++    .set .Llitlen\@, . - .Llit\@
++    .text
++    lea .Llit\@(%rip), %rsi
++    mov $.Llitlen\@, %edx
++    call out_mem
++.endm
++
++# error on the current line
++.macro LINE_ERR name, text
++    .section .rodata
++.Lerr\@:
++    .asciz "\text"
++    .text
++\name:
++    lea .Lerr\@(%rip), %rdi
++    mov line_no(%rip), %rsi
++    jmp die_line
++.endm
++
++# error on the header line of the transaction in r12
++.macro TXN_ERR name, text
+     .section .rodata
+-msg:
+-    .ascii "not implemented yet\n"
+-    .set msg_len, . - msg
++.Lerr\@:
++    .asciz "\text"
++    .text
++\name:
++    lea .Lerr\@(%rip), %rdi
++    mov T_LINE(%r12), %rsi
++    jmp die_line
++.endm
++
++# one date digit at offset \off of the line in r14, accumulated in \acc
++.macro DIG off, acc
++    movzbl \off(%r14), %ecx
++    sub $48, %ecx
++    cmp $9, %ecx
++    ja err_date
++    imul $10, \acc, \acc
++    add %ecx, \acc
++.endm
++
++# r10 = r10 * 10 + rax, leaving parse_number when it passes 2^63-1
++.macro ACCUM
++    mov %rax, %r8
++    mov %r10, %rax
++    mulq ten(%rip)
++    test %rdx, %rdx
++    jnz .Lpn_big
++    add %r8, %rax
++    jc .Lpn_big
++    js .Lpn_big
++    mov %rax, %r10
++.endm
++
++# ---------------------------------------------------------------- data
++
++    .section .rodata
++s_check:    .asciz "check"
++s_balance:  .asciz "balance"
++s_register: .asciz "register"
++s_depth:    .asciz "--depth"
++s_usage:
++    .ascii "usage: tally check FILE | tally balance FILE [--depth N] [ACCOUNT]"
++    .ascii " | tally register FILE ACCOUNT\n"
++    .set s_usage_len, . - s_usage
++s_cannot:
++    .ascii "error: cannot read "
++    .set s_cannot_len, . - s_cannot
++s_oom:
++    .ascii "error: out of memory\n"
++    .set s_oom_len, . - s_oom
++s_errline:
++    .ascii "error: line "
++    .set s_errline_len, . - s_errline
++mdays:
++    .byte 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
++    .balign 8
++ten:
++    .quad 10
++pow10:
++    .quad 1
++    .quad 10
++    .quad 100
++    .quad 1000
++    .quad 10000
++    .quad 100000
++    .quad 1000000
++    .quad 10000000
++    .quad 100000000
++    .quad 1000000000
++    .quad 10000000000
++    .quad 100000000000
++    .quad 1000000000000
++
++    .bss
++    .balign 8
++cmd:            .quad 0             # 0 check, 1 balance, 2 register
++arg_file:       .quad 0
++arg_acct:       .quad 0
++arg_acct_len:   .quad 0
++arg_has_acct:   .quad 0
++arg_depth:      .quad 0             # 0 = no --depth
++file_buf:       .quad 0
++file_len:       .quad 0
++heap_cur:       .quad 0
++heap_end:       .quad 0
++line_no:        .quad 0
++cur_txn:        .quad 0             # open transaction or 0
++txn_count:      .quad 0
++txn_first:      .quad 0
++txn_last:       .quad 0
++txn_npost:      .quad 0
++txn_nmissing:   .quad 0
++txn_missing:    .quad 0
++post_head:      .quad 0             # every posting, file order (register only)
++post_tail:      .quad 0
++free_post:      .quad 0
++acct_list:      .quad 0
++acct_count:     .quad 0
++grp_n:          .quad 0
++rep_n:          .quad 0
++out_pos:        .quad 0
++txn_static:     .skip T_SIZE
++txn_sum:        .skip NCUR * 8      # per currency sums of the open transaction
++journal_total:  .skip NCUR * 8
++rep_total:      .skip NCUR * 8
++buckets:        .skip NBUCKET * 8
++txn_curs:       .skip NCUR * 4      # currencies touched by the open transaction
++rep_list:       .skip NCUR * 4      # currencies seen by the register, sorted
++cur_info:       .skip NCUR          # 0x80 used, 0x40 declared, low bits decimals
++txn_mark:       .skip NCUR
++rep_seen:       .skip NCUR
++errbuf:         .skip 256
++outbuf:         .skip OUTSZ
++
++# ---------------------------------------------------------------- entry
+ 
+     .text
+     .globl _start
+ _start:
+-    mov $1, %eax              # write
+-    mov $2, %edi              # stderr
+-    lea msg(%rip), %rsi
+-    mov $msg_len, %edx
++    mov (%rsp), %r12                # argc
++    lea 8(%rsp), %r13               # argv
++    cmp $2, %r12
++    jl usage
++    mov 8(%r13), %rdi
++    lea s_check(%rip), %rsi
++    call streq
++    je .Lcmd_check
++    mov 8(%r13), %rdi
++    lea s_balance(%rip), %rsi
++    call streq
++    je .Lcmd_balance
++    mov 8(%r13), %rdi
++    lea s_register(%rip), %rsi
++    call streq
++    je .Lcmd_register
++    jmp usage
++
++.Lcmd_check:
++    cmp $3, %r12
++    jne usage
++    movq $0, cmd(%rip)
++    jmp .Lhave_args
++
++.Lcmd_register:
++    cmp $4, %r12
++    jne usage
++    movq $2, cmd(%rip)
++    mov 24(%r13), %rdi
++    mov %rdi, arg_acct(%rip)
++    call strlen
++    mov %rax, arg_acct_len(%rip)
++    movq $1, arg_has_acct(%rip)
++    jmp .Lhave_args
++
++.Lcmd_balance:
++    cmp $3, %r12
++    jl usage
++    movq $1, cmd(%rip)
++    mov $3, %ebx
++.Lbal_arg:
++    cmp %r12, %rbx
++    jge .Lhave_args
++    mov (%r13,%rbx,8), %rdi
++    lea s_depth(%rip), %rsi
++    call streq
++    jne .Lbal_notdepth
++    cmpq $0, arg_depth(%rip)
++    jne usage                       # --depth twice
++    inc %rbx
++    cmp %r12, %rbx
++    jge usage                       # --depth without N
++    mov (%r13,%rbx,8), %rsi
++    xor %eax, %eax
++    cmpb $0, (%rsi)
++    je usage
++    movabs $0x100000000, %rdx
++.Ldepth_digit:
++    movzbl (%rsi), %ecx
++    test %ecx, %ecx
++    jz .Ldepth_end
++    sub $48, %ecx
++    cmp $9, %ecx
++    ja usage
++    imul $10, %rax, %rax
++    add %rcx, %rax
++    cmp %rdx, %rax
++    cmova %rdx, %rax                # saturate: any huge depth means "no cut"
++    inc %rsi
++    jmp .Ldepth_digit
++.Ldepth_end:
++    test %rax, %rax
++    jz usage
++    mov %rax, arg_depth(%rip)
++    inc %rbx
++    jmp .Lbal_arg
++.Lbal_notdepth:
++    mov (%r13,%rbx,8), %rdi
++    cmpb $'-', (%rdi)
++    je usage
++    cmpq $0, arg_has_acct(%rip)
++    jne usage                       # two accounts
++    movq $1, arg_has_acct(%rip)
++    mov %rdi, arg_acct(%rip)
++    call strlen
++    mov %rax, arg_acct_len(%rip)
++    inc %rbx
++    jmp .Lbal_arg
++
++.Lhave_args:
++    mov 16(%r13), %rax
++    mov %rax, arg_file(%rip)
++    call read_file
++    call validate
++    mov cmd(%rip), %rax
++    cmp $1, %rax
++    je 1f
++    ja 2f
++    call report_check
++    jmp 3f
++1:  call report_balance
++    jmp 3f
++2:  call report_register
++3:  call out_flush
++    xor %edi, %edi
++    mov $60, %eax
++    syscall
++
++usage:
++    mov $1, %eax
++    mov $2, %edi
++    lea s_usage(%rip), %rsi
++    mov $s_usage_len, %edx
++    syscall
++    mov $60, %eax
++    mov $2, %edi
++    syscall
++
++cannot_read:
++    lea errbuf(%rip), %rdi
++    lea s_cannot(%rip), %rsi
++    mov $s_cannot_len, %ecx
++    rep movsb
++    mov arg_file(%rip), %rsi
++    lea errbuf+250(%rip), %rdx
++1:  movzbl (%rsi), %eax
++    test %eax, %eax
++    jz 2f
++    cmp %rdx, %rdi
++    jae 2f
++    mov %al, (%rdi)
++    inc %rsi
++    inc %rdi
++    jmp 1b
++2:  movb $10, (%rdi)
++    inc %rdi
++    lea errbuf(%rip), %rsi
++    mov %rdi, %rdx
++    sub %rsi, %rdx
++    mov $1, %eax
++    mov $2, %edi
++    syscall
++    mov $60, %eax
++    mov $2, %edi
++    syscall
++
++out_of_memory:
++    mov $1, %eax
++    mov $2, %edi
++    lea s_oom(%rip), %rsi
++    mov $s_oom_len, %edx
++    syscall
++    mov $60, %eax
++    mov $2, %edi
++    syscall
++
++# ---------------------------------------------------------------- strings
++
++# streq: rdi, rsi zero terminated -> ZF set when equal
++streq:
++1:  movzbl (%rdi), %eax
++    cmpb (%rsi), %al
++    jne 2f
++    inc %rdi
++    inc %rsi
++    test %al, %al
++    jnz 1b
++2:  ret
++
++# strlen: rdi -> rax
++strlen:
++    xor %eax, %eax
++1:  cmpb $0, (%rdi,%rax)
++    je 2f
++    inc %rax
++    jmp 1b
++2:  ret
++
++# ---------------------------------------------------------------- memory
++
++# read_file: reads arg_file whole into memory at the program break
++read_file:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    mov $2, %eax                    # open
++    mov arg_file(%rip), %rdi
++    xor %esi, %esi
++    xor %edx, %edx
++    syscall
++    test %rax, %rax
++    js cannot_read
++    mov %rax, %rbx
++    mov $12, %eax                   # brk(0)
++    xor %edi, %edi
++    syscall
++    mov %rax, %r12                  # buffer
++    mov %rax, %r14                  # end of heap
++    xor %r13d, %r13d                # bytes read
++.Lrf_loop:
++    lea (%r12,%r13), %rsi
++    mov %r14, %rdx
++    sub %rsi, %rdx                  # room left
++    cmp $OUTSZ, %rdx
++    jae .Lrf_read
++    mov %r13, %rdi
++    cmp $0x100000, %rdi
++    jae 1f
++    mov $0x100000, %edi
++1:  add %r14, %rdi
++    mov $12, %eax
++    syscall
++    cmp %rdi, %rax
++    jb out_of_memory
++    mov %rax, %r14
++    jmp .Lrf_loop
++.Lrf_read:
++    xor %eax, %eax                  # read
++    mov %rbx, %rdi
+     syscall
+-    mov $60, %eax             # exit
++    test %rax, %rax
++    jz .Lrf_done
++    js .Lrf_err
++    add %rax, %r13
++    jmp .Lrf_loop
++.Lrf_err:
++    cmp $-4, %rax                   # EINTR
++    je .Lrf_loop
++    jmp cannot_read
++.Lrf_done:
++    mov $3, %eax                    # close
++    mov %rbx, %rdi
++    syscall
++    mov %r12, file_buf(%rip)
++    mov %r13, file_len(%rip)
++    lea 7(%r12,%r13), %rax
++    and $-8, %rax
++    mov %rax, heap_cur(%rip)
++    mov %r14, heap_end(%rip)
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# alloc: rdi = size -> rax = zeroed memory. Clobbers rcx, rdx, rdi, r11.
++alloc:
++    add $7, %rdi
++    and $-8, %rdi
++    mov heap_cur(%rip), %rax
++    lea (%rax,%rdi), %rdx
++    cmp heap_end(%rip), %rdx
++    ja 2f
++1:  mov %rdx, heap_cur(%rip)
++    ret
++2:  push %rax
++    push %rdx
++    lea 0x100000(%rdx), %rdi
++    mov $12, %eax
++    syscall
++    cmp %rdi, %rax
++    jb out_of_memory
++    mov %rax, heap_end(%rip)
++    pop %rdx
++    pop %rax
++    jmp 1b
++
++# ---------------------------------------------------------------- validation
++
++# validate: walks the file line by line; returns only when the file is valid
++validate:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov file_buf(%rip), %r12        # r12 = next unread byte
++    mov file_len(%rip), %r13
++    add %r12, %r13                  # r13 = end of file
++.Lv_line:
++    cmp %r13, %r12
++    jae .Lv_eof
++    incq line_no(%rip)
++    mov %r12, %r14                  # r14 = line start
++    mov %r12, %rax
++.Lv_scan:
++    cmp %r13, %rax
++    jae .Lv_nolf
++    cmpb $10, (%rax)
++    je .Lv_lf
++    inc %rax
++    jmp .Lv_scan
++.Lv_nolf:
++    mov %r13, %r15                  # r15 = line end
++    mov %r13, %r12
++    jmp .Lv_classify
++.Lv_lf:
++    mov %rax, %r15
++    lea 1(%rax), %r12
++    cmp %r14, %r15
++    je .Lv_classify
++    cmpb $13, -1(%r15)              # CR directly before LF
++    jne .Lv_classify
++    dec %r15
++.Lv_classify:
++    mov %r14, %rax
++.Lv_sp:
++    cmp %r15, %rax
++    jae .Lv_line                    # blank
++    cmpb $' ', (%rax)
++    jne .Lv_nonsp
++    inc %rax
++    jmp .Lv_sp
++.Lv_nonsp:
++    movzbl (%rax), %ecx
++    cmp $'#', %ecx
++    je .Lv_line                     # comment
++    cmp $';', %ecx
++    je .Lv_line
++.Lv_trim:                           # trailing spaces never matter
++    cmpb $' ', -1(%r15)
++    jne .Lv_trimmed
++    dec %r15
++    jmp .Lv_trim
++.Lv_trimmed:
++    cmp %r14, %rax
++    jne .Lv_posting                 # the line starts with a space
++    mov %r15, %rcx
++    sub %r14, %rcx
++    cmp $8, %rcx
++    jb .Lv_header
++    movabs $0x79636e6572727563, %rdx    # "currency"
++    cmp %rdx, (%r14)
++    jne .Lv_header
++    cmp $8, %rcx
++    je .Lv_directive
++    cmpb $' ', 8(%r14)
++    je .Lv_directive
++.Lv_header:
++    call do_header
++    jmp .Lv_line
++.Lv_directive:
++    call do_directive
++    jmp .Lv_line
++.Lv_posting:
++    mov %rax, %rbx
++    call do_posting
++    jmp .Lv_line
++.Lv_eof:
++    call finalize_txn
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++# parse_code: rsi -> three bytes; eax = currency index, or -1. Uses ecx.
++parse_code:
++    movzbl (%rsi), %eax
++    sub $65, %eax
++    cmp $25, %eax
++    ja 9f
++    movzbl 1(%rsi), %ecx
++    sub $65, %ecx
++    cmp $25, %ecx
++    ja 9f
++    imul $26, %eax, %eax
++    add %ecx, %eax
++    movzbl 2(%rsi), %ecx
++    sub $65, %ecx
++    cmp $25, %ecx
++    ja 9f
++    imul $26, %eax, %eax
++    add %ecx, %eax
++    ret
++9:  mov $-1, %eax
++    ret
++
++# do_directive: line [r14, r15) is "currency ..." with trailing spaces removed
++do_directive:
++    call finalize_txn
++    lea 8(%r14), %rsi
++.Ldd_sp1:
++    cmp %r15, %rsi
++    jae err_directive
++    cmpb $' ', (%rsi)
++    jne 1f
++    inc %rsi
++    jmp .Ldd_sp1
++1:  mov %r15, %rax
++    sub %rsi, %rax
++    cmp $5, %rax                    # CODE, a space, a digit
++    jb err_directive
++    call parse_code
++    test %eax, %eax
++    js err_directive
++    add $3, %rsi
++    cmpb $' ', (%rsi)
++    jne err_directive
++.Ldd_sp2:
++    inc %rsi
++    cmpb $' ', (%rsi)
++    je .Ldd_sp2
++    lea 1(%rsi), %rdx
++    cmp %r15, %rdx
++    jne err_directive               # DECIMALS is exactly one character
++    movzbl (%rsi), %ecx
++    sub $48, %ecx
++    cmp $6, %ecx
++    ja err_directive
++    lea cur_info(%rip), %rdx
++    cmpb $0, (%rdx,%rax)
++    jne err_redeclare               # declared before, or already used
++    or $0x40, %cl
++    mov %cl, (%rdx,%rax)
++    ret
++
++# do_header: line [r14, r15) starts a transaction
++do_header:
++    call finalize_txn
++    mov %r15, %rax
++    sub %r14, %rax
++    cmp $12, %rax                   # date, a space, one character
++    jb err_header
++    cmpb $'-', 4(%r14)
++    jne err_date
++    cmpb $'-', 7(%r14)
++    jne err_date
++    xor %eax, %eax                  # year
++    DIG 0, %eax
++    DIG 1, %eax
++    DIG 2, %eax
++    DIG 3, %eax
++    xor %esi, %esi                  # month
++    DIG 5, %esi
++    DIG 6, %esi
++    xor %edi, %edi                  # day
++    DIG 8, %edi
++    DIG 9, %edi
++    cmpb $' ', 10(%r14)
++    jne err_header
++    test %eax, %eax
++    jz err_date
++    test %esi, %esi
++    jz err_date
++    cmp $12, %esi
++    ja err_date
++    test %edi, %edi
++    jz err_date
++    lea mdays(%rip), %rdx
++    movzbl -1(%rdx,%rsi), %r8d      # days in the month
++    cmp $2, %esi
++    jne 1f
++    test $3, %eax
++    jnz 1f
++    xor %edx, %edx
++    mov $100, %ecx
++    div %ecx                        # eax = year / 100, edx = year % 100
++    test %edx, %edx
++    jnz 2f
++    test $3, %eax
++    jnz 1f
++2:  mov $29, %r8d
++1:  cmp %r8d, %edi
++    ja err_date
++    lea 11(%r14), %rbx
++3:  cmpb $' ', (%rbx)
++    jne 4f
++    inc %rbx
++    jmp 3b
++4:  lea txn_static(%rip), %rax
++    cmpq $2, cmd(%rip)
++    jne 5f
++    mov $T_SIZE, %edi               # the register needs every header
++    call alloc
++5:  mov line_no(%rip), %rcx
++    mov %rcx, T_LINE(%rax)
++    mov %r14, T_DATE(%rax)
++    mov %rbx, T_DESC(%rax)
++    mov %r15, %rcx
++    sub %rbx, %rcx
++    mov %rcx, T_DLEN(%rax)
++    mov %rax, cur_txn(%rip)
++    incq txn_count(%rip)
++    xor %eax, %eax
++    mov %rax, txn_first(%rip)
++    mov %rax, txn_last(%rip)
++    mov %rax, txn_npost(%rip)
++    mov %rax, txn_nmissing(%rip)
++    mov %rax, txn_missing(%rip)
++    ret
++
++# do_posting: line [r14, r15), first non-space character at rbx
++do_posting:
++    push %r12
++    push %r13
++    push %rbp
++    sub $104, %rsp                  # 0..79 words (ptr, len), 80 d1/k, 88 nwords, 96 name len
++    mov %rbx, %rax
++    sub %r14, %rax
++    cmp $2, %rax
++    jb err_indent
++    cmpq $0, cur_txn(%rip)
++    je err_orphan
++    mov %rbx, %rbp                  # the name ends at two spaces or at the line end
++1:  cmp %r15, %rbp
++    jae 2f
++    cmpb $' ', (%rbp)
++    jne 3f
++    cmpb $' ', 1(%rbp)
++    je 2f
++3:  inc %rbp
++    jmp 1b
++2:  mov %rbx, %rsi
++.Lan_seg:
++    cmp %rbp, %rsi
++    jae err_account
++    movzbl (%rsi), %eax
++    inc %rsi
++    lea -97(%rax), %ecx
++    cmp $25, %ecx
++    jbe .Lan_body
++    lea -48(%rax), %ecx
++    cmp $9, %ecx
++    ja err_account
++.Lan_body:
++    cmp %rbp, %rsi
++    jae .Lan_ok
++    movzbl (%rsi), %eax
++    inc %rsi
++    cmp $':', %eax
++    je .Lan_seg
++    cmp $'-', %eax
++    je .Lan_body
++    lea -97(%rax), %ecx
++    cmp $25, %ecx
++    jbe .Lan_body
++    lea -48(%rax), %ecx
++    cmp $9, %ecx
++    jbe .Lan_body
++    jmp err_account
++.Lan_ok:
++    mov %rbp, %rax
++    sub %rbx, %rax
++    mov %rax, 96(%rsp)
++    mov %rbp, %rsi                  # split the amount part into words
++    xor %r8d, %r8d
++.Lw_skip:
++    cmp %r15, %rsi
++    jae .Lw_done
++    cmpb $' ', (%rsi)
++    jne .Lw_start
++    inc %rsi
++    jmp .Lw_skip
++.Lw_start:
++    cmp $5, %r8d
++    jae err_amount
++    mov %r8, %rax
++    shl $4, %rax
++    mov %rsi, (%rsp,%rax)
++    mov %rsi, %rdx
++.Lw_scan:
++    inc %rsi
++    cmp %r15, %rsi
++    jae .Lw_end
++    cmpb $' ', (%rsi)
++    jne .Lw_scan
++.Lw_end:
++    mov %rsi, %rcx
++    sub %rdx, %rcx
++    mov %rcx, 8(%rsp,%rax)
++    inc %r8d
++    jmp .Lw_skip
++.Lw_done:
++    mov %r8, 88(%rsp)
++    test %r8d, %r8d
++    jz .Lp_missing
++    cmp $2, %r8d
++    je .Lp_amount
++    cmp $5, %r8d
++    jne err_amount
++    cmpq $1, 40(%rsp)
++    jne err_amount
++    mov 32(%rsp), %rax
++    cmpb $'@', (%rax)
++    jne err_amount
++.Lp_amount:
++    cmpq $3, 24(%rsp)
++    jne err_code
++    mov 16(%rsp), %rsi
++    call parse_code
++    test %eax, %eax
++    js err_code
++    mov %eax, %r12d                 # r12 = currency of the amount
++    lea cur_info(%rip), %rdx
++    movzbl (%rdx,%r12), %ecx
++    orb $0x80, (%rdx,%r12)          # used from here on
++    mov $2, %r13d
++    test $0x40, %cl
++    jz 1f
++    mov %ecx, %r13d
++    and $7, %r13d
++1:  mov %r13, 80(%rsp)              # its decimals
++    mov (%rsp), %rsi
++    mov 8(%rsp), %rdx
++    mov %r13d, %ecx
++    mov $1, %r8d
++    call parse_number
++    jc .Lp_numerr
++    mov %rax, %r13                  # r13 = amount
++    cmpq $5, 88(%rsp)
++    je .Lp_price
++    mov %r13, (%rsp)                # weight = amount
++    mov %r12, 8(%rsp)
++    movq $1, 16(%rsp)
++    jmp .Lp_alloc
++.Lp_price:
++    cmpq $3, 72(%rsp)
++    jne err_code
++    mov 64(%rsp), %rsi
++    call parse_code
++    test %eax, %eax
++    js err_code
++    cmp %r12d, %eax
++    je err_samecur
++    mov %eax, %ebp                  # rbp = currency of the price
++    lea cur_info(%rip), %rdx
++    movzbl (%rdx,%rbp), %ecx
++    orb $0x80, (%rdx,%rbp)
++    mov $2, %eax
++    test $0x40, %cl
++    jz 1f
++    mov %ecx, %eax
++    and $7, %eax
++1:  mov 80(%rsp), %rcx              # k = d1 + 6 - d2: cost = amount * price / 10^k
++    add $6, %rcx
++    sub %rax, %rcx
++    mov %rcx, 80(%rsp)
++    mov 48(%rsp), %rsi
++    mov 56(%rsp), %rdx
++    mov $6, %ecx
++    xor %r8d, %r8d
++    call parse_number
++    jc .Lp_numerr
++    mov %rax, %rcx                  # price in millionths
++    mov %r13, %rax
++    mov %r13, %rdx
++    sar $63, %rdx
++    xor %rdx, %rax
++    sub %rdx, %rax                  # |amount|
++    mul %rcx                        # rdx:rax, below 2^126
++    mov 80(%rsp), %rcx
++    lea pow10(%rip), %rsi
++    mov (%rsi,%rcx,8), %rcx         # divisor
++    mov %rax, %r8
++    mov %rdx, %rax
++    xor %edx, %edx
++    div %rcx
++    test %rax, %rax
++    jnz err_toolarge                # quotient needs more than 64 bits
++    mov %r8, %rax
++    div %rcx                        # rax = quotient, rdx = remainder
++    test %rax, %rax
++    js err_toolarge
++    add %rdx, %rdx                  # round half to even
++    cmp %rcx, %rdx
++    jb 2f
++    ja 1f
++    test $1, %al
++    jz 2f
++1:  inc %rax
++    js err_toolarge
++2:  test %r13, %r13
++    jns 3f
++    neg %rax
++3:  mov %rax, (%rsp)                # weight = cost
++    mov %rbp, 8(%rsp)
++    movq $1, 16(%rsp)
++    jmp .Lp_alloc
++.Lp_numerr:
++    test %rax, %rax
++    jnz err_toolarge
++    jmp err_number
++.Lp_missing:
++    xor %r13d, %r13d
++    xor %r12d, %r12d
++    movq $0, (%rsp)
++    movq $0, 8(%rsp)
++    movq $0, 16(%rsp)
++.Lp_alloc:
++    mov %rbx, %rdi
++    mov 96(%rsp), %rsi
++    call acct_get
++    mov %rax, %rbp
++    mov free_post(%rip), %rax
++    test %rax, %rax
++    jz 1f
++    mov P_NEXT(%rax), %rcx
++    mov %rcx, free_post(%rip)
++    jmp 2f
++1:  mov $P_SIZE, %edi
++    call alloc
++2:  movq $0, P_NEXT(%rax)
++    mov line_no(%rip), %rcx
++    mov %rcx, P_LINE(%rax)
++    mov %rbp, P_ACCT(%rax)
++    mov %r13, P_AMT(%rax)
++    mov (%rsp), %rcx
++    mov %rcx, P_WEIGHT(%rax)
++    mov %r12d, P_CUR(%rax)
++    mov 8(%rsp), %rcx
++    mov %ecx, P_WCUR(%rax)
++    mov 16(%rsp), %rcx
++    mov %rcx, P_HAS(%rax)
++    mov cur_txn(%rip), %rcx
++    mov %rcx, P_TXN(%rax)
++    mov txn_last(%rip), %rcx
++    test %rcx, %rcx
++    jz 3f
++    mov %rax, P_NEXT(%rcx)
++    jmp 4f
++3:  mov %rax, txn_first(%rip)
++4:  mov %rax, txn_last(%rip)
++    incq txn_npost(%rip)
++    cmpq $0, 16(%rsp)
++    jne 5f
++    incq txn_nmissing(%rip)
++    mov %rax, txn_missing(%rip)
++5:  add $104, %rsp
++    pop %rbp
++    pop %r13
++    pop %r12
++    ret
++
++# parse_number: rsi = text, rdx = length, ecx = fractional digits allowed and
++# scaled to, r8d = nonzero when a sign is allowed.
++# Returns CF clear and rax = value, or CF set and rax = 1 (too large) / 0 (malformed).
++# Uses only caller-saved registers.
++parse_number:
++    lea (%rsi,%rdx), %rdi           # end
++    xor %r9d, %r9d                  # negative
++    xor %r10d, %r10d                # magnitude
++    cmp %rdi, %rsi
++    jae .Lpn_err
++    cmpb $'-', (%rsi)
++    jne 1f
++    test %r8d, %r8d
++    jz .Lpn_err
++    mov $1, %r9d
++    inc %rsi
++    cmp %rdi, %rsi
++    jae .Lpn_err
++1:  movzbl (%rsi), %eax
++    sub $48, %eax
++    cmp $9, %eax
++    ja .Lpn_err
++    test %eax, %eax
++    jnz .Lpn_int
++    inc %rsi                        # a leading 0 is the whole integer part
++    jmp .Lpn_frac
++.Lpn_int:
++    xor %r11d, %r11d
++.Lpn_d1:
++    cmp %rdi, %rsi
++    jae .Lpn_frac
++    movzbl (%rsi), %eax
++    sub $48, %eax
++    cmp $9, %eax
++    ja .Lpn_d1end
++    ACCUM
++    inc %rsi
++    inc %r11d
++    jmp .Lpn_d1
++.Lpn_d1end:
++    cmpb $',', (%rsi)
++    jne .Lpn_frac
++    cmp $3, %r11d
++    ja .Lpn_err
++.Lpn_grp:
++    inc %rsi                        # past the comma: exactly three digits
++    mov $3, %r11d
++.Lpn_g1:
++    cmp %rdi, %rsi
++    jae .Lpn_err
++    movzbl (%rsi), %eax
++    sub $48, %eax
++    cmp $9, %eax
++    ja .Lpn_err
++    ACCUM
++    inc %rsi
++    dec %r11d
++    jnz .Lpn_g1
++    cmp %rdi, %rsi
++    jae .Lpn_frac
++    cmpb $',', (%rsi)
++    je .Lpn_grp
++.Lpn_frac:
++    xor %r11d, %r11d                # fractional digits seen
++    cmp %rdi, %rsi
++    jae .Lpn_scale
++    cmpb $'.', (%rsi)
++    jne .Lpn_err
++    inc %rsi
++    cmp %rdi, %rsi
++    jae .Lpn_err
++.Lpn_f1:
++    movzbl (%rsi), %eax
++    sub $48, %eax
++    cmp $9, %eax
++    ja .Lpn_err
++    inc %r11d
++    cmp %ecx, %r11d
++    ja .Lpn_err
++    ACCUM
++    inc %rsi
++    cmp %rdi, %rsi
++    jb .Lpn_f1
++.Lpn_scale:
++    cmp %ecx, %r11d
++    jae .Lpn_sign
++    xor %eax, %eax
++    ACCUM
++    inc %r11d
++    jmp .Lpn_scale
++.Lpn_sign:
++    mov %r10, %rax
++    test %r9d, %r9d
++    jz 1f
++    neg %rax
++1:  clc
++    ret
++.Lpn_err:
++    xor %eax, %eax
++    stc
++    ret
++.Lpn_big:
++    mov $1, %eax
++    stc
++    ret
++
++# finalize_txn: checks the open transaction as a whole and applies it
++finalize_txn:
++    cmpq $0, cur_txn(%rip)
++    jne 1f
++    ret
++1:  push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov cur_txn(%rip), %r12
++    cmpq $2, txn_npost(%rip)
++    jb err_fewpost
++    cmpq $1, txn_nmissing(%rip)
++    ja err_multimissing
++    lea txn_sum(%rip), %r13
++    lea txn_mark(%rip), %r14
++    lea txn_curs(%rip), %r15
++    xor %ebp, %ebp                  # currencies touched
++    movabs $0x8000000000000000, %r8
++    mov txn_first(%rip), %rbx
++.Lft_sum:
++    test %rbx, %rbx
++    jz .Lft_sumdone
++    cmpq $0, P_HAS(%rbx)
++    je .Lft_sumnext
++    mov P_WCUR(%rbx), %ecx
++    cmpb $0, (%r14,%rcx)
++    jne 1f
++    movb $1, (%r14,%rcx)
++    mov %ecx, (%r15,%rbp,4)
++    inc %rbp
++1:  mov (%r13,%rcx,8), %rax
++    add P_WEIGHT(%rbx), %rax
++    jo err_txnbig
++    cmp %r8, %rax
++    je err_txnbig
++    mov %rax, (%r13,%rcx,8)
++.Lft_sumnext:
++    mov P_NEXT(%rbx), %rbx
++    jmp .Lft_sum
++.Lft_sumdone:
++    cmpq $0, txn_nmissing(%rip)
++    je .Lft_zero
++    cmp $1, %rbp
++    jne err_infer
++    mov (%r15), %ecx
++    mov (%r13,%rcx,8), %rax
++    neg %rax
++    movq $0, (%r13,%rcx,8)
++    mov txn_missing(%rip), %rdx
++    mov %rax, P_AMT(%rdx)
++    mov %rax, P_WEIGHT(%rdx)
++    mov %ecx, P_CUR(%rdx)
++    mov %ecx, P_WCUR(%rdx)
++    movq $1, P_HAS(%rdx)
++.Lft_zero:
++    xor %edx, %edx
++1:  cmp %rbp, %rdx
++    jae 2f
++    mov (%r15,%rdx,4), %ecx
++    cmpq $0, (%r13,%rcx,8)
++    jne err_unbalanced
++    movb $0, (%r14,%rcx)
++    inc %rdx
++    jmp 1b
++2:  movabs $0x8000000000000000, %rbp
++    mov txn_first(%rip), %rbx
++.Lft_apply:
++    test %rbx, %rbx
++    jz .Lft_applied
++    mov P_ACCT(%rbx), %r13
++    mov P_CUR(%rbx), %r14d
++    mov P_AMT(%rbx), %r15
++    mov %r13, %rdi
++    mov %r14, %rsi
++    call bal_get
++    mov B_OWN(%rax), %rcx
++    add %r15, %rcx
++    jo err_balbig
++    cmp %rbp, %rcx
++    je err_balbig
++    mov %rcx, B_OWN(%rax)
++    jmp 2f
++1:  mov %r13, %rdi
++    mov %r14, %rsi
++    call bal_get
++2:  mov B_ROLL(%rax), %rcx          # the account, then each parent
++    add %r15, %rcx
++    jo err_balbig
++    cmp %rbp, %rcx
++    je err_balbig
++    mov %rcx, B_ROLL(%rax)
++    mov A_PARENT(%r13), %r13
++    test %r13, %r13
++    jnz 1b
++    lea journal_total(%rip), %rdx
++    mov (%rdx,%r14,8), %rcx
++    add %r15, %rcx
++    jo err_balbig
++    cmp %rbp, %rcx
++    je err_balbig
++    mov %rcx, (%rdx,%r14,8)
++    mov P_NEXT(%rbx), %rbx
++    jmp .Lft_apply
++.Lft_applied:
++    mov txn_first(%rip), %rax
++    mov txn_last(%rip), %rcx
++    cmpq $2, cmd(%rip)
++    jne .Lft_free
++    mov post_tail(%rip), %rdx       # register: keep the postings
++    test %rdx, %rdx
++    jz 1f
++    mov %rax, P_NEXT(%rdx)
++    jmp 2f
++1:  mov %rax, post_head(%rip)
++2:  mov %rcx, post_tail(%rip)
++    jmp .Lft_end
++.Lft_free:
++    mov free_post(%rip), %rdx       # otherwise recycle them
++    mov %rdx, P_NEXT(%rcx)
++    mov %rax, free_post(%rip)
++.Lft_end:
++    movq $0, cur_txn(%rip)
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++# ---------------------------------------------------------------- accounts
++
++# acct_get: rdi = name, rsi = length -> rax = node, created with all its parents
++acct_get:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov %rdi, %r12
++    mov %rsi, %r13
++    xor %r15d, %r15d                # parent so far
++    xor %ebp, %ebp                  # position
++    movabs $0xcbf29ce484222325, %r14    # FNV-1a, extended one segment at a time
++.Lag_scan:
++    cmp %r13, %rbp
++    jae .Lag_seg
++    movzbl (%r12,%rbp), %eax
++    cmp $':', %eax
++    je .Lag_seg
++    xor %rax, %r14
++    movabs $0x100000001b3, %rcx
++    imul %rcx, %r14
++    inc %rbp
++    jmp .Lag_scan
++.Lag_seg:                           # the prefix [r12, r12+rbp) is an account
++    mov %r14, %rax
++    shr $29, %rax
++    xor %r14, %rax
++    and $(NBUCKET-1), %eax
++    lea buckets(%rip), %rdx
++    lea (%rdx,%rax,8), %r8
++    mov (%r8), %rbx
++.Lag_chain:
++    test %rbx, %rbx
++    jz .Lag_create
++    cmp %rbp, A_LEN(%rbx)
++    jne .Lag_next
++    mov A_NAME(%rbx), %rsi
++    mov %r12, %rdi
++    mov %rbp, %rcx
++    cmp %rax, %rax
++    repe cmpsb
++    je .Lag_found
++.Lag_next:
++    mov A_NEXT(%rbx), %rbx
++    jmp .Lag_chain
++.Lag_create:
++    push %r8
++    mov $A_SIZE, %edi
++    call alloc
++    pop %r8
++    mov %rax, %rbx
++    mov %r12, A_NAME(%rbx)
++    mov %rbp, A_LEN(%rbx)
++    mov %r15, A_PARENT(%rbx)
++    mov (%r8), %rax
++    mov %rax, A_NEXT(%rbx)
++    mov %rbx, (%r8)
++    mov acct_list(%rip), %rax
++    mov %rax, A_ALL(%rbx)
++    mov %rbx, acct_list(%rip)
++    incq acct_count(%rip)
++.Lag_found:
++    mov %rbx, %r15
++    cmp %r13, %rbp
++    jae .Lag_done
++    xor $':', %r14
++    movabs $0x100000001b3, %rcx
++    imul %rcx, %r14
++    inc %rbp
++    jmp .Lag_scan
++.Lag_done:
++    mov %r15, %rax
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++# bal_get: rdi = account node, rsi = currency index -> rax = balance node
++bal_get:
++    lea A_BAL(%rdi), %rdx           # B_NEXT is 0, so rdx is always "the link"
++1:  mov (%rdx), %rax
++    test %rax, %rax
++    jz 2f
++    cmp %rsi, B_CUR(%rax)
++    je 3f
++    ja 2f
++    mov %rax, %rdx
++    jmp 1b
++2:  push %rdx
++    push %rsi
++    mov $B_SIZE, %edi
++    call alloc
++    pop %rsi
++    pop %rdx
++    mov (%rdx), %rcx
++    mov %rcx, B_NEXT(%rax)
++    mov %rax, (%rdx)
++    mov %rsi, B_CUR(%rax)
++3:  ret
++
++# acct_match: rdi = name, rsi = length -> eax = 1 when it matches ACCOUNT
++# (or when no ACCOUNT was given). Clobbers rcx, rdx, rsi, rdi.
++acct_match:
++    mov $1, %eax
++    cmpq $0, arg_has_acct(%rip)
++    je 9f
++    xor %eax, %eax
++    mov arg_acct_len(%rip), %rcx
++    cmp %rcx, %rsi
++    jb 9f
++    je 1f
++    cmpb $':', (%rdi,%rcx)
++    jne 9f
++1:  mov arg_acct(%rip), %rsi
++    cmp %rax, %rax
++    repe cmpsb
++    jne 9f
++    mov $1, %eax
++9:  ret
++
++# ---------------------------------------------------------------- reports
++
++report_check:
++    OUTLIT "ok: "
++    sub $40, %rsp
++    mov txn_count(%rip), %rax
++    mov %rsp, %rdi
++    call fmt_udec
++    mov %rsp, %rsi
++    mov %rdi, %rdx
++    sub %rsi, %rdx
++    call out_mem
++    add $40, %rsp
++    OUTLIT " transaction"
++    cmpq $1, txn_count(%rip)
++    je 1f
++    mov $'s', %al
++    call out_byte
++1:  mov $10, %al
++    call out_byte
++    ret
++
++report_balance:
++    push %rbx
++    push %rbp
++    push %r12
++    push %r13
++    push %r14
++    push %r15
++    mov acct_count(%rip), %rdi
++    shl $4, %rdi
++    add $16, %rdi
++    call alloc
++    mov %rax, %r12                  # r12 = array of (node, printed name length)
++    xor %r13d, %r13d                # r13 = entries
++    mov acct_list(%rip), %rbx
++.Lrb_collect:
++    test %rbx, %rbx
++    jz .Lrb_sort
++    mov A_NAME(%rbx), %rdi
++    mov A_LEN(%rbx), %rsi
++    call acct_match
++    test %eax, %eax
++    jz .Lrb_cnext
++    mov A_LEN(%rbx), %rcx
++    mov arg_depth(%rip), %rdx
++    test %rdx, %rdx
++    jz .Lrb_store
++    mov A_NAME(%rbx), %rsi          # cut at the N-th colon, if there is one
++    xor %eax, %eax
++1:  cmp %rcx, %rax
++    jae .Lrb_store
++    cmpb $':', (%rsi,%rax)
++    jne 2f
++    dec %rdx
++    jnz 2f
++    mov %rax, %rcx
++    jmp .Lrb_store
++2:  inc %rax
++    jmp 1b
++.Lrb_store:
++    mov %r13, %rax
++    shl $4, %rax
++    mov %rbx, (%r12,%rax)
++    mov %rcx, 8(%r12,%rax)
++    inc %r13
++.Lrb_cnext:
++    mov A_ALL(%rbx), %rbx
++    jmp .Lrb_collect
++
++.Lrb_sort:                          # shell sort by printed name
++    mov %r13, %r14
++    shr $1, %r14                    # r14 = gap
++.Lrb_gap:
++    test %r14, %r14
++    jz .Lrb_sorted
++    mov %r14, %r15                  # r15 = i
++.Lrb_i:
++    cmp %r13, %r15
++    jae .Lrb_nextgap
++    mov %r15, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %r8            # element being placed
++    mov 8(%r12,%rax), %r9
++    mov %r15, %rbx                  # rbx = j
++.Lrb_j:
++    cmp %r14, %rbx
++    jb .Lrb_place
++    mov %rbx, %rax
++    sub %r14, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %r10
++    mov 8(%r12,%rax), %r11
++    mov A_NAME(%r10), %rsi
++    mov A_NAME(%r8), %rdi
++    mov %r11, %rcx
++    cmp %r9, %rcx
++    cmova %r9, %rcx
++    cmp %rax, %rax
++    repe cmpsb
++    ja .Lrb_shift                   # a[j-gap] > element
++    jb .Lrb_place
++    cmp %r9, %r11
++    jbe .Lrb_place
++.Lrb_shift:
++    mov %rbx, %rcx
++    shl $4, %rcx
++    mov %r10, (%r12,%rcx)
++    mov %r11, 8(%r12,%rcx)
++    sub %r14, %rbx
++    jmp .Lrb_j
++.Lrb_place:
++    mov %rbx, %rcx
++    shl $4, %rcx
++    mov %r8, (%r12,%rcx)
++    mov %r9, 8(%r12,%rcx)
++    inc %r15
++    jmp .Lrb_i
++.Lrb_nextgap:
++    cmp $2, %r14
++    jne 1f
++    mov $1, %r14d
++    jmp .Lrb_gap
++1:  imul $5, %r14, %rax
++    xor %edx, %edx
++    mov $11, %ecx
++    div %rcx
++    mov %rax, %r14
++    jmp .Lrb_gap
++
++.Lrb_sorted:
++    xor %r14d, %r14d                # r14 = index of the next entry
++.Lrb_group:
++    cmp %r13, %r14
++    jae .Lrb_totals
++    mov %r14, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %rbx           # rbx, rbp = name printed for this group
++    mov 8(%r12,%rax), %rbp
++    movq $0, grp_n(%rip)
++.Lrb_member:
++    mov %r14, %rax
++    shl $4, %rax
++    mov (%r12,%rax), %r8
++    mov A_BAL(%r8), %r8
++.Lrb_bal:
++    test %r8, %r8
++    jz .Lrb_balend
++    mov B_OWN(%r8), %rax
++    test %rax, %rax
++    jz 1f
++    mov B_CUR(%r8), %rcx
++    lea txn_sum(%rip), %rdx
++    add %rax, (%rdx,%rcx,8)
++    lea txn_mark(%rip), %rdx
++    cmpb $0, (%rdx,%rcx)
++    jne 1f
++    movb $1, (%rdx,%rcx)
++    lea txn_curs(%rip), %rdx
++    mov grp_n(%rip), %rax
++    mov %ecx, (%rdx,%rax,4)
++    inc %rax
++    mov %rax, grp_n(%rip)
++1:  mov B_NEXT(%r8), %r8
++    jmp .Lrb_bal
++.Lrb_balend:
++    inc %r14
++    cmp %r13, %r14
++    jae .Lrb_emit
++    mov %r14, %rax                  # does the next entry print the same name?
++    shl $4, %rax
++    mov (%r12,%rax), %r8
++    mov 8(%r12,%rax), %rcx
++    cmp %rbp, %rcx
++    jne .Lrb_emit
++    mov A_NAME(%r8), %rsi
++    mov A_NAME(%rbx), %rdi
++    cmp %rax, %rax
++    repe cmpsb
++    je .Lrb_member
++.Lrb_emit:
++    lea txn_curs(%rip), %r15        # sort the group's currencies
++    mov grp_n(%rip), %r9
++    mov $1, %ecx
++1:  cmp %r9, %rcx
++    jae 4f
++    mov (%r15,%rcx,4), %eax
++    mov %rcx, %rdx
++2:  test %rdx, %rdx
++    jz 3f
++    mov -4(%r15,%rdx,4), %esi
++    cmp %eax, %esi
++    jbe 3f
++    mov %esi, (%r15,%rdx,4)
++    dec %rdx
++    jmp 2b
++3:  mov %eax, (%r15,%rdx,4)
++    inc %rcx
++    jmp 1b
++4:  xor %r15d, %r15d
++.Lrb_p:
++    cmp grp_n(%rip), %r15
++    jae .Lrb_group
++    lea txn_curs(%rip), %rax
++    mov (%rax,%r15,4), %ecx
++    inc %r15
++    lea txn_mark(%rip), %rax
++    movb $0, (%rax,%rcx)
++    lea txn_sum(%rip), %rax
++    mov (%rax,%rcx,8), %rdi
++    movq $0, (%rax,%rcx,8)
++    test %rdi, %rdi
++    jz .Lrb_p                       # zero balances are not printed
++    lea rep_total(%rip), %rax
++    add %rdi, (%rax,%rcx,8)
++    lea rep_seen(%rip), %rax
++    movb $1, (%rax,%rcx)
++    push %rdi
++    push %rcx
++    mov A_NAME(%rbx), %rsi
++    mov %rbp, %rdx
++    call out_mem
++    OUTLIT "  "
++    pop %rsi
++    pop %rdi
++    call out_amount
++    mov $10, %al
++    call out_byte
++    jmp .Lrb_p
++
++.Lrb_totals:
++    xor %ebx, %ebx
++.Lrb_t:
++    cmp $NCUR, %rbx
++    jae .Lrb_done
++    lea rep_seen(%rip), %rax
++    cmpb $0, (%rax,%rbx)
++    je .Lrb_tnext
++    OUTLIT "TOTAL  "
++    lea rep_total(%rip), %rax
++    mov (%rax,%rbx,8), %rdi
++    mov %rbx, %rsi
++    call out_amount
++    mov $10, %al
++    call out_byte
++.Lrb_tnext:
++    inc %rbx
++    jmp .Lrb_t
++.Lrb_done:
++    pop %r15
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbp
++    pop %rbx
++    ret
++
++report_register:
++    push %rbx
++    push %r12
++    push %r13
++    push %r14
++    mov post_head(%rip), %rbx
++.Lrr_loop:
++    test %rbx, %rbx
++    jz .Lrr_done
++    mov P_ACCT(%rbx), %r12
++    mov A_NAME(%r12), %rdi
++    mov A_LEN(%r12), %rsi
++    call acct_match
++    test %eax, %eax
++    jz .Lrr_next
++    mov P_TXN(%rbx), %r13
++    mov T_DATE(%r13), %rsi
++    mov $10, %edx
++    call out_mem
++    mov $' ', %al
++    call out_byte
++    mov T_DESC(%r13), %rsi
++    mov T_DLEN(%r13), %rdx
++    call out_mem
++    OUTLIT " | "
++    mov A_NAME(%r12), %rsi
++    mov A_LEN(%r12), %rdx
++    call out_mem
++    OUTLIT " | "
++    mov P_AMT(%rbx), %rdi
++    mov P_CUR(%rbx), %esi
++    call out_amount
++    OUTLIT " | "
++    mov P_CUR(%rbx), %ecx
++    mov P_AMT(%rbx), %rax
++    lea rep_total(%rip), %rdx
++    add %rax, (%rdx,%rcx,8)
++    lea rep_seen(%rip), %rdx
++    cmpb $0, (%rdx,%rcx)
++    jne .Lrr_print
++    movb $1, (%rdx,%rcx)
++    lea rep_list(%rip), %rdx        # new currency: keep the list sorted
++    mov rep_n(%rip), %rax
++1:  test %rax, %rax
++    jz 2f
++    mov -4(%rdx,%rax,4), %esi
++    cmp %ecx, %esi
++    jb 2f
++    mov %esi, (%rdx,%rax,4)
++    dec %rax
++    jmp 1b
++2:  mov %ecx, (%rdx,%rax,4)
++    incq rep_n(%rip)
++.Lrr_print:
++    xor %r14d, %r14d
++3:  cmp rep_n(%rip), %r14
++    jae 5f
++    test %r14, %r14
++    jz 4f
++    OUTLIT ", "
++4:  lea rep_list(%rip), %rax
++    mov (%rax,%r14,4), %esi
++    lea rep_total(%rip), %rax
++    mov (%rax,%rsi,8), %rdi
++    call out_amount
++    inc %r14
++    jmp 3b
++5:  mov $10, %al
++    call out_byte
++.Lrr_next:
++    mov P_NEXT(%rbx), %rbx
++    jmp .Lrr_loop
++.Lrr_done:
++    pop %r14
++    pop %r13
++    pop %r12
++    pop %rbx
++    ret
++
++# ---------------------------------------------------------------- output
++
++# out_flush: writes the buffer. Clobbers rax, rcx, rdx, rsi, rdi, r11.
++out_flush:
++    lea outbuf(%rip), %rsi
++    mov out_pos(%rip), %rdx
++    movq $0, out_pos(%rip)
++1:  test %rdx, %rdx
++    jle 2f
++    mov $1, %eax
++    mov $1, %edi
++    syscall
++    test %rax, %rax
++    js 3f
++    add %rax, %rsi
++    sub %rax, %rdx
++    jmp 1b
++2:  ret
++3:  cmp $-4, %rax
++    je 1b
++    mov $60, %eax
++    mov $1, %edi
++    syscall
++
++# out_mem: rsi = bytes, rdx = length. Clobbers rax, rcx, rdx, rsi, rdi, r11.
++out_mem:
++1:  test %rdx, %rdx
++    jz 9f
++    mov out_pos(%rip), %rax
++    mov $OUTSZ, %ecx
++    sub %rax, %rcx
++    jnz 2f
++    push %rsi
++    push %rdx
++    call out_flush
++    pop %rdx
++    pop %rsi
++    jmp 1b
++2:  cmp %rdx, %rcx
++    cmova %rdx, %rcx
++    lea outbuf(%rip), %rdi
++    add %rax, %rdi
++    add %rcx, %rax
++    mov %rax, out_pos(%rip)
++    sub %rcx, %rdx
++    rep movsb
++    jmp 1b
++9:  ret
++
++# out_byte: al. Clobbers rax, rcx, rdx, rsi, rdi, r11.
++out_byte:
++    mov out_pos(%rip), %rcx
++    cmp $OUTSZ, %rcx
++    jb 1f
++    push %rax
++    call out_flush
++    pop %rax
++    xor %ecx, %ecx
++1:  lea outbuf(%rip), %rdx
++    mov %al, (%rdx,%rcx)
++    inc %rcx
++    mov %rcx, out_pos(%rip)
++    ret
++
++# fmt_udec: rax = unsigned value, rdi = destination -> rdi = past the digits.
++# Clobbers rax, rcx, rdx, rsi, r8.
++fmt_udec:
++    mov %rsp, %rsi
++    mov %rsp, %r8
++    sub $32, %rsp
++    mov $10, %ecx
++1:  xor %edx, %edx
++    div %rcx
++    add $48, %dl
++    dec %rsi
++    mov %dl, (%rsi)
++    test %rax, %rax
++    jnz 1b
++2:  mov (%rsi), %al
++    mov %al, (%rdi)
++    inc %rsi
++    inc %rdi
++    cmp %r8, %rsi
++    jb 2b
++    add $32, %rsp
++    ret
++
++# out_amount: rdi = minor units, rsi = currency index; prints "AMOUNT CODE"
++out_amount:
++    push %rbx
++    sub $64, %rsp
++    mov %rdi, %r9                   # keeps the sign
++    mov %esi, %eax                  # the code, last three bytes of the buffer
++    mov $26, %r8d
++    xor %edx, %edx
++    div %r8d
++    add $65, %dl
++    mov %dl, 63(%rsp)
++    xor %edx, %edx
++    div %r8d
++    add $65, %dl
++    mov %dl, 62(%rsp)
++    add $65, %al
++    mov %al, 61(%rsp)
++    movb $' ', 60(%rsp)
++    lea 60(%rsp), %rbx              # digits are produced backwards from here
++    lea cur_info(%rip), %rax
++    movzbl (%rax,%rsi), %eax
++    mov $2, %ecx
++    test $0x40, %al
++    jz 1f
++    and $7, %eax
++    mov %eax, %ecx                  # ecx = decimals
++1:  mov %r9, %rax
++    mov %r9, %rdx
++    sar $63, %rdx
++    xor %rdx, %rax
++    sub %rdx, %rax                  # magnitude
++    mov $10, %r8d
++    test %ecx, %ecx
++    jz .Loa_int
++.Loa_frac:
++    xor %edx, %edx
++    div %r8
++    add $48, %dl
++    dec %rbx
++    mov %dl, (%rbx)
++    dec %ecx
++    jnz .Loa_frac
++    dec %rbx
++    movb $'.', (%rbx)
++.Loa_int:
++    xor %ecx, %ecx                  # digits since the last comma
++.Loa_i1:
++    xor %edx, %edx
++    div %r8
++    add $48, %dl
++    dec %rbx
++    mov %dl, (%rbx)
++    inc %ecx
++    test %rax, %rax
++    jz .Loa_sign
++    cmp $3, %ecx
++    jne .Loa_i1
++    dec %rbx
++    movb $',', (%rbx)
++    xor %ecx, %ecx
++    jmp .Loa_i1
++.Loa_sign:
++    test %r9, %r9
++    jns 1f
++    dec %rbx
++    movb $'-', (%rbx)
++1:  mov %rbx, %rsi
++    lea 64(%rsp), %rdx
++    sub %rbx, %rdx
++    call out_mem
++    add $64, %rsp
++    pop %rbx
++    ret
++
++# ---------------------------------------------------------------- errors
++
++# die_line: rdi = message (zero terminated), rsi = line number; never returns
++die_line:
++    mov %rdi, %r12
++    mov %rsi, %r13
++    lea errbuf(%rip), %rdi
++    lea s_errline(%rip), %rsi
++    mov $s_errline_len, %ecx
++    rep movsb
++    mov %r13, %rax
++    call fmt_udec
++    movb $':', (%rdi)
++    movb $' ', 1(%rdi)
++    add $2, %rdi
++1:  movzbl (%r12), %eax
++    test %eax, %eax
++    jz 2f
++    mov %al, (%rdi)
++    inc %r12
++    inc %rdi
++    jmp 1b
++2:  movb $10, (%rdi)
++    inc %rdi
++    lea errbuf(%rip), %rsi
++    mov %rdi, %rdx
++    sub %rsi, %rdx
++    mov $1, %eax
++    mov $2, %edi
++    syscall
++    mov $60, %eax
+     mov $1, %edi
+     syscall
+ 
++    LINE_ERR err_directive, "invalid currency directive"
++    LINE_ERR err_redeclare, "currency already declared or already used"
++    LINE_ERR err_header, "invalid transaction header"
++    LINE_ERR err_date, "invalid date"
++    LINE_ERR err_indent, "posting must start with at least two spaces"
++    LINE_ERR err_orphan, "posting outside a transaction"
++    LINE_ERR err_account, "invalid account name"
++    LINE_ERR err_amount, "invalid amount"
++    LINE_ERR err_code, "invalid currency code"
++    LINE_ERR err_number, "invalid number"
++    LINE_ERR err_samecur, "price currency must differ from the amount currency"
++    LINE_ERR err_toolarge, "amount too large"
++
++    TXN_ERR err_fewpost, "transaction needs at least two postings"
++    TXN_ERR err_multimissing, "more than one posting without an amount"
++    TXN_ERR err_infer, "cannot infer the missing amount"
++    TXN_ERR err_txnbig, "amount too large"
++    TXN_ERR err_unbalanced, "transaction does not balance"
++
++    .section .rodata
++s_balbig:
++    .asciz "amount too large"
++    .text
++err_balbig:                         # rbx = the posting being applied
++    lea s_balbig(%rip), %rdi
++    mov P_LINE(%rbx), %rsi
++    jmp die_line
++
+     .section .note.GNU-stack,"",@progbits
+diff --git a/tests/__pycache__/harness.cpython-312.pyc b/tests/__pycache__/harness.cpython-312.pyc
+new file mode 100644
+index 0000000..f4b864a
+Binary files /dev/null and b/tests/__pycache__/harness.cpython-312.pyc differ
+diff --git a/tests/__pycache__/ref.cpython-312.pyc b/tests/__pycache__/ref.cpython-312.pyc
+new file mode 100644
+index 0000000..752a2ef
+Binary files /dev/null and b/tests/__pycache__/ref.cpython-312.pyc differ
+diff --git a/tests/cases.py b/tests/cases.py
+new file mode 100644
+index 0000000..5cf6f4f
+--- /dev/null
++++ b/tests/cases.py
+@@ -0,0 +1,323 @@
++"""Hand-written cases, each derived from a sentence of README.md.
++
++Every case is checked against build/tally and against the reference model.
++usage: python3 tests/cases.py
++"""
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import harness
++import ref
++
++MAXS = '92,233,720,368,547,758.07'      # 2^63-1 minor units of a 2-decimal currency
++CASES = []
++
++
++def ok(name, args, text, out):
++    CASES.append((name, args, text, out, 0, b''))
++
++
++def bad(name, text, line, args=('check', 'j')):
++    CASES.append((name, list(args), text, '', 1, b'error: line %d: ' % line))
++
++
++def usage(name, args, text='2026-01-01 x\n  a  1 EUR\n  b\n'):
++    CASES.append((name, args, text, '', 2, b'usage:'))
++
++
++T = '2026-01-01 t\n'
++TWO = T + '  a  1 EUR\n  b\n'
++
++# ---- check
++ok('empty file', ['check', 'j'], '', 'ok: 0 transactions\n')
++ok('only blanks and comments', ['check', 'j'], '\n   \n# c\n  ; c\n;\n', 'ok: 0 transactions\n')
++ok('one', ['check', 'j'], TWO, 'ok: 1 transaction\n')
++ok('no final newline', ['check', 'j'], '2026-01-01 x\n  a  1 EUR\n  b', 'ok: 1 transaction\n')
++ok('crlf', ['check', 'j'], '2026-01-01 x\r\n  a  1 EUR\r\n  b\r\n', 'ok: 1 transaction\n')
++ok('crlf blank line', ['check', 'j'], '2026-01-01 x\r\n  a  1 EUR\r\n\r\n  \r\n  b\r\n',
++   'ok: 1 transaction\n')
++ok('comments inside a transaction', ['check', 'j'],
++   '2026-01-01 x\n  a  1 EUR\n# c\n\n  ; c\n  b\n', 'ok: 1 transaction\n')
++ok('many', ['check', 'j'], TWO * 1234, 'ok: 1234 transactions\n')
++ok('declared only', ['check', 'j'], 'currency JPY 0\ncurrency  BHD   3  \n', 'ok: 0 transactions\n')
++ok('dates out of order', ['check', 'j'], '2026-05-01 x\n  a  1 EUR\n  b\n2020-01-01 y\n  a  1 EUR\n  b\n',
++   'ok: 2 transactions\n')
++ok('leap day 2024', ['check', 'j'], '2024-02-29 x\n  a  1 EUR\n  b\n', 'ok: 1 transaction\n')
++ok('leap day 2000', ['check', 'j'], '2000-02-29 x\n  a  1 EUR\n  b\n', 'ok: 1 transaction\n')
++ok('year 0001', ['check', 'j'], '0001-01-01 x\n  a  1 EUR\n  b\n', 'ok: 1 transaction\n')
++ok('year 9999', ['check', 'j'], '9999-12-31 x\n  a  1 EUR\n  b\n', 'ok: 1 transaction\n')
++ok('zero amounts', ['check', 'j'], T + '  a  -0 EUR\n  b  0.00 EUR\n', 'ok: 1 transaction\n')
++ok('deep indent', ['check', 'j'], T + '        a   1 EUR  \n      b    \n', 'ok: 1 transaction\n')
++ok('grouped numbers', ['check', 'j'], T + '  a  12,345,678 EUR\n  b  -12345678.0 EUR\n',
++   'ok: 1 transaction\n')
++ok('declare with default decimals', ['check', 'j'], 'currency EUR 2\n' + TWO, 'ok: 1 transaction\n')
++ok('description that looks like a directive', ['check', 'j'],
++   '2026-01-01 currency EUR 2\n  a  1 EUR\n  b\n', 'ok: 1 transaction\n')
++
++# ---- line kinds
++bad('posting before any header', '  a  1 EUR\n  b\n', 1)
++bad('posting after directive', TWO + 'currency JPY 0\n  c  1 EUR\n', 5)
++bad('one leading space', T + ' a  1 EUR\n  b\n', 2)
++bad('tab is not a space, so this is a header', TWO + '\ta  1 EUR\n  b\n', 4)
++bad('a tab-led line ends the open transaction first', T + '\ta  1 EUR\n  b\n', 1)
++bad('tab line', '\t\n', 1)
++bad('spaces then tab is a posting', T + '  a  1 EUR\n  \t\n  b\n', 3)
++bad('trailing comment is not a comment', T + '  a  1 EUR  ; c\n  b\n', 2)
++bad('header without date', 'hello\n', 1)
++bad('cr without lf stays', T + '  a  1 EUR\r  b\n', 2)
++bad('cr at end of file stays', T + '  a  1 EUR\n  b\r', 3)
++bad('directive word alone', 'currency\n', 1)
++bad('directive glued', 'currencyJPY 0\n', 1)
++bad('directive tab', 'currency\tJPY 0\n', 1)
++
++# ---- directives
++bad('directive 7 decimals', 'currency JPY 7\n', 1)
++bad('directive two digits', 'currency JPY 00\n', 1)
++bad('directive lowercase', 'currency jpy 0\n', 1)
++bad('directive long code', 'currency JPYX 0\n', 1)
++bad('directive short code', 'currency JP 0\n', 1)
++bad('directive missing decimals', 'currency JPY\n', 1)
++bad('directive extra word', 'currency JPY 0 x\n', 1)
++bad('directive twice', 'currency JPY 0\ncurrency JPY 0\n', 2)
++bad('directive after use', TWO + 'currency EUR 2\n', 4)
++bad('directive after use as price', T + '  a  1 EUR @ 2 JPY\n  b\n' + 'currency JPY 0\n', 4)
++bad('transaction error comes before the directive error', T + '  a  1 EUR\ncurrency EUR 9\n', 1)
++bad('transaction error comes before the next header error', T + '  a  1 EUR\nbogus\n', 1)
++bad('line error before the transaction error', T + '  a  1 EUR\n  B\n', 3)
++
++# ---- headers
++for i, h in enumerate(['2026-02-29 x', '1900-02-29 x', '2026-02-30 x', '2026-04-31 x',
++                       '2026-13-01 x', '2026-00-10 x', '2026-01-00 x', '0000-01-01 x',
++                       '2026-01-32 x', '2026-1-01 x', '2026-01-01', '2026-01-01   ',
++                       '2026-01-01x', '2026-01-01\tx', '20260101 x', '2026-01-0a x',
++                       '2100-02-29 x', '2026-06-31 x', '2026-09-31 x', '2026-11-31 x']):
++    bad('bad header %d' % i, h + '\n  a  1 EUR\n  b\n', 1)
++
++# ---- postings
++for i, p in enumerate(['A', 'a:', ':a', 'a::b', 'a:-b', 'a_b', 'a b', 'a.b', 'a:B', '-a',
++                       'assets:cash 5.00 EUR', 'a  1', 'a  EUR', 'a  1 EUR EUR', 'a  1 eur',
++                       'a  1 EU', 'a  1 EURO', 'a  1 EUR @', 'a  1 EUR @ 2', 'a  1 EUR @ 2 EUR',
++                       'a  1 EUR @ -2 USD', 'a  1 EUR at 2 USD', 'a  1 EUR @ 2 USD x',
++                       'a  1 EUR @ 0.1234567 USD', 'a  1 EUR @2 USD', 'a  +1 EUR', 'a  .5 EUR',
++                       'a  5. EUR', 'a  00 EUR', 'a  01 EUR', 'a  0,500 EUR', 'a  1,2345 EUR',
++                       'a  12,50.00 EUR', 'a  1234,567 EUR', 'a  5.505 EUR', 'a  1,00 EUR',
++                       'a  1.2.3 EUR', 'a  1\tEUR', 'a  -  EUR', 'a  1 EUR @ 1,00 USD',
++                       'a  1 EUR  @  2  usd', 'a  --1 EUR', 'a  1,000, EUR', 'a  ,1 EUR']):
++    bad('bad posting %d' % i, T + '  ' + p + '\n  b\n', 2)
++bad('zero decimals with fraction', 'currency JPY 0\n' + T + '  a  500.0 JPY\n  b\n', 3)
++bad('three decimals with four', 'currency BHD 3\n' + T + '  a  1.0000 BHD\n  b\n', 3)
++
++# ---- transactions
++bad('no postings', T, 1)
++bad('one posting', T + '  a  0 EUR\n', 1)
++bad('one posting then another transaction', T + '  a\n' + TWO, 1)
++bad('two missing', T + '  a\n  b\n', 1)
++bad('two missing of three', T + '  a  1 EUR\n  b\n  c\n', 1)
++bad('missing with two currencies', T + '  a  1 EUR\n  b  1 USD\n  c\n', 1)
++bad('missing with two currencies that each cancel',
++    T + '  a  1 EUR\n  a  -1 EUR\n  b  1 USD\n  b  -1 USD\n  c\n', 1)
++bad('unbalanced', T + '  a  1 EUR\n  b  -1.01 EUR\n', 1)
++bad('unbalanced second currency', T + '  a  1 EUR\n  b  -1 EUR\n  c  1 USD\n', 1)
++bad('unbalanced in second transaction', TWO + '\n2026-01-02 u\n  a  1 EUR\n  b  1 EUR\n', 5)
++bad('price weight does not balance with amount currency', T + '  a  1 EUR @ 2 USD\n  b  -1 EUR\n', 1)
++
++# ---- limits
++bad('number too large', T + '  a  92,233,720,368,547,758.08 EUR\n  b\n', 2)
++bad('number far too large', T + '  a  99999999999999999999999999999999999999999 EUR\n  b\n', 2)
++bad('negative number too large', T + '  a  -92,233,720,368,547,758.08 EUR\n  b\n', 2)
++bad('number too large once scaled', 'currency BTC 6\n' + T + '  a  9223372036854.775808 BTC\n  b\n', 3)
++bad('price too large', T + '  a  0 EUR @ 9223372036854.775808 USD\n  b\n', 2)
++bad('cost too large', T + '  a  %s EUR @ 1.000001 USD\n  b\n' % MAXS, 2)
++bad('cost too large by rounding', 'currency JPY 0\n' + T +
++    '  a  9223372036854775807 JPY @ 1.0000005 USD\n  b\n', 3)
++bad('running sum', T + '  a  %s EUR\n  b  0.01 EUR\n  c  -%s EUR\n  d  -0.01 EUR\n' % (MAXS, MAXS), 1)
++bad('account balance', T + '  a  %s EUR\n  b\n2026-01-02 u\n  a  0.01 EUR\n  c\n' % MAXS, 5)
++bad('negative account balance', T + '  b\n  a  %s EUR\n2026-01-02 u\n  c  0.01 EUR\n  b\n' % MAXS, 6)
++bad('parent balance', T + '  p:a  %s EUR\n  b\n2026-01-02 u\n  c\n  p:d  0.01 EUR\n' % MAXS, 6)
++bad('journal balance', T + '  a  %s EUR @ 0 USD\n  b  0 USD\n2026-01-02 u\n  c  0.01 EUR @ 0 USD\n'
++    '  d  0 USD\n' % MAXS, 5)
++ok('largest number', ['balance', 'j'], T + '  a  %s EUR\n  b\n' % MAXS,
++   'a  %s EUR\nb  -%s EUR\nTOTAL  0.00 EUR\n' % (MAXS, MAXS))
++ok('running sum in a safe order', ['check', 'j'],
++   T + '  a  %s EUR\n  c  -%s EUR\n  b  0.01 EUR\n  d  -0.01 EUR\n' % (MAXS, MAXS),
++   'ok: 1 transaction\n')
++ok('largest price and cost', ['balance', 'j'],
++   'currency JPY 0\ncurrency USD 6\n' + T + '  a  1 JPY @ 9223372036854.775807 USD\n  b\n',
++   'a  1 JPY\nb  -9,223,372,036,854.775807 USD\nTOTAL  1 JPY\nTOTAL  -9,223,372,036,854.775807 USD\n')
++ok('largest cost through 128 bits', ['balance', 'j', 'b'],
++   'currency AAA 6\ncurrency BBB 0\n' + T +
++   '  a  9223372036854.775807 AAA @ 1,000,000 BBB\n  b\n',
++   'b  -9,223,372,036,854,775,807 BBB\nTOTAL  -9,223,372,036,854,775,807 BBB\n')
++
++# ---- rounding (half to even)
++R = 'currency JPY 0\n'
++ok('0.125 -> 0.12', ['balance', 'j', 'b'], T + '  a  0.25 USD @ 0.5 EUR\n  b\n',
++   'b  -0.12 EUR\nTOTAL  -0.12 EUR\n')
++ok('0.375 -> 0.38', ['balance', 'j', 'b'], T + '  a  0.75 USD @ 0.5 EUR\n  b\n',
++   'b  -0.38 EUR\nTOTAL  -0.38 EUR\n')
++ok('-0.125 -> -0.12', ['balance', 'j', 'b'], T + '  a  -0.25 USD @ 0.5 EUR\n  b\n',
++   'b  0.12 EUR\nTOTAL  0.12 EUR\n')
++ok('4.5 JPY -> 4', ['balance', 'j', 'b'], R + T + '  a  9 EUR @ 0.5 JPY\n  b\n',
++   'b  -4 JPY\nTOTAL  -4 JPY\n')
++ok('5.5 JPY -> 6', ['balance', 'j', 'b'], R + T + '  a  11 EUR @ 0.5 JPY\n  b\n',
++   'b  -6 JPY\nTOTAL  -6 JPY\n')
++ok('just above half rounds up', ['balance', 'j', 'b'], R + T + '  a  9 EUR @ 0.500001 JPY\n  b\n',
++   'b  -5 JPY\nTOTAL  -5 JPY\n')
++ok('just below half rounds down', ['balance', 'j', 'b'], R + T + '  a  11 EUR @ 0.499999 JPY\n  b\n',
++   'b  -5 JPY\nTOTAL  -5 JPY\n')
++ok('0.5 -> 0, and the zero prints nothing', ['balance', 'j', 'b'], R + T + '  a  1 EUR @ 0.5 JPY\n  b\n', '')
++ok('cost rounds to zero in register', ['register', 'j', 'b'], R + T + '  a  1 EUR @ 0.5 JPY\n  b\n',
++   '2026-01-01 t | b | 0 JPY | 0 JPY\n')
++ok('price zero', ['register', 'j', 'b'], T + '  a  5 USD @ 0 EUR\n  b\n',
++   '2026-01-01 t | b | 0.00 EUR | 0.00 EUR\n')
++ok('price with commas', ['balance', 'j', 'b'], T + '  a  1 USD @ 1,000.5 EUR\n  b\n',
++   'b  -1,000.50 EUR\nTOTAL  -1,000.50 EUR\n')
++ok('price into more decimals', ['balance', 'j', 'b'], 'currency BHD 3\n' + T +
++   '  a  1.01 USD @ 0.3765 BHD\n  b\n', 'b  -0.380 BHD\nTOTAL  -0.380 BHD\n')
++
++# ---- balance
++J = ('2026-01-01 Opening\n  assets:bank  1,000.00 EUR\n  equity:opening\n'
++     '2026-01-02 Shopping\n  expenses:food  42.10 EUR\n  expenses:home:repairs  120.00 EUR\n'
++     '  assets:bank\n')
++ok('balance all', ['balance', 'j'], J,
++   'assets:bank  837.90 EUR\nequity:opening  -1,000.00 EUR\nexpenses:food  42.10 EUR\n'
++   'expenses:home:repairs  120.00 EUR\nTOTAL  0.00 EUR\n')
++ok('balance depth 1', ['balance', 'j', '--depth', '1'], J,
++   'assets  837.90 EUR\nequity  -1,000.00 EUR\nexpenses  162.10 EUR\nTOTAL  0.00 EUR\n')
++ok('balance depth 2 account', ['balance', 'j', '--depth', '2', 'expenses'], J,
++   'expenses:food  42.10 EUR\nexpenses:home  120.00 EUR\nTOTAL  162.10 EUR\n')
++ok('balance account then depth', ['balance', 'j', 'expenses', '--depth', '1'], J,
++   'expenses  162.10 EUR\nTOTAL  162.10 EUR\n')
++ok('balance depth above filter', ['balance', 'j', 'expenses:home:repairs', '--depth', '1'], J,
++   'expenses  120.00 EUR\nTOTAL  120.00 EUR\n')
++ok('balance big depth', ['balance', 'j', '--depth', '99999999999999999999999', 'expenses:home'], J,
++   'expenses:home:repairs  120.00 EUR\nTOTAL  120.00 EUR\n')
++ok('balance depth with leading zero', ['balance', 'j', '--depth', '01', 'expenses'], J,
++   'expenses  162.10 EUR\nTOTAL  162.10 EUR\n')
++ok('balance no match', ['balance', 'j', 'nothing'], J, '')
++ok('balance prefix is not a match', ['balance', 'j', 'exp'], J, '')
++ok('balance empty account', ['balance', 'j', ''], J, '')
++ok('balance empty journal', ['balance', 'j'], '', '')
++ok('balance sort order', ['balance', 'j'],
++   T + '  assets:bank  1 EUR\n  assets0  2 EUR\n  assets-old  3 EUR\n  assets  4 EUR\n  z  -10 EUR\n',
++   'assets  4.00 EUR\nassets-old  3.00 EUR\nassets0  2.00 EUR\nassets:bank  1.00 EUR\n'
++   'z  -10.00 EUR\nTOTAL  0.00 EUR\n')
++ok('balance match needs a colon', ['balance', 'j', 'assets'],
++   T + '  assets:bank  1 EUR\n  assets0  2 EUR\n  assets-old  3 EUR\n  assets  4 EUR\n  z  -10 EUR\n',
++   'assets  4.00 EUR\nassets:bank  1.00 EUR\nTOTAL  5.00 EUR\n')
++ok('balance zero account hidden, zero total shown', ['balance', 'j'],
++   T + '  a  1 EUR\n  b  -1 EUR\n2026-01-02 u\n  a  -1 EUR\n  c  1 EUR\n',
++   'b  -1.00 EUR\nc  1.00 EUR\nTOTAL  0.00 EUR\n')
++ok('balance currency of hidden lines gets no total', ['balance', 'j', 'a'],
++   T + '  a  1 EUR\n  b  -1 EUR\n2026-01-02 u\n  a  -1 EUR\n  c  1 EUR\n'
++   '2026-01-03 v\n  a  5 USD\n  b\n',
++   'a  5.00 USD\nTOTAL  5.00 USD\n')
++ok('balance depth sum cancels', ['balance', 'j', '--depth', '1'],
++   T + '  a:x  1 EUR\n  a:y  -1 EUR\n  a:z  2 USD\n  b  -2 USD\n',
++   'a  2.00 USD\nb  -2.00 USD\nTOTAL  0.00 USD\n')
++ok('balance currencies sorted by code', ['balance', 'j'],
++   'currency JPY 0\ncurrency BHD 3\n' + T +
++   '  a  1 USD\n  a  2 JPY\n  a  3 EUR\n  a  4 BHD\n  b  -1 USD\n  b  -2 JPY\n  b  -3 EUR\n  c  -4 BHD\n',
++   'a  4.000 BHD\na  3.00 EUR\na  2 JPY\na  1.00 USD\nb  -3.00 EUR\nb  -2 JPY\nb  -1.00 USD\n'
++   'c  -4.000 BHD\nTOTAL  0.000 BHD\nTOTAL  0.00 EUR\nTOTAL  0 JPY\nTOTAL  0.00 USD\n')
++ok('balance uses amounts not costs', ['balance', 'j'],
++   'currency JPY 0\n' + T + '  assets:yen  1,000 JPY @ 0.0062 EUR\n  assets:cash\n',
++   'assets:cash  -6.20 EUR\nassets:yen  1,000 JPY\nTOTAL  -6.20 EUR\nTOTAL  1,000 JPY\n')
++ok('parent with own postings and depth', ['balance', 'j', '--depth', '1'],
++   T + '  a  1 EUR\n  a:b  2 EUR\n  a:b:c  3 EUR\n  z  -6 EUR\n',
++   'a  6.00 EUR\nz  -6.00 EUR\nTOTAL  0.00 EUR\n')
++ok('number format', ['balance', 'j'],
++   'currency JPY 0\ncurrency BHD 3\ncurrency XAU 6\n' + T +
++   '  a  1234567.89 EUR\n  b  -12.5 EUR\n  c  1500 JPY\n  d  0.25 BHD\n  e  0.000001 XAU\n'
++   '  f  -1234555.39 EUR\n  g  -1,500 JPY\n  h  -0.250 BHD\n  i  -0.000001 XAU\n',
++   'a  1,234,567.89 EUR\nb  -12.50 EUR\nc  1,500 JPY\nd  0.250 BHD\ne  0.000001 XAU\n'
++   'f  -1,234,555.39 EUR\ng  -1,500 JPY\nh  -0.250 BHD\ni  -0.000001 XAU\n'
++   'TOTAL  0.000 BHD\nTOTAL  0.00 EUR\nTOTAL  0 JPY\nTOTAL  0.000000 XAU\n')
++ok('digit groups', ['balance', 'j', 'a'],
++   'currency JPY 0\n' + T + '  a:1  999 JPY\n  a:2  1000 JPY\n  a:3  99999 JPY\n  a:4  100000 JPY\n'
++   '  a:5  999999 JPY\n  a:6  1000000 JPY\n  b\n',
++   'a:1  999 JPY\na:2  1,000 JPY\na:3  99,999 JPY\na:4  100,000 JPY\na:5  999,999 JPY\n'
++   'a:6  1,000,000 JPY\nTOTAL  2,201,997 JPY\n')
++
++# ---- register
++EX = ('currency JPY 0\n2026-03-01 Café ☕  with Ana\n  expenses:food  4.5 EUR\n  assets:cash\n'
++      '2026-03-02 Exchange\n  assets:yen  1,000 JPY @ 0.0062 EUR\n  assets:cash\n')
++ok('register example', ['register', 'j', 'assets'], EX,
++   '2026-03-01 Café ☕  with Ana | assets:cash | -4.50 EUR | -4.50 EUR\n'
++   '2026-03-02 Exchange | assets:yen | 1,000 JPY | -4.50 EUR, 1,000 JPY\n'
++   '2026-03-02 Exchange | assets:cash | -6.20 EUR | -10.70 EUR, 1,000 JPY\n')
++ok('register no match', ['register', 'j', 'income'], EX, '')
++ok('register exact account', ['register', 'j', 'assets:yen'], EX,
++   '2026-03-02 Exchange | assets:yen | 1,000 JPY | 1,000 JPY\n')
++ok('register keeps a currency that returned to zero', ['register', 'j', 'a'],
++   T + '  a  1 EUR\n  b\n2026-01-02 u\n  a  -1 EUR\n  b\n2026-01-03 v\n  a  2 AUD\n  b\n',
++   '2026-01-01 t | a | 1.00 EUR | 1.00 EUR\n2026-01-02 u | a | -1.00 EUR | 0.00 EUR\n'
++   '2026-01-03 v | a | 2.00 AUD | 2.00 AUD, 0.00 EUR\n')
++ok('register description kept as written', ['register', 'j', 'a'],
++   '2026-01-01    two  spaces | and\ttab   \n  a  1 EUR\n  b\n',
++   '2026-01-01 two  spaces | and\ttab | a | 1.00 EUR | 1.00 EUR\n')
++ok('register crlf description', ['register', 'j', 'a'], '2026-01-01 x \r\n  a  1 EUR\r\n  b\r\n',
++   '2026-01-01 x | a | 1.00 EUR | 1.00 EUR\n')
++ok('register inferred zero', ['register', 'j', 'c'], T + '  a  1 EUR\n  b  -1 EUR\n  c\n',
++   '2026-01-01 t | c | 0.00 EUR | 0.00 EUR\n')
++ok('register same account twice in one transaction', ['register', 'j', 'a'],
++   T + '  a  1 EUR\n  a  2 EUR\n  a\n',
++   '2026-01-01 t | a | 1.00 EUR | 1.00 EUR\n2026-01-01 t | a | 2.00 EUR | 3.00 EUR\n'
++   '2026-01-01 t | a | -3.00 EUR | 0.00 EUR\n')
++
++# ---- command line
++usage('no command', [])
++usage('unknown command', ['report', 'j'])
++usage('empty command', ['', 'j'])
++usage('check without file', ['check'])
++usage('check with extra', ['check', 'j', 'x'])
++usage('balance without file', ['balance'])
++usage('register without account', ['register', 'j'])
++usage('register without anything', ['register'])
++usage('register with extra', ['register', 'j', 'a', 'b'])
++usage('balance two accounts', ['balance', 'j', 'a', 'b'])
++usage('balance depth twice', ['balance', 'j', '--depth', '1', '--depth', '1'])
++usage('balance depth without value', ['balance', 'j', '--depth'])
++usage('balance depth without value after account', ['balance', 'j', 'a', '--depth'])
++usage('balance depth 0', ['balance', 'j', '--depth', '0'])
++usage('balance depth 000', ['balance', 'j', '--depth', '000'])
++usage('balance depth negative', ['balance', 'j', '--depth', '-1'])
++usage('balance depth word', ['balance', 'j', '--depth', 'two'])
++usage('balance depth trailing junk', ['balance', 'j', '--depth', '2x'])
++usage('balance depth empty', ['balance', 'j', '--depth', ''])
++usage('balance depth plus', ['balance', 'j', '--depth', '+2'])
++usage('balance unknown option', ['balance', 'j', '--verbose'])
++usage('balance single dash', ['balance', 'j', '-'])
++usage('balance depth equals form', ['balance', 'j', '--depth=2'])
++usage('balance short option after account', ['balance', 'j', 'a', '-d'])
++usage('usage wins over missing file', ['balance', 'missing', '--depth', '0'])
++usage('usage wins over invalid file', ['check', 'j', 'x'], 'bogus\n')
++CASES.append(('missing file', ['check', 'missing'], '', '', 2, b'error: cannot read '))
++CASES.append(('missing file balance', ['balance', 'missing', '--depth', '2', 'a'], '', '', 2,
++              b'error: cannot read '))
++CASES.append(('missing file register', ['register', 'missing', 'a'], '', '', 2,
++              b'error: cannot read '))
++CASES.append(('directory', ['check', '.'], '', '', 2, b'error: cannot read '))
++
++
++def main():
++    fails = 0
++    for name, args, text, out, code, prefix in CASES:
++        files = {'j': text}
++        problem = harness.compare(args, files, out.encode(), code, prefix)
++        if problem:
++            fails += 1
++            print('FAIL %s\n%s\n' % (name, problem))
++        if 'missing' in args or '.' in args:
++            continue
++        mout, mcode, mkind = ref.run(args, files)
++        if mout != out.encode() or mcode != code or harness.expected_prefix(mkind) != prefix:
++            fails += 1
++            print('MODEL DISAGREES %s: %r %r %r\n' % (name, mout, mcode, mkind))
++    print('%d cases, %d failures' % (len(CASES), fails))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+new file mode 100644
+index 0000000..1da17a7
+--- /dev/null
++++ b/tests/fuzz.py
+@@ -0,0 +1,353 @@
++"""Differential fuzzer: random journals and command lines, build/tally vs tests/ref.py.
++
++usage: python3 tests/fuzz.py [CASES] [SEED]
++"""
++import os
++import random
++import sys
++from fractions import Fraction
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import harness
++import ref
++
++MAX = 9223372036854775807
++CODES = ['EUR', 'USD', 'JPY', 'BHD', 'XAU', 'AAA', 'ZZZ', 'CLF']
++ACCTS = ['assets', 'assets:bank', 'assets:bank:savings', 'assets:bank:checking', 'assets:cash',
++         'assets-old', 'assets0', 'assets:yen', 'expenses', 'expenses:food', 'expenses:food:out',
++         'expenses:home:repairs', 'income:salary', 'equity:opening', 'a', 'a:b', 'a:b:c:d:e',
++         'a-b', 'a0', '1st:2nd', 'liabilities:card', 'x-:y--z', '9']
++DESCS = ['Opening', 'Café ☕  with Ana', 'Rent | paid', 'x', 'a\tb', '# not a comment',
++         '; neither', 'currency EUR 2', '  2026', 'Ünïcödé 日本語', 'trailing\r', '-5.00 EUR',
++         'A  B   C', '@']
++BAD_ACCTS = ['Assets', 'assets:', ':assets', 'assets::bank', 'assets:-x', 'as sets', 'assets_x',
++             '-a', 'a:B', 'é', 'a\tb', 'assets:bank 5.00 EUR']
++BAD_NUMS = ['', '+5', '.5', '5.', '00', '01', '0,500', '1,2345', '12,50.00', '1234,567', '1,00',
++            '1,000,', ',100', '1..2', '1.2.3', '1e5', '0x10', '--1', '-', '5,000.', '1 000',
++            '1,000,00', '-.5', '5.5.', 'abc', '1,,000', '0000', '-00', '1.0000000', '５']
++R = random.Random()
++CLEAN = False        # when set, the generator avoids deliberate mistakes
++
++
++def chance(p):
++    """A deliberate mistake, with probability p, unless the journal is to be clean."""
++    return not CLEAN and R.random() < p
++
++
++def fmt_num(v, d, exact=False):
++    """Writes v minor units of a d-decimal currency in one of the valid spellings."""
++    s = '-' if v < 0 else ''
++    if v == 0 and R.random() < 0.2:
++        s = '-'
++    v = abs(v)
++    ip, fp = divmod(v, 10 ** d)
++    out = format(ip, ',') if R.random() < 0.5 else str(ip)
++    frac = str(fp).rjust(d, '0') if d else ''
++    if not exact:
++        while frac.endswith('0') and R.random() < 0.5:
++            frac = frac[:-1]
++    if frac:
++        out += '.' + frac
++    return s + out
++
++
++def rand_amount(d):
++    r = R.random()
++    if CLEAN:
++        r *= 0.9
++    if r < 0.6:
++        return R.randint(-100000, 100000)
++    if r < 0.8:
++        return R.randint(-10 ** 9, 10 ** 9) * R.choice([1, 10 ** d])
++    if r < 0.9:
++        return R.choice([0, 1, -1, 5, 50, 125, 375, -125, 45, 15, 25, 35])
++    if r < 0.97:
++        return R.randint(-MAX, MAX)
++    return R.choice([MAX, -MAX, MAX - 1, MAX + 1, -MAX - 1, MAX + 10, 10 ** 19, 10 ** 25,
++                     2 ** 64, 2 ** 64 + 5, MAX // 2 + 1, -(MAX // 2) - 1])
++
++
++def rand_date():
++    r = R.random()
++    if r < 0.85 or CLEAN:
++        return '%04d-%02d-%02d' % (R.randint(1, 9999), R.randint(1, 12), R.randint(1, 28))
++    if r < 0.95:
++        return '%04d-%02d-%02d' % (R.choice([1900, 2000, 2024, 2026, 2100, 2400, 4, 100, 400, 0,
++                                             9999, 1]),
++                                   R.choice([0, 1, 2, 2, 2, 4, 6, 9, 11, 12, 13]),
++                                   R.choice([0, 1, 28, 29, 30, 31, 32]))
++    return R.choice(['2026-1-01', '26-01-01', '2026/01/01', '2026-01-1', '2026-01-011',
++                     '2026-01-01x', 'abcd-ef-gh', '2026-01', '', '+026-01-01', '2026-01-0a',
++                     '２026-01-01', '2026 01 01', '2026--1-01'])
++
++
++def gen_journal():
++    decl = {}
++    lines = []
++    ncodes = R.randint(1, 4)
++    codes = R.sample(CODES, ncodes)
++    for c in codes:
++        if R.random() < 0.5:
++            d = R.randint(0, 6)
++            decl[c] = d
++            lines.append('currency%s%s%s%d%s' % (' ' * R.randint(1, 3), c, ' ' * R.randint(1, 3),
++                                                d, ' ' * R.choice([0, 0, 2])))
++
++    def dec(c):
++        return decl.get(c, 2)
++
++    def noise():
++        r = R.random()
++        if r < 0.08:
++            lines.append(R.choice(['', '   ', '# comment', '; comment', '  # indented comment',
++                                   '   ; x', ' ', '#', ' ;']))
++        elif CLEAN:
++            return
++        elif r < 0.10:
++            lines.append(R.choice([
++                'currency', 'currency ', 'currency EUR', 'currency EUR 7', 'currency eur 2',
++                'currency EUR 2 x', 'currency EURO 2', 'currency EUR 02', 'currencyEUR 2',
++                'currency\tEUR 2', 'currency %s %d' % (R.choice(CODES), R.randint(0, 6)),
++                'currency %s %d' % (R.choice(CODES), R.randint(0, 6)), 'currency EU 2',
++                'Currency EUR 2', 'currency EUR -1', 'currency EUR 2.0', 'currencies']))
++        elif r < 0.115 and not CLEAN:
++            lines.append(R.choice([' assets:cash  5.00 EUR', '\tassets:cash  5.00 EUR',
++                                   '  assets:cash  5.00 EUR', 'assets:cash  5.00 EUR',
++                                   ' \tassets', '  \t', '\t', '\r', ' \r']))
++
++    for _ in range(R.randint(0, 12) if CLEAN else R.randint(0, 6)):
++        noise()
++        date = rand_date()
++        desc = R.choice(DESCS)
++        r = R.random() if not CLEAN else 1
++        if r < 0.03:
++            lines.append(date)
++        elif r < 0.05:
++            lines.append(date + '   ')
++        elif r < 0.07:
++            lines.append(date + R.choice(['\t', 'x', '-', '  \t']) + desc)
++        else:
++            lines.append(date + ' ' * R.randint(1, 3) + desc + ' ' * R.choice([0, 0, 0, 2]))
++        nposts = R.choice([2, 2, 3, 3, 4, 5] if CLEAN else [0, 1, 2, 2, 2, 2, 3, 3, 4, 5])
++        sums = {}
++        last_missing = R.random() < 0.5
++        for i in range(nposts):
++            noise()
++            indent = ' ' * R.choice([2, 2, 4, 3] if CLEAN else [2, 2, 2, 2, 4, 3, 1])
++            acct = R.choice(ACCTS)
++            if chance(0.02):
++                acct = R.choice(BAD_ACCTS)
++            is_last = i == nposts - 1
++            if is_last and last_missing or chance(0.04):
++                lines.append(indent + acct + ' ' * R.choice([0, 0, 1, 3]))
++                continue
++            code = R.choice(codes) if not chance(0.03) else R.choice(CODES + ['eur', 'EU', 'EURO'])
++            d = dec(code)
++            if is_last and sums and (CLEAN or R.random() < 0.9):
++                code = R.choice(list(sums))
++                d = dec(code)
++                amt = -sums[code]
++                if chance(0.05):
++                    amt += R.choice([1, -1])
++            else:
++                amt = rand_amount(d)
++            text = fmt_num(amt, d)
++            r = R.random() if not CLEAN else 1
++            if r < 0.03:
++                text = R.choice(BAD_NUMS)
++            elif r < 0.05:
++                text = fmt_num(amt, d, exact=True) + ('.' if d == 0 else '') + '0'
++            sep = ' ' * R.choice([2, 2, 2, 3, 5])
++            sp = lambda: ' ' * R.choice([1, 1, 1, 2, 3])
++            line = indent + acct + sep + text + sp() + code
++            wcode, weight = code, amt
++            if R.random() < 0.25 and not (is_last and sums):
++                code2 = R.choice(codes)
++                if CLEAN and code2 == code:
++                    code2 = R.choice([x for x in CODES if x != code and x not in decl])
++                r = R.random() * (0.8 if CLEAN else 1)
++                if r < 0.5:
++                    price = R.randint(0, 5000000)
++                elif r < 0.8:
++                    price = R.choice([0, 1, 500000, 250000, 125000, 1500000, 6200, 1000000,
++                                      2500000, 62500, 3])
++                elif r < 0.95:
++                    price = R.randint(0, 10 ** 13)
++                else:
++                    price = R.choice([MAX, MAX + 1, MAX - 1, 10 ** 19, R.randint(0, MAX)])
++                ptext = fmt_num(price, 6).lstrip('-')
++                if chance(0.03):
++                    ptext = R.choice(BAD_NUMS + ['-1', '-0', '0.1234567'])
++                at = '@' if not chance(0.03) else R.choice(['@@', 'at', '', '@ @'])
++                line += sp() + at + sp() + ptext + sp() + code2
++                d2 = dec(code2)
++                fr = Fraction(amt * price * 10 ** d2, 10 ** (d + 6))
++                neg = fr < 0
++                fr = abs(fr)
++                q = fr.numerator // fr.denominator
++                rem = fr - q
++                if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and q % 2 == 1):
++                    q += 1
++                wcode, weight = code2, -q if neg else q
++            if chance(0.015):
++                line += R.choice([' x', ' @', ' @ 1', ' EUR', ' ; comment', '  # c', '\t'])
++            line += ' ' * R.choice([0, 0, 0, 1, 4])
++            lines.append(line)
++            sums[wcode] = sums.get(wcode, 0) + weight
++        if CLEAN and not last_missing or CLEAN and len(sums) != 1:
++            # close every currency explicitly, dropping an unusable elided posting
++            if last_missing and nposts:
++                lines.pop()
++            for wc, sm in sums.items():
++                if sm != 0 or R.random() < 0.3:
++                    lines.append('  ' + R.choice(ACCTS) + '  ' + fmt_num(-sm, dec(wc)) + ' ' + wc)
++    noise()
++    return lines
++
++
++def gen_limits():
++    """Journals built to sit right at the 2^63-1 limits."""
++    lines = []
++    c = R.choice(['EUR', 'JPY'])
++    d = 2
++    if c == 'JPY':
++        lines.append('currency JPY 0')
++        d = 0
++    big = MAX - R.choice([0, 0, 1, 5, 100])
++    kind = R.randint(0, 7)
++    extra = R.choice([0, 1, 5, 6, 100, 101])
++    f = lambda v: fmt_num(v, d)
++    if kind == 0:      # an account passes the limit over two transactions
++        lines += ['2026-01-01 a', '  assets:bank  %s %s' % (f(big), c), '  equity:x',
++                  '2026-01-02 b', '  assets:bank  %s %s' % (f(extra), c), '  income:y']
++    elif kind == 1:    # only the parent passes it
++        lines += ['2026-01-01 a', '  assets:bank  %s %s' % (f(big), c), '  equity:x',
++                  '2026-01-02 b', '  income:y', '  assets:cash  %s %s' % (f(extra), c)]
++    elif kind == 2:    # only the journal total passes it
++        lines += ['2026-01-01 a', '  assets:bank  %s %s @ 0 USD' % (f(big), c),
++                  '  equity:x  0 USD',
++                  '2026-01-02 b', '  other:cash  %s %s @ 0 USD' % (f(extra), c), '  income:y']
++    elif kind == 3:    # running sum inside one transaction
++        lines += ['2026-01-01 a', '  a:x  %s %s' % (f(big), c), '  b:x  %s %s' % (f(extra), c),
++                  '  c:x  %s %s' % (f(-big), c), '  d:x  %s %s' % (f(-extra), c)]
++    elif kind == 4:    # running sum, order that never leaves the range
++        lines += ['2026-01-01 a', '  a:x  %s %s' % (f(big), c), '  c:x  %s %s' % (f(-big), c),
++                  '  b:x  %s %s' % (f(extra), c), '  d:x  %s %s' % (f(-extra), c)]
++    elif kind == 5:    # cost near the limit
++        p = R.choice([1000000, 1000001, 999999, 2000000, 500000, 1500000])
++        lines += ['2026-01-01 a', '  a:x  %s %s @ %s USD' % (f(big), c, fmt_num(p, 6)), '  b:x']
++    elif kind == 6:    # negative side
++        lines += ['2026-01-01 a', '  assets:bank  %s %s' % (f(-big), c), '  equity:x',
++                  '2026-01-02 b', '  assets:bank  %s %s' % (f(-extra), c), '  income:y']
++    else:              # own balance of a parent that also has children
++        lines += ['2026-01-01 a', '  assets  %s %s' % (f(big), c), '  equity:x',
++                  '2026-01-02 b', '  assets:bank  %s %s' % (f(-extra), c), '  income:y',
++                  '2026-01-03 c', '  assets  %s %s' % (f(extra), c), '  income:z']
++    return lines
++
++
++def mutate(text):
++    b = bytearray(text)
++    for _ in range(R.choice([1, 1, 1, 2, 3])):
++        if not b:
++            break
++        i = R.randrange(len(b))
++        r = R.random()
++        ch = R.choice(b' \t\r\n#;:,.-@0123456789aAZz\x00\xc3')
++        if r < 0.4:
++            b[i] = ch
++        elif r < 0.7:
++            b.insert(i, ch)
++        elif r < 0.9:
++            del b[i]
++        else:
++            j = R.randrange(len(b))
++            b[i], b[j] = b[j], b[i]
++    return bytes(b)
++
++
++def gen_file():
++    global CLEAN
++    CLEAN = R.random() < 0.6
++    lines = gen_limits() if R.random() < 0.08 else gen_journal()
++    r = R.random()
++    nl = '\r\n' if r < 0.15 else '\n'
++    text = nl.join(lines)
++    if lines and R.random() < 0.85:
++        text += nl
++    data = text.encode()
++    if r > 0.9:
++        # mixed line endings
++        data = b''.join(l + (b'\r\n' if R.random() < 0.3 else b'\n')
++                        for l in data.split(b'\n')[:-1]) + data.split(b'\n')[-1]
++    if chance(0.3):
++        data = mutate(data)
++    return data
++
++
++def gen_args():
++    acct = lambda: R.choice(ACCTS + ['assets', 'expenses', 'a', 'nothing', 'ass', 'assets:',
++                                     'assets:b', '', 'Assets', 'a:b:c'])
++    r = R.random()
++    if r < 0.2:
++        args = ['check', 'j.txt']
++    elif r < 0.6:
++        args = ['balance', 'j.txt']
++        opts = []
++        if R.random() < 0.5:
++            opts.append(['--depth', str(R.choice([1, 1, 2, 2, 3, 4, 9, 100]))])
++        if R.random() < 0.5:
++            opts.append([acct()])
++        R.shuffle(opts)
++        for o in opts:
++            args += o
++    else:
++        args = ['register', 'j.txt', acct()]
++    if R.random() < 0.06:
++        args = R.choice([
++            [], ['check'], ['balance'], ['register'], ['register', 'j.txt'],
++            ['check', 'j.txt', 'x'], ['register', 'j.txt', 'a', 'b'], ['report', 'j.txt'],
++            ['balance', 'j.txt', '--depth'], ['balance', 'j.txt', '--depth', '0'],
++            ['balance', 'j.txt', '--depth', '-1'], ['balance', 'j.txt', '--depth', 'x'],
++            ['balance', 'j.txt', '--depth', '1x'], ['balance', 'j.txt', '--depth', ''],
++            ['balance', 'j.txt', '--depth', '1', '--depth', '2'],
++            ['balance', 'j.txt', 'a', 'b'], ['balance', 'j.txt', '-x'],
++            ['balance', 'j.txt', '--depth=1'], ['balance', 'j.txt', 'a', '--deep', '1'],
++            ['balance', 'j.txt', '--depth', '01', 'assets'],
++            ['balance', 'j.txt', '--depth', '99999999999999999999999999'],
++            ['balance', 'j.txt', '--depth', '00'], ['balance', 'j.txt', '--', 'a'],
++            ['balance', 'j.txt', '-'], ['Check', 'j.txt'], ['check', 'missing.txt'],
++            ['balance', 'missing.txt', '--depth', '2'], ['register', 'missing.txt', 'a'],
++            ['bogus', 'missing.txt'], ['check', 'missing.txt', 'extra'], [''],
++            ['balance', 'j.txt', 'a', '--depth', '2'], ['balance', 'j.txt', '--depth', '+1'],
++            ['balance', 'j.txt', '--depth', ' 1'], ['checks', 'j.txt'], ['chec', 'j.txt'],
++        ])
++    return args
++
++
++def main():
++    cases = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.SystemRandom().randrange(10 ** 9)
++    R.seed(seed)
++    stats = {}
++    fails = 0
++    for n in range(cases):
++        data = gen_file()
++        files = {'j.txt': data}
++        for args in (gen_args(), gen_args()):
++            out, code, kind = ref.run(args, files)
++            key = 'ok' if kind is None else kind if isinstance(kind, str) else 'line error'
++            stats[key] = stats.get(key, 0) + 1
++            bad = harness.compare(args, files, out, code, harness.expected_prefix(kind))
++            if bad:
++                fails += 1
++                print('FAIL (seed %d, case %d)\n%s\n' % (seed, n, bad))
++                if fails >= 10:
++                    print('too many failures')
++                    sys.exit(1)
++    print('seed %d: %d runs, %d failures, outcomes %r' % (seed, 2 * cases, fails, stats))
++    sys.exit(1 if fails else 0)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/harness.py b/tests/harness.py
+new file mode 100644
+index 0000000..6274041
+--- /dev/null
++++ b/tests/harness.py
+@@ -0,0 +1,53 @@
++"""Shared helpers: run build/tally on a case inside a scratch directory."""
++import os
++import shutil
++import subprocess
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++BIN = os.path.join(ROOT, 'build', 'tally')
++
++
++def run_bin(args, files, stdin=None):
++    d = tempfile.mkdtemp(prefix='tally-', dir=os.environ.get('TMPDIR'))
++    try:
++        for name, content in files.items():
++            if isinstance(content, str):
++                content = content.encode()
++            with open(os.path.join(d, name), 'wb') as f:
++                f.write(content)
++        p = subprocess.run([BIN] + list(args), cwd=d, input=stdin or b'',
++                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
++        return p.stdout, p.returncode, p.stderr
++    finally:
++        shutil.rmtree(d, ignore_errors=True)
++
++
++def expected_prefix(kind):
++    if kind is None:
++        return b''
++    if kind == 'usage':
++        return b'usage:'
++    if kind == 'cannot':
++        return b'error: cannot read '
++    return b'error: line %d: ' % kind
++
++
++def compare(args, files, exp_out, exp_code, exp_prefix):
++    """Returns None when the binary agrees, else a description."""
++    out, code, err = run_bin(args, files)
++    problems = []
++    if out != exp_out:
++        problems.append('stdout\n  got      %r\n  expected %r' % (out, exp_out))
++    if code != exp_code:
++        problems.append('exit %r, expected %r' % (code, exp_code))
++    if exp_prefix:
++        if not err.startswith(exp_prefix):
++            problems.append('stderr %r does not start with %r' % (err, exp_prefix))
++        if err.count(b'\n') != 1 or not err.endswith(b'\n'):
++            problems.append('stderr is not exactly one line: %r' % err)
++    elif err:
++        problems.append('unexpected stderr %r' % err)
++    if problems:
++        return 'args %r\nfiles %r\n%s' % (args, files, '\n'.join(problems))
++    return None
+diff --git a/tests/ref.py b/tests/ref.py
+new file mode 100644
+index 0000000..4ed14e7
+--- /dev/null
++++ b/tests/ref.py
+@@ -0,0 +1,319 @@
++"""Reference model of tally, written straight from README.md.
++
++Only used by the tests, to cross-check the assembly program.
++run(args, files) -> (stdout bytes, exit code, kind) where kind is
++None, "usage", "cannot" or the offending line number.
++"""
++import re
++from fractions import Fraction
++
++MAX = 9223372036854775807
++
++
++class LineError(Exception):
++    def __init__(self, line, msg):
++        super().__init__(msg)
++        self.line = line
++
++
++class Usage(Exception):
++    pass
++
++
++NUM_RE = re.compile(rb'(-?)(0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.([0-9]+))?\Z')
++CODE_RE = re.compile(rb'[A-Z]{3}\Z')
++ACCT_RE = re.compile(rb'[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*\Z')
++DATE_RE = re.compile(rb'([0-9]{4})-([0-9]{2})-([0-9]{2})')
++
++
++def check_range(v, line):
++    if v < -MAX or v > MAX:
++        raise LineError(line, 'amount too large')
++
++
++def round_half_even(fr):
++    sign = -1 if fr < 0 else 1
++    fr = abs(fr)
++    q = fr.numerator // fr.denominator
++    rem = fr - q
++    if rem > Fraction(1, 2) or (rem == Fraction(1, 2) and q % 2 == 1):
++        q += 1
++    return sign * q
++
++
++class Journal:
++    def __init__(self):
++        self.decl = {}
++        self.used = set()
++        self.txns = []
++        self.cur = None
++        self.own = {}
++        self.roll = {}
++        self.total = {}
++
++    def decimals(self, code):
++        return self.decl.get(code, 2)
++
++    def number(self, word, maxfrac, signed, line):
++        m = NUM_RE.match(word)
++        if not m:
++            raise LineError(line, 'bad number')
++        if m.group(1) and not signed:
++            raise LineError(line, 'signed price')
++        frac = m.group(3) or b''
++        if len(frac) > maxfrac:
++            raise LineError(line, 'too many decimals')
++        v = int(m.group(2).replace(b',', b'') + frac + b'0' * (maxfrac - len(frac)))
++        check_range(v, line)
++        return -v if m.group(1) else v
++
++    def finish(self):
++        t = self.cur
++        if t is None:
++            return
++        self.cur = None
++        posts = t['posts']
++        hl = t['line']
++        if len(posts) < 2:
++            raise LineError(hl, 'too few postings')
++        missing = [p for p in posts if p['amt'] is None]
++        if len(missing) > 1:
++            raise LineError(hl, 'more than one missing amount')
++        sums = {}
++        for p in posts:
++            if p['amt'] is None:
++                continue
++            wc, w = p['weight']
++            sums[wc] = sums.get(wc, 0) + w
++            check_range(sums[wc], hl)
++        if missing:
++            if len(sums) != 1:
++                raise LineError(hl, 'cannot infer')
++            (c, s), = sums.items()
++            missing[0]['amt'] = (c, -s)
++            missing[0]['weight'] = (c, -s)
++            sums[c] = 0
++        for c, s in sums.items():
++            if s != 0:
++                raise LineError(hl, 'unbalanced')
++        for p in posts:
++            c, a = p['amt']
++            name = p['acct']
++            k = (name, c)
++            self.own[k] = self.own.get(k, 0) + a
++            check_range(self.own[k], p['line'])
++            parts = name.split(b':')
++            for i in range(1, len(parts) + 1):
++                k = (b':'.join(parts[:i]), c)
++                self.roll[k] = self.roll.get(k, 0) + a
++                check_range(self.roll[k], p['line'])
++            self.total[c] = self.total.get(c, 0) + a
++            check_range(self.total[c], p['line'])
++        self.txns.append(t)
++
++    def parse(self, data):
++        if data == b'':
++            lines = []
++        else:
++            lines = data.split(b'\n')
++            if lines[-1] == b'':
++                had_lf = [True] * (len(lines) - 1)
++                lines.pop()
++            else:
++                had_lf = [True] * (len(lines) - 1) + [False]
++            lines = [l[:-1] if (h and l.endswith(b'\r')) else l for l, h in zip(lines, had_lf)]
++        for n, line in enumerate(lines, 1):
++            stripped = line.lstrip(b' ')
++            if stripped == b'':
++                continue
++            if stripped[:1] in (b'#', b';'):
++                continue
++            if line[:1] == b' ':
++                self.posting(line, n)
++            elif line == b'currency' or line.startswith(b'currency '):
++                self.finish()
++                self.directive(line, n)
++            else:
++                self.finish()
++                self.header(line, n)
++        self.finish()
++
++    def directive(self, line, n):
++        words = line.rstrip(b' ').split(b' ')
++        words = [w for w in words if w != b'']
++        if len(words) != 3 or not CODE_RE.match(words[1]):
++            raise LineError(n, 'bad directive')
++        if not re.match(rb'[0-6]\Z', words[2]):
++            raise LineError(n, 'bad decimals')
++        code = words[1]
++        if code in self.decl or code in self.used:
++            raise LineError(n, 'declared twice or after use')
++        self.decl[code] = int(words[2])
++
++    def header(self, line, n):
++        m = DATE_RE.match(line)
++        if not m:
++            raise LineError(n, 'bad date')
++        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
++        if y < 1 or mo < 1 or mo > 12 or d < 1:
++            raise LineError(n, 'bad date')
++        leap = y % 4 == 0 and (y % 100 != 0 or y % 400 == 0)
++        dim = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1]
++        if d > dim:
++            raise LineError(n, 'bad date')
++        rest = line[10:]
++        if rest[:1] != b' ':
++            raise LineError(n, 'bad header')
++        desc = rest.strip(b' ')
++        if desc == b'':
++            raise LineError(n, 'empty description')
++        self.cur = {'line': n, 'date': line[:10], 'desc': desc, 'posts': []}
++
++    def posting(self, line, n):
++        if not line.startswith(b'  '):
++            raise LineError(n, 'one space')
++        if self.cur is None:
++            raise LineError(n, 'posting outside transaction')
++        body = line.strip(b' ')
++        i = body.find(b'  ')
++        if i < 0:
++            acct, rest = body, b''
++        else:
++            acct, rest = body[:i], body[i:]
++        if not ACCT_RE.match(acct):
++            raise LineError(n, 'bad account')
++        words = [w for w in rest.split(b' ') if w != b'']
++        p = {'line': n, 'acct': acct, 'amt': None, 'weight': None}
++        if len(words) == 0:
++            pass
++        elif len(words) in (2, 5):
++            code = words[1]
++            if not CODE_RE.match(code):
++                raise LineError(n, 'bad code')
++            self.used.add(code)
++            d1 = self.decimals(code)
++            amt = self.number(words[0], d1, True, n)
++            p['amt'] = (code, amt)
++            p['weight'] = (code, amt)
++            if len(words) == 5:
++                if words[2] != b'@':
++                    raise LineError(n, 'bad shape')
++                code2 = words[4]
++                if not CODE_RE.match(code2):
++                    raise LineError(n, 'bad code')
++                if code2 == code:
++                    raise LineError(n, 'same currency')
++                self.used.add(code2)
++                d2 = self.decimals(code2)
++                price = self.number(words[3], 6, False, n)
++                cost = round_half_even(
++                    Fraction(amt, 10 ** d1) * Fraction(price, 10 ** 6) * 10 ** d2)
++                check_range(cost, n)
++                p['weight'] = (code2, cost)
++        else:
++            raise LineError(n, 'bad shape')
++        self.cur['posts'].append(p)
++
++    def fmt(self, code, v):
++        d = self.decimals(code)
++        s = '-' if v < 0 else ''
++        v = abs(v)
++        ip, fp = divmod(v, 10 ** d)
++        out = s + format(ip, ',')
++        if d:
++            out += '.' + str(fp).rjust(d, '0')
++        return (out + ' ').encode() + code
++
++
++def matches(name, acct):
++    return acct is None or name == acct or name.startswith(acct + b':')
++
++
++def parse_args(args):
++    if not args:
++        raise Usage()
++    cmd = args[0]
++    if cmd == b'check':
++        if len(args) != 2:
++            raise Usage()
++        return cmd, args[1], None, None
++    if cmd == b'register':
++        if len(args) != 3:
++            raise Usage()
++        return cmd, args[1], args[2], None
++    if cmd == b'balance':
++        if len(args) < 2:
++            raise Usage()
++        depth = None
++        acct = None
++        i = 2
++        while i < len(args):
++            a = args[i]
++            if a == b'--depth':
++                if depth is not None or i + 1 >= len(args):
++                    raise Usage()
++                if not re.match(rb'[0-9]+\Z', args[i + 1]) or int(args[i + 1]) < 1:
++                    raise Usage()
++                depth = int(args[i + 1])
++                i += 2
++            elif a.startswith(b'-'):
++                raise Usage()
++            else:
++                if acct is not None:
++                    raise Usage()
++                acct = a
++                i += 1
++        return cmd, args[1], acct, depth
++    raise Usage()
++
++
++def run(args, files):
++    args = [a.encode() if isinstance(a, str) else a for a in args]
++    try:
++        cmd, fname, acct, depth = parse_args(args)
++    except Usage:
++        return b'', 2, 'usage'
++    key = fname.decode('utf-8', 'surrogateescape')
++    if key not in files:
++        return b'', 2, 'cannot'
++    data = files[key]
++    if isinstance(data, str):
++        data = data.encode()
++    j = Journal()
++    try:
++        j.parse(data)
++    except LineError as e:
++        return b'', 1, e.line
++    out = []
++    if cmd == b'check':
++        n = len(j.txns)
++        out.append(b'ok: %d transaction%s' % (n, b'' if n == 1 else b's'))
++    elif cmd == b'balance':
++        bal = {}
++        for (name, c), v in j.own.items():
++            if not matches(name, acct):
++                continue
++            if depth is not None:
++                name = b':'.join(name.split(b':')[:depth])
++            bal[(name, c)] = bal.get((name, c), 0) + v
++        totals = {}
++        for (name, c) in sorted(bal):
++            v = bal[(name, c)]
++            if v == 0:
++                continue
++            out.append(name + b'  ' + j.fmt(c, v))
++            totals[c] = totals.get(c, 0) + v
++        for c in sorted(totals):
++            out.append(b'TOTAL  ' + j.fmt(c, totals[c]))
++    else:
++        running = {}
++        for t in j.txns:
++            for p in t['posts']:
++                if not matches(p['acct'], acct):
++                    continue
++                c, a = p['amt']
++                running[c] = running.get(c, 0) + a
++                out.append(t['date'] + b' ' + t['desc'] + b' | ' + p['acct'] + b' | ' +
++                           j.fmt(c, a) + b' | ' +
++                           b', '.join(j.fmt(k, running[k]) for k in sorted(running)))
++    return b''.join(l + b'\n' for l in out), 0, None
+diff --git a/tests/run_all.sh b/tests/run_all.sh
+new file mode 100644
+index 0000000..c1456fd
+--- /dev/null
++++ b/tests/run_all.sh
+@@ -0,0 +1,10 @@
++#!/bin/sh
++# Builds build/tally and runs every test: the examples, the hand-written cases,
++# the large inputs, and a round of differential fuzzing against tests/ref.py.
++set -e
++cd "$(dirname "$0")/.."
++sh build.sh
++python3 tests/run_examples.py
++python3 tests/cases.py
++python3 tests/stress.py
++python3 tests/fuzz.py "${1:-3000}"
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+new file mode 100644
+index 0000000..4bf2ddf
+--- /dev/null
++++ b/tests/run_examples.py
+@@ -0,0 +1,29 @@
++"""Runs every examples/*.json against build/tally, and against the reference model."""
++import glob
++import json
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import harness
++import ref
++
++fails = 0
++paths = sorted(glob.glob(os.path.join(harness.ROOT, 'examples', '*.json')))
++for path in paths:
++    with open(path, encoding='utf-8') as f:
++        case = json.load(f)
++    prefix = (case['stderr_prefix'] or '').encode()
++    bad = harness.compare(case['args'], case['files'], case['stdout'].encode(),
++                          case['exit'], prefix)
++    if bad:
++        fails += 1
++        print('FAIL %s\n%s' % (case['name'], bad))
++    # the model must agree with the examples too, or the fuzzer is worthless
++    out, code, kind = ref.run(case['args'], case['files'])
++    if out != case['stdout'].encode() or code != case['exit'] or \
++            not harness.expected_prefix(kind).startswith(prefix):
++        fails += 1
++        print('MODEL DISAGREES %s: %r %r %r' % (case['name'], out, code, kind))
++print('%d examples, %d failures' % (len(paths), fails))
++sys.exit(1 if fails else 0)
+diff --git a/tests/stress.py b/tests/stress.py
+new file mode 100644
+index 0000000..4ca795c
+--- /dev/null
++++ b/tests/stress.py
+@@ -0,0 +1,110 @@
++"""Large inputs: many accounts (hash table, sort), many currencies, output well past the
++64 KiB buffer, long lines, deep account names. Compared against the reference model.
++
++usage: python3 tests/stress.py
++"""
++import os
++import random
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import harness
++import ref
++
++R = random.Random(7)
++fails = 0
++
++
++def check(name, args_list, data):
++    global fails
++    files = {'j': data}
++    for args in args_list:
++        out, code, kind = ref.run(args, files)
++        bad = harness.compare(args, files, out, code, harness.expected_prefix(kind))
++        if bad:
++            fails += 1
++            print('FAIL %s %r\n%s\n' % (name, args, bad[:3000]))
++        else:
++            print('ok   %s %r (%d bytes in, %d out, exit %d)' % (name, args, len(data), len(out), code))
++
++
++def seg():
++    alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789-'
++    return R.choice(alphabet[:36]) + ''.join(R.choice(alphabet) for _ in range(R.randint(0, 6)))
++
++
++# 1. many accounts, random names, several currencies
++lines = ['currency JPY 0', 'currency BHD 3']
++names = set()
++while len(names) < 30000:
++    names.add(':'.join(seg() for _ in range(R.randint(1, 5))))
++names = sorted(names)
++R.shuffle(names)
++for i in range(0, len(names), 3):
++    grp = names[i:i + 3]
++    cur = R.choice(['EUR', 'JPY', 'BHD', 'USD'])
++    lines.append('%04d-%02d-%02d Transaction number %d' % (R.randint(1, 9999), R.randint(1, 12),
++                                                         R.randint(1, 28), i))
++    for n in grp:
++        lines.append('  %s  %d %s' % (n, R.randint(-10 ** 6, 10 ** 6), cur))
++    lines.append('  equity:balancing')
++data = ('\n'.join(lines) + '\n').encode()
++top = names[0].split(':')[0]
++check('many accounts', [['check', 'j'], ['balance', 'j'], ['balance', 'j', '--depth', '1'],
++                        ['balance', 'j', '--depth', '2'], ['balance', 'j', '--depth', '3', top],
++                        ['balance', 'j', top], ['register', 'j', 'equity'],
++                        ['register', 'j', top], ['balance', 'j', 'equity:balancing']], data)
++
++# 2. every one of a few thousand currencies, in one account and one transaction each
++codes = [a + b + c for a in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' for b in 'AMZ' for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
++R.shuffle(codes)
++lines = []
++for i, c in enumerate(codes):
++    if i % 3 == 0:
++        lines.append('currency %s %d' % (c, i % 7))
++for i, c in enumerate(codes):
++    lines.append('2026-01-01 Buy %s' % c)
++    lines.append('  wallet:sub%d  1 %s' % (i % 5, c))
++    lines.append('  wallet:sub%d  2 %s' % ((i + 1) % 5, c))
++    lines.append('  source')
++data = ('\n'.join(lines) + '\n').encode()
++check('many currencies', [['balance', 'j'], ['balance', 'j', '--depth', '1'],
++                          ['balance', 'j', 'wallet', '--depth', '1'], ['register', 'j', 'wallet:sub1'],
++                          ['check', 'j']], data)
++
++# 3. one transaction with thousands of postings in thousands of currencies
++lines = ['2026-01-01 Wide']
++for c in codes[:1500]:
++    lines.append('  in  5 %s' % c)
++    lines.append('  out:%s  -5 %s' % (c.lower(), c))
++data = ('\n'.join(lines) + '\n').encode()
++check('wide transaction', [['check', 'j'], ['balance', 'j', '--depth', '1'], ['register', 'j', 'in']], data)
++
++# 4. very long lines: description, account name, deep nesting, long comment, long blank
++deep = ':'.join(['s%d' % (i % 10) for i in range(20000)])
++long_seg = 'x' * 200000
++lines = ['#' + '#' * 300000, ' ' * 300000,
++         '2026-01-01 ' + 'long description ' * 20000,
++         '  ' + deep + '  1 EUR',
++         '  ' + long_seg + '  2 EUR',
++         '  ' + ' ' * 100000 + 'far' + ' ' * 100000 + '-3' + ' ' * 1000 + 'EUR' + ' ' * 5000]
++data = ('\n'.join(lines) + '\n').encode()
++check('long lines', [['check', 'j'], ['balance', 'j'], ['balance', 'j', '--depth', '2'],
++                     ['balance', 'j', '--depth', '19999'], ['register', 'j', 's0'],
++                     ['register', 'j', 'far'], ['balance', 'j', 's0:s1']], data)
++
++# 5. a big plain journal, CRLF, no final newline
++lines = []
++for i in range(60000):
++    lines.append('2026-%02d-%02d Shop %d' % (i % 12 + 1, i % 28 + 1, i))
++    lines.append('  expenses:cat%d:sub%d  %d.%02d EUR' % (i % 17, i % 5, i % 1000, i % 100))
++    lines.append('  assets:bank:acct%d' % (i % 3))
++data = '\r\n'.join(lines).encode()
++check('big journal', [['check', 'j'], ['balance', 'j'], ['balance', 'j', '--depth', '2'],
++                      ['register', 'j', 'assets:bank:acct1'], ['register', 'j', 'expenses']], data)
++
++# 6. error on the last line of a big file
++check('late error', [['check', 'j'], ['register', 'j', 'assets']], data + b'\r\n  oops  1 EURO')
++
++print('%d failures' % fails)
++sys.exit(1 if fails else 0)
