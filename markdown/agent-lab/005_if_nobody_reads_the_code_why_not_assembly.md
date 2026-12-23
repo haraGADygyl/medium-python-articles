@@ -1,4 +1,4 @@
-# If Nobody Reads the Code, Why Not Assembly? I Had Claude Code Find Out
+# I Had Claude Code Maintain Four Programs in Pure Assembly. Every Test Passed. The Benchmark Didn't.
 
 #### Three models built and maintained four programs in pure x86-64 assembly and in C, 288 times. The assembly passed nearly every test and ran as fast as C, for twice the money. What the tests missed is the reason not to do it
 
