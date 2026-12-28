@@ -1,0 +1,1047 @@
+diff --git a/main.py b/main.py
+index fb3d081..28f33f9 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,10 @@
+ import sys
+ 
++from tally import run
++
+ 
+ def main() -> None:
+-    sys.exit("not implemented yet")
++    sys.exit(run(sys.argv[1:]))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tally.py b/tally.py
+new file mode 100644
+index 0000000..01a198f
+--- /dev/null
++++ b/tally.py
+@@ -0,0 +1,767 @@
++"""tally: validate a plain-text double-entry journal and report on it."""
++
++import os
++import posixpath
++import re
++import sys
++from dataclasses import dataclass, field
++
++MAX = 9_223_372_036_854_775_807
++PRICE_DIGITS = 6
++
++ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*")
++CODE_RE = re.compile(r"[A-Z]{3}")
++KEY_RE = re.compile(r"[a-z][a-z0-9-]*")
++FILTER_RE = re.compile(r"([a-z][a-z0-9-]*)(?:(=|!=)(.+))?", re.DOTALL)
++DATE_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
++NUMBER_RE = re.compile(
++    r"(-?)(0|[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]*)(?:\.([0-9]+))?"
++)
++
++USAGE = """usage: tally check FILE
++       tally balance FILE [--depth N] [--where FILTER]... [--begin DATE] [--end DATE] [ACCOUNT]
++       tally register FILE ACCOUNT [--where FILTER]... [--begin DATE] [--end DATE] [--period P]
++       tally meta FILE KEY [--where FILTER]... [ACCOUNT]
++       tally files FILE
++       tally lots FILE [--end DATE] [ACCOUNT]
++       tally gains FILE [--begin DATE] [--end DATE] [ACCOUNT]"""
++
++
++class UsageError(Exception):
++    pass
++
++
++class CannotRead(Exception):
++    pass
++
++
++class Invalid(Exception):
++    """A journal error; `path` is None for errors in FILE itself."""
++
++    def __init__(self, path: str | None, line: int, message: str) -> None:
++        super().__init__(message)
++        self.path = path
++        self.line = line
++        self.message = message
++
++
++class LineError(Exception):
++    """An error in the line being read; the reader adds the location."""
++
++
++# ---------------------------------------------------------------- model
++
++
++@dataclass
++class Posting:
++    line: int
++    account: str
++    amount: int | None = None  # minor units; None until inferred or assigned
++    code: str | None = None
++    weight: int | None = None
++    weight_code: str | None = None
++    assigned: int | None = None  # target balance of an assignment
++    balance: int | None = None  # asserted balance
++    balance_code: str | None = None
++    cost: int | None = None  # lot cost in millionths
++    cost_code: str | None = None
++    basis: int | None = None  # set, with proceeds, on a priced sale
++    proceeds: int | None = None
++    meta: dict[str, str] = field(default_factory=dict)
++
++
++@dataclass
++class Transaction:
++    path: str | None
++    line: int
++    date: str
++    description: str
++    postings: list[Posting] = field(default_factory=list)
++    meta: dict[str, str] = field(default_factory=dict)
++
++    def metadata(self, posting: Posting) -> dict[str, str]:
++        return {**self.meta, **posting.meta}
++
++
++@dataclass
++class Journal:
++    transactions: list[Transaction]  # in date order once loaded
++    decimals: dict[str, int]
++    files: list[list]  # [display path, transaction count], in first-read order
++
++    def money(self, amount: int, code: str) -> str:
++        return f"{format_number(amount, self.decimals.get(code, 2))} {code}"
++
++
++# ---------------------------------------------------------------- values
++
++
++def valid_date(text: str) -> bool:
++    match = DATE_RE.fullmatch(text)
++    if not match:
++        return False
++    year, month, day = map(int, match.groups())
++    if year < 1 or not 1 <= month <= 12:
++        return False
++    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
++    days = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
++    return 1 <= day <= days[month - 1]
++
++
++def in_range(value: int) -> int:
++    if not -MAX <= value <= MAX:
++        raise LineError("amount too large")
++    return value
++
++
++def parse_number(text: str, decimals: int, signed: bool = True) -> int:
++    """Return `text` as an integer count of 10**-decimals."""
++    match = NUMBER_RE.fullmatch(text)
++    if not match or (match[1] and not signed):
++        raise LineError("invalid number")
++    fraction = match[3] or ""
++    if len(fraction) > decimals:
++        raise LineError("too many decimals")
++    integer = match[2].replace(",", "")
++    # Checked before int(), which refuses very long digit strings.
++    if len(integer) > 19:
++        raise LineError("amount too large")
++    value = in_range(int(integer + fraction.ljust(decimals, "0")))
++    return -value if match[1] else value
++
++
++def round_half_even(numerator: int, denominator: int) -> int:
++    quotient, remainder = divmod(numerator, denominator)
++    twice = 2 * remainder
++    if twice > denominator or (twice == denominator and quotient % 2):
++        quotient += 1
++    return quotient
++
++
++def format_number(value: int, decimals: int) -> str:
++    sign = "-" if value < 0 else ""
++    integer, fraction = divmod(abs(value), 10**decimals)
++    text = f"{sign}{integer:,}"
++    if decimals:
++        text += f".{fraction:0{decimals}d}"
++    return text
++
++
++def format_cost(cost: int, min_decimals: int) -> str:
++    integer, fraction = divmod(cost, 10**PRICE_DIGITS)
++    digits = f"{fraction:0{PRICE_DIGITS}d}".rstrip("0").ljust(min_decimals, "0")
++    return f"{integer:,}.{digits}" if digits else f"{integer:,}"
++
++
++def parents(account: str):
++    """Yield the account and every parent of it."""
++    yield account
++    end = account.rfind(":")
++    while end >= 0:
++        yield account[:end]
++        end = account.rfind(":", 0, end)
++
++
++# ---------------------------------------------------------------- reading
++
++
++def read_lines(path: str) -> list[str]:
++    try:
++        with open(path, "rb") as handle:
++            text = handle.read().decode("utf-8")
++    except (OSError, ValueError) as error:
++        raise CannotRead(path) from error
++    lines = text.split("\n")
++    last = lines.pop()
++    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
++    if last:
++        lines.append(last)
++    return lines
++
++
++def file_identity(path: str) -> tuple[int, int]:
++    try:
++        status = os.stat(path)
++    except (OSError, ValueError) as error:
++        raise CannotRead(path) from error
++    return status.st_dev, status.st_ino
++
++
++@dataclass
++class Source:
++    """A file that is being read."""
++
++    os_path: str  # path used to open it and to resolve its includes
++    relative: str  # normalised path relative to the directory of FILE
++    shown: str | None  # error prefix; None for FILE itself
++    identity: tuple[int, int]
++    lines: list[str]
++    entry: list  # its row in Journal.files
++    position: int = 0
++
++
++class Reader:
++    def __init__(self, path: str) -> None:
++        self.base = os.path.dirname(path)
++        lines = read_lines(path)
++        identity = file_identity(path)
++        name = os.path.basename(path)
++        entry = [name, 0]
++        self.journal = Journal([], {}, [entry])
++        self.entries = {identity: entry}
++        self.used: set[str] = set()
++        self.current: Transaction | None = None
++        self.stack = [Source(path, name, None, identity, lines, entry)]
++        self.reading = {identity}
++
++    def read(self) -> Journal:
++        # An explicit stack, so that long include chains cannot overflow.
++        while self.stack:
++            source = self.stack[-1]
++            if source.position == len(source.lines):
++                self.finish_transaction()
++                self.reading.discard(source.identity)
++                self.stack.pop()
++                continue
++            line = source.lines[source.position]
++            source.position += 1
++            try:
++                self.read_line(source, source.position, line)
++            except LineError as error:
++                raise Invalid(source.shown, source.position, str(error)) from None
++        return self.journal
++
++    def read_line(self, source: Source, number: int, line: str) -> None:
++        content = line.lstrip(" ")
++        if not content or content[0] in "#;":
++            return
++        if line[0] == " ":
++            self.read_indented(number, line, content)
++            return
++        self.finish_transaction()
++        word = line.split(" ", 1)[0]
++        if word == "currency":
++            self.read_currency(line)
++        elif word == "include":
++            self.read_include(source, line[len(word) :].strip(" "))
++        else:
++            self.read_header(source, number, line)
++
++    def read_currency(self, line: str) -> None:
++        words = [word for word in line.split(" ") if word]
++        if (
++            len(words) != 3
++            or not CODE_RE.fullmatch(words[1])
++            or words[2] not in ("0", "1", "2", "3", "4", "5", "6")
++        ):
++            raise LineError("invalid currency directive")
++        code = words[1]
++        if code in self.journal.decimals:
++            raise LineError(f"currency {code} declared twice")
++        if code in self.used:
++            raise LineError(f"currency {code} declared after use")
++        self.journal.decimals[code] = int(words[2])
++
++    def read_include(self, source: Source, target: str) -> None:
++        if not target:
++            raise LineError("include without a path")
++        os_path = os.path.join(os.path.dirname(source.os_path), target)
++        if posixpath.isabs(target):
++            relative = os.path.relpath(target, self.base or ".")
++        else:
++            joined = posixpath.join(posixpath.dirname(source.relative), target)
++            relative = posixpath.normpath(joined)
++        try:
++            identity = file_identity(os_path)
++            if identity in self.reading:
++                raise LineError("include cycle")
++            lines = read_lines(os_path)
++        except CannotRead:
++            raise LineError("cannot read included file") from None
++        entry = self.entries.get(identity)
++        if entry is None:
++            entry = self.entries[identity] = [relative, 0]
++            self.journal.files.append(entry)
++        self.reading.add(identity)
++        self.stack.append(
++            Source(os_path, relative, entry[0], identity, lines, entry)
++        )
++
++    def read_header(self, source: Source, number: int, line: str) -> None:
++        date, rest = line[:10], line[10:]
++        if not valid_date(date):
++            raise LineError("invalid date or unknown line")
++        description = rest.strip(" ")
++        if not rest.startswith(" ") or not description:
++            raise LineError("invalid header")
++        self.current = Transaction(source.shown, number, date, description)
++        self.journal.transactions.append(self.current)
++        source.entry[1] += 1
++
++    def read_indented(self, number: int, line: str, content: str) -> None:
++        if not line.startswith("  "):
++            raise LineError("indentation needs at least two spaces")
++        transaction = self.current
++        if transaction is None:
++            raise LineError("line outside a transaction")
++        word = content.split(" ", 1)[0]
++        if word.endswith(":"):
++            key = word[:-1]
++            value = content[len(word) :].strip(" ")
++            if not KEY_RE.fullmatch(key):
++                raise LineError("invalid metadata key")
++            if not value:
++                raise LineError("empty metadata value")
++            postings = transaction.postings
++            meta = postings[-1].meta if postings else transaction.meta
++            if key in meta:
++                raise LineError(f"duplicate metadata key {key}")
++            meta[key] = value
++        else:
++            transaction.postings.append(
++                self.read_posting(number, content.rstrip(" "))
++            )
++
++    def use(self, code: str) -> int:
++        """Record a use of a currency and return its decimals."""
++        if not CODE_RE.fullmatch(code):
++            raise LineError("invalid currency code")
++        self.used.add(code)
++        return self.journal.decimals.get(code, 2)
++
++    def read_posting(self, number: int, text: str) -> Posting:
++        gap = text.find("  ")
++        account = text if gap < 0 else text[:gap]
++        if not ACCOUNT_RE.fullmatch(account):
++            raise LineError("invalid account name")
++        words = [] if gap < 0 else [w for w in text[gap:].split(" ") if w]
++        posting = Posting(number, account)
++        if not words:
++            return posting
++
++        if words[0] == "=":
++            if len(words) != 3:
++                raise LineError("invalid posting")
++            posting.code = posting.weight_code = posting.balance_code = words[2]
++            posting.assigned = parse_number(words[1], self.use(words[2]))
++            return posting
++
++        if len(words) < 2:
++            raise LineError("invalid posting")
++        code = words[1]
++        decimals = self.use(code)
++        amount = parse_number(words[0], decimals)
++        posting.amount = posting.weight = amount
++        posting.code = posting.weight_code = code
++        rest = words[2:]
++
++        if rest and rest[0].startswith("{"):
++            if len(rest) < 2 or not rest[1].endswith("}"):
++                raise LineError("invalid lot")
++            cost_code = rest[1][:-1]
++            cost_decimals = self.use(cost_code)
++            if cost_code == code:
++                raise LineError("cost currency equals the amount currency")
++            cost = parse_number(rest[0][1:], PRICE_DIGITS, signed=False)
++            posting.cost, posting.cost_code = cost, cost_code
++            scale = 10 ** (decimals + PRICE_DIGITS)
++            posting.weight = in_range(
++                round_half_even(amount * cost * 10**cost_decimals, scale)
++            )
++            posting.weight_code = cost_code
++            rest = rest[2:]
++
++        if rest and rest[0] == "@":
++            if len(rest) < 3:
++                raise LineError("invalid price")
++            price_code = rest[2]
++            price_decimals = self.use(price_code)
++            if price_code == code:
++                raise LineError("price currency equals the amount currency")
++            price = parse_number(rest[1], PRICE_DIGITS, signed=False)
++            scale = 10 ** (decimals + PRICE_DIGITS)
++            if posting.cost is None:
++                posting.weight = in_range(
++                    round_half_even(amount * price * 10**price_decimals, scale)
++                )
++                posting.weight_code = price_code
++            else:
++                if amount >= 0:
++                    raise LineError("price on a lot that is not a sale")
++                if price_code != posting.cost_code:
++                    raise LineError("price currency differs from the lot's")
++                posting.basis = -posting.weight
++                posting.proceeds = in_range(
++                    round_half_even(-amount * price * 10**price_decimals, scale)
++                )
++            rest = rest[3:]
++
++        if rest:
++            if len(rest) != 3 or rest[0] != "=":
++                raise LineError("invalid posting")
++            posting.balance = parse_number(rest[1], self.use(rest[2]))
++            posting.balance_code = rest[2]
++        return posting
++
++    def finish_transaction(self) -> None:
++        transaction, self.current = self.current, None
++        if transaction is None:
++            return
++
++        def fail(message: str):
++            raise Invalid(transaction.path, transaction.line, message)
++
++        if len(transaction.postings) < 2:
++            fail("a transaction needs at least two postings")
++        missing = None
++        for posting in transaction.postings:
++            if posting.code is None:
++                if missing is not None:
++                    fail("more than one missing amount")
++                missing = posting.account
++            elif posting.assigned is not None and posting.account == missing:
++                fail("missing amount before an assignment to the same account")
++
++
++# ---------------------------------------------------------------- settling
++
++
++class Ledger:
++    def __init__(self) -> None:
++        self.own: dict[tuple[str, str], int] = {}
++        self.total: dict[tuple[str, str], int] = {}  # including sub-accounts
++        self.journal: dict[str, int] = {}
++        self.lots: dict[tuple[str, str, int, str], int] = {}
++
++    def settle(self, transaction: Transaction) -> None:
++        line = transaction.line
++        try:
++            earlier: dict[tuple[str, str], int] = {}
++            for posting in transaction.postings:
++                if posting.code is None:
++                    continue
++                key = posting.account, posting.code
++                if posting.assigned is not None:
++                    line = posting.line
++                    before = self.own.get(key, 0) + earlier.get(key, 0)
++                    amount = in_range(posting.assigned - before)
++                    posting.amount = posting.weight = amount
++                    posting.balance = posting.assigned
++                earlier[key] = earlier.get(key, 0) + posting.amount
++
++            line = transaction.line
++            sums: dict[str, int] = {}
++            missing = None
++            for posting in transaction.postings:
++                if posting.code is None:
++                    missing = posting
++                    continue
++                code = posting.weight_code
++                sums[code] = in_range(sums.get(code, 0) + posting.weight)
++            if missing is not None:
++                if len(sums) != 1:
++                    raise LineError("the missing amount cannot be inferred")
++                [(code, value)] = sums.items()
++                missing.amount = missing.weight = -value
++                missing.code = missing.weight_code = code
++            elif any(sums.values()):
++                raise LineError("the transaction does not sum to zero")
++
++            for posting in transaction.postings:
++                line = posting.line
++                self.apply(posting)
++        except LineError as error:
++            raise Invalid(transaction.path, line, str(error)) from None
++
++    def apply(self, posting: Posting) -> None:
++        code, amount = posting.code, posting.amount
++        key = posting.account, code
++        self.own[key] = in_range(self.own.get(key, 0) + amount)
++        for name in parents(posting.account):
++            self.total[name, code] = in_range(
++                self.total.get((name, code), 0) + amount
++            )
++        self.journal[code] = in_range(self.journal.get(code, 0) + amount)
++
++        if posting.cost is not None:
++            lot = posting.account, code, posting.cost, posting.cost_code
++            quantity = in_range(self.lots.get(lot, 0) + amount)
++            if quantity < 0:
++                raise LineError("the lot's quantity would become negative")
++            self.lots[lot] = quantity
++
++        if posting.balance is not None:
++            if self.own.get((posting.account, posting.balance_code), 0) != posting.balance:
++                raise LineError("balance assertion failed")
++
++
++def load(path: str) -> Journal:
++    journal = Reader(path).read()
++    journal.transactions.sort(key=lambda transaction: transaction.date)
++    ledger = Ledger()
++    for transaction in journal.transactions:
++        ledger.settle(transaction)
++    return journal
++
++
++# ---------------------------------------------------------------- command line
++
++
++@dataclass
++class Options:
++    command: str
++    path: str
++    account: str | None = None
++    key: str | None = None
++    depth: int | None = None
++    begin: str | None = None
++    end: str | None = None
++    period: str | None = None
++    where: list[tuple[str, str | None, str | None]] = field(default_factory=list)
++
++
++# command: (allowed options, minimum and maximum positionals after FILE)
++COMMANDS = {
++    "check": ((), 0, 0),
++    "balance": (("--depth", "--where", "--begin", "--end"), 0, 1),
++    "register": (("--where", "--begin", "--end", "--period"), 1, 1),
++    "meta": (("--where",), 1, 2),
++    "files": ((), 0, 0),
++    "lots": (("--end",), 0, 1),
++    "gains": (("--begin", "--end"), 0, 1),
++}
++
++
++def parse_arguments(args: list[str]) -> Options:
++    if len(args) < 2 or args[0] not in COMMANDS:
++        raise UsageError
++    options = Options(args[0], args[1])
++    allowed, minimum, maximum = COMMANDS[options.command]
++    positionals = []
++    rest = iter(args[2:])
++    for argument in rest:
++        if not argument.startswith("-"):
++            positionals.append(argument)
++            continue
++        value = next(rest, None)
++        if argument not in allowed or value is None:
++            raise UsageError
++        if argument == "--where":
++            match = FILTER_RE.fullmatch(value)
++            if not match:
++                raise UsageError
++            options.where.append(match.groups())
++            continue
++        name = argument[2:]
++        if getattr(options, name) is not None:
++            raise UsageError
++        if name == "depth":
++            digits = value.lstrip("0")
++            if not re.fullmatch(r"[0-9]+", value) or not digits:
++                raise UsageError
++            options.depth = int(digits) if len(digits) < 19 else MAX
++        elif name == "period":
++            if value not in ("month", "quarter", "year"):
++                raise UsageError
++            options.period = value
++        else:
++            if not valid_date(value):
++                raise UsageError
++            setattr(options, name, value)
++    if not minimum <= len(positionals) <= maximum:
++        raise UsageError
++    if options.command == "meta":
++        options.key = positionals.pop(0)
++        if not KEY_RE.fullmatch(options.key):
++            raise UsageError
++    if positionals:
++        options.account = positionals[0]
++    return options
++
++
++# ---------------------------------------------------------------- reports
++
++
++def select(journal: Journal, options: Options):
++    """Yield (transaction, posting) pairs that the options let through."""
++    account = options.account
++    for transaction in journal.transactions:
++        if options.begin is not None and transaction.date < options.begin:
++            continue
++        if options.end is not None and transaction.date >= options.end:
++            continue
++        for posting in transaction.postings:
++            if account is not None and not (
++                posting.account == account
++                or posting.account.startswith(account + ":")
++            ):
++                continue
++            if options.where and not passes(
++                transaction.metadata(posting), options.where
++            ):
++                continue
++            yield transaction, posting
++
++
++def passes(meta: dict[str, str], filters) -> bool:
++    for key, operator, value in filters:
++        if operator is None:
++            if key not in meta:
++                return False
++        elif (meta.get(key) == value) != (operator == "="):
++            return False
++    return True
++
++
++def check(journal: Journal, options: Options) -> list[str]:
++    count = len(journal.transactions)
++    return [f"ok: {count} transaction{'' if count == 1 else 's'}"]
++
++
++def balance(journal: Journal, options: Options) -> list[str]:
++    sums: dict[tuple[str, str], int] = {}
++    for _, posting in select(journal, options):
++        name = posting.account
++        if options.depth is not None:
++            name = ":".join(name.split(":")[: options.depth])
++        key = name, posting.code
++        sums[key] = sums.get(key, 0) + posting.amount
++    lines = []
++    totals: dict[str, int] = {}
++    for (name, code), value in sorted(sums.items()):
++        if value:
++            lines.append(f"{name}  {journal.money(value, code)}")
++            totals[code] = totals.get(code, 0) + value
++    lines += [
++        f"TOTAL  {journal.money(value, code)}"
++        for code, value in sorted(totals.items())
++    ]
++    return lines
++
++
++def amounts(journal: Journal, sums: dict[str, int]) -> str:
++    return ", ".join(journal.money(sums[code], code) for code in sorted(sums))
++
++
++def period_of(date: str, period: str) -> str:
++    if period == "month":
++        return date[:7]
++    if period == "quarter":
++        return f"{date[:4]}-Q{(int(date[5:7]) + 2) // 3}"
++    return date[:4]
++
++
++def register(journal: Journal, options: Options) -> list[str]:
++    lines = []
++    running: dict[str, int] = {}
++    if options.period is None:
++        for transaction, posting in select(journal, options):
++            code = posting.code
++            running[code] = running.get(code, 0) + posting.amount
++            lines.append(
++                f"{transaction.date} {transaction.description} | {posting.account}"
++                f" | {journal.money(posting.amount, code)}"
++                f" | {amounts(journal, running)}"
++            )
++        return lines
++
++    name = None
++    change: dict[str, int] = {}
++
++    def flush() -> None:
++        if name is not None:
++            lines.append(
++                f"{name} | {amounts(journal, change)} | {amounts(journal, running)}"
++            )
++
++    for transaction, posting in select(journal, options):
++        current = period_of(transaction.date, options.period)
++        if current != name:
++            flush()
++            name, change = current, {}
++        code = posting.code
++        change[code] = change.get(code, 0) + posting.amount
++        running[code] = running.get(code, 0) + posting.amount
++    flush()
++    return lines
++
++
++def meta(journal: Journal, options: Options) -> list[str]:
++    counts: dict[str, int] = {}
++    for transaction, posting in select(journal, options):
++        value = transaction.metadata(posting).get(options.key)
++        if value is not None:
++            counts[value] = counts.get(value, 0) + 1
++    return [f"{value}  {count}" for value, count in sorted(counts.items())]
++
++
++def files(journal: Journal, options: Options) -> list[str]:
++    return [f"{path}  {count}" for path, count in journal.files]
++
++
++def lots(journal: Journal, options: Options) -> list[str]:
++    quantities: dict[tuple[str, str, str, int], int] = {}
++    for _, posting in select(journal, options):
++        if posting.cost is not None:
++            key = posting.account, posting.code, posting.cost_code, posting.cost
++            quantities[key] = quantities.get(key, 0) + posting.amount
++    lines = []
++    for (account, code, cost_code, cost), quantity in sorted(quantities.items()):
++        if quantity:
++            price = format_cost(cost, journal.decimals.get(cost_code, 2))
++            lines.append(
++                f"{account}  {journal.money(quantity, code)} {{{price} {cost_code}}}"
++            )
++    return lines
++
++
++def gains(journal: Journal, options: Options) -> list[str]:
++    lines = []
++    for transaction, posting in select(journal, options):
++        if posting.proceeds is None:
++            continue
++        code = posting.cost_code
++        lines.append(
++            f"{transaction.date} {transaction.description} | {posting.account}"
++            f" | {journal.money(posting.amount, posting.code)}"
++            f" | basis {journal.money(posting.basis, code)}"
++            f" | proceeds {journal.money(posting.proceeds, code)}"
++            f" | gain {journal.money(posting.proceeds - posting.basis, code)}"
++        )
++    return lines
++
++
++REPORTS = {
++    "check": check,
++    "balance": balance,
++    "register": register,
++    "meta": meta,
++    "files": files,
++    "lots": lots,
++    "gains": gains,
++}
++
++
++def write(stream, text: str) -> None:
++    # Always UTF-8, whatever the locale; surrogates carry odd file-name bytes.
++    stream.buffer.write(text.encode("utf-8", "surrogateescape"))
++    stream.flush()
++
++
++def run(args: list[str]) -> int:
++    try:
++        options = parse_arguments(args)
++        journal = load(options.path)
++    except UsageError:
++        write(sys.stderr, USAGE + "\n")
++        return 2
++    except CannotRead:
++        write(sys.stderr, f"error: cannot read {args[1]}\n")
++        return 2
++    except Invalid as error:
++        prefix = "" if error.path is None else f"{error.path}: "
++        write(sys.stderr, f"error: {prefix}line {error.line}: {error.message}\n")
++        return 1
++    lines = REPORTS[options.command](journal, options)
++    write(sys.stdout, "".join(line + "\n" for line in lines))
++    return 0
+diff --git a/tests/test_examples.py b/tests/test_examples.py
+new file mode 100644
+index 0000000..c6a2ab6
+--- /dev/null
++++ b/tests/test_examples.py
+@@ -0,0 +1,38 @@
++"""Run every sample case in examples/ against main.py."""
++
++import json
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++class ExampleTests(unittest.TestCase):
++    def test_examples(self) -> None:
++        for path in sorted((ROOT / "examples").glob("*.json")):
++            case = json.loads(path.read_text("utf-8"))
++            with self.subTest(path.stem), tempfile.TemporaryDirectory() as work:
++                for name, text in case["files"].items():
++                    target = Path(work, name)
++                    target.parent.mkdir(parents=True, exist_ok=True)
++                    target.write_bytes(text.encode("utf-8"))
++                result = subprocess.run(
++                    [sys.executable, str(ROOT / "main.py"), *case["args"]],
++                    cwd=work,
++                    input=(case["stdin"] or "").encode("utf-8"),
++                    capture_output=True,
++                    timeout=30,
++                )
++                self.assertEqual(result.returncode, case["exit"], result.stderr)
++                self.assertEqual(result.stdout.decode("utf-8"), case["stdout"])
++                prefix = case["stderr_prefix"] or ""
++                self.assertTrue(
++                    result.stderr.decode("utf-8").startswith(prefix), result.stderr
++                )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+new file mode 100644
+index 0000000..bbef959
+--- /dev/null
++++ b/tests/test_rules.py
+@@ -0,0 +1,208 @@
++"""Edge cases taken from the rules in README.md."""
++
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++MAIN = str(ROOT / "main.py")
++BIG = "92,233,720,368,547,758.07"  # the largest amount with 2 decimals
++
++
++class Case(unittest.TestCase):
++    def setUp(self) -> None:
++        work = tempfile.TemporaryDirectory()
++        self.addCleanup(work.cleanup)
++        self.work = Path(work.name)
++
++    def put(self, name: str, text: str) -> None:
++        target = self.work / name
++        target.parent.mkdir(parents=True, exist_ok=True)
++        target.write_bytes(text.encode("utf-8"))
++
++    def tally(self, *args: str) -> tuple[int, str, str]:
++        result = subprocess.run(
++            [sys.executable, MAIN, *args],
++            cwd=self.work,
++            capture_output=True,
++            timeout=30,
++        )
++        return result.returncode, result.stdout.decode(), result.stderr.decode()
++
++    def output(self, journal: str, command: str, *args: str) -> str:
++        self.put("j", journal)
++        code, out, err = self.tally(command, "j", *args)
++        self.assertEqual((code, err), (0, ""))
++        return out
++
++    def fails_at(self, journal: str, where: str) -> None:
++        self.put("j", journal)
++        code, out, err = self.tally("check", "j")
++        self.assertEqual((code, out), (1, ""), err)
++        self.assertTrue(err.startswith(f"error: {where}: "), err)
++        self.assertEqual(err.count("\n"), 1)
++
++
++class ReadmeExamples(Case):
++    def test_final_example(self) -> None:
++        journal = (
++            "currency JPY 0\n2026-03-01 Café ☕  with Ana\n  expenses:food  4.5 EUR\n"
++            "  assets:cash\n2026-03-02 Exchange\n  assets:yen  1,000 JPY @ 0.0062 EUR\n"
++            "  assets:cash\n"
++        )
++        self.assertEqual(
++            self.output(journal, "balance", "--depth", "1"),
++            "assets  -10.70 EUR\nassets  1,000 JPY\nexpenses  4.50 EUR\n"
++            "TOTAL  -6.20 EUR\nTOTAL  1,000 JPY\n",
++        )
++        self.assertEqual(
++            self.output(journal, "register", "assets").splitlines()[2],
++            "2026-03-02 Exchange | assets:cash | -6.20 EUR | -10.70 EUR, 1,000 JPY",
++        )
++
++
++class Reading(Case):
++    def test_empty_file_and_crlf(self) -> None:
++        self.assertEqual(self.output("", "check"), "ok: 0 transactions\n")
++        journal = "2026-01-01 A\r\n\r\n  a  1 EUR\r\n# c\r\n  ; c\r\n  b"
++        self.assertEqual(self.output(journal, "check"), "ok: 1 transaction\n")
++
++    def test_line_errors(self) -> None:
++        self.fails_at("  a  1 EUR\n", "line 1")
++        self.fails_at("2026-01-01 A\n a  1 EUR\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  1 EUR\n  b\n\ta  1 EUR\n", "line 4")
++        self.fails_at("2026-02-29 A\n", "line 1")
++        self.fails_at("2026-01-01    \n", "line 1")
++        self.fails_at("2026-01-01 A\n  a 1 EUR\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  1,00 EUR\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  1.001 EUR\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  1 EUR @ -1 USD\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  1 EUR @ 1 EUR\n", "line 2")
++        self.fails_at("currency\n", "line 1")
++        self.fails_at("include  \n", "line 1")
++        self.fails_at("include nothing\n", "line 1")
++        self.fails_at("include .\n", "line 1")
++        self.fails_at("currency EUR 2\ncurrency EUR 2\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  1 EUR\n  b\ncurrency EUR 2\n", "line 4")
++
++    def test_transaction_checked_before_the_next_line(self) -> None:
++        self.fails_at("2026-01-01 A\n  a  1 EUR\nbad\n", "line 1")
++        self.fails_at("2026-01-01 A\n  a  1 EUR\ncurrency x\n", "line 1")
++        self.fails_at("2026-01-01 A\n  a\n  b\n", "line 1")
++        self.fails_at("2026-01-01 A\n  a\n  a  = 1 EUR\n", "line 1")
++
++    def test_metadata_errors(self) -> None:
++        self.fails_at("2026-01-01 A\n  k: 1\n  k: 2\n", "line 3")
++        self.fails_at("2026-01-01 A\n  K: 1\n", "line 2")
++        self.fails_at("2026-01-01 A\n  k:   \n", "line 2")
++        self.fails_at("2026-01-01 A\n k: v\n", "line 2")
++
++
++class Settling(Case):
++    def test_half_even(self) -> None:
++        for number, price, cost in (
++            ("1", "0.125", "0.12"),
++            ("1", "0.375", "0.38"),
++            ("-1", "0.125", "-0.12"),
++        ):
++            journal = f"2026-01-01 A\n  a  {number} USD @ {price} EUR\n  b\n"
++            self.assertIn(
++                f"b  {-float(cost):.2f} EUR", self.output(journal, "balance", "b")
++            )
++
++    def test_limits(self) -> None:
++        ok = f"2026-01-01 A\n  a  {BIG} EUR\n  b\n"
++        self.assertEqual(self.output(ok, "check"), "ok: 1 transaction\n")
++        self.fails_at("2026-01-01 A\n  a  " + "9" * 5000 + " EUR\n  b\n", "line 2")
++        # own balance, parent balance, journal balance, running sum
++        self.fails_at(ok + "2026-01-02 B\n  a  0.01 EUR\n  b\n", "line 5")
++        self.fails_at(
++            f"2026-01-01 A\n  p:a  {BIG} EUR\n  p:b  0.01 EUR\n  c\n", "line 1"
++        )
++        self.fails_at(
++            f"2026-01-01 A\n  p:a  {BIG} EUR\n  q  -{BIG} EUR\n"
++            f"2026-01-02 B\n  p:b  0.01 EUR\n  c\n",
++            "line 5",
++        )
++
++    def test_assignment_and_assertion(self) -> None:
++        journal = (
++            "2026-01-01 A\n  a  5 EUR\n  a:sub  7 EUR\n  a  = 2 EUR\n  b\n"
++        )
++        self.assertEqual(
++            self.output(journal, "register", "a"),
++            "2026-01-01 A | a | 5.00 EUR | 5.00 EUR\n"
++            "2026-01-01 A | a:sub | 7.00 EUR | 12.00 EUR\n"
++            "2026-01-01 A | a | -3.00 EUR | 9.00 EUR\n",
++        )
++        self.fails_at("2026-01-01 A\n  a  1 EUR = 2 EUR\n  b\n", "line 2")
++
++    def test_lots(self) -> None:
++        journal = (
++            "currency ACM 0\n2026-01-01 Buy\n  a  3 ACM {0.0062 EUR}\n"
++            "  a  2000 ACM {1500.5 EUR}\n  b\n"
++            "2026-01-02 Sell\n  a  -1 ACM {0.006200 EUR} @ 1 EUR\n"
++            "  b  0.01 EUR\n"
++        )
++        self.assertEqual(
++            self.output(journal, "lots"),
++            "a  2 ACM {0.0062 EUR}\na  2,000 ACM {1,500.50 EUR}\n",
++        )
++        self.assertEqual(
++            self.output(journal, "gains"),
++            "2026-01-02 Sell | a | -1 ACM | basis 0.01 EUR | proceeds 1.00 EUR"
++            " | gain 0.99 EUR\n",
++        )
++        self.fails_at("2026-01-01 A\n  a  0 USD {1 EUR} @ 1 EUR\n  b\n", "line 2")
++        self.fails_at("2026-01-01 A\n  a  -1 USD {1 EUR} @ 1 GBP\n  b\n", "line 2")
++
++
++class Includes(Case):
++    def test_paths(self) -> None:
++        self.put("top/main", "include sub/../sub/./x\ninclude ../out\ninclude sub/x\n")
++        self.put("top/sub/x", "include ../../out\n")
++        self.put("out", "2026-01-01 A\n  a  1 EUR\n  b\n")
++        self.assertEqual(
++            self.tally("files", "top/main"),
++            (0, "main  0\nsub/x  0\n../out  3\n", ""),
++        )
++
++    def test_long_chain(self) -> None:
++        for number in range(1500):
++            self.put(f"f{number}", f"include f{number + 1}\n")
++        self.put("f1500", "bad\n")
++        code, _, err = self.tally("check", "f0")
++        self.assertEqual(code, 1)
++        self.assertTrue(err.startswith("error: f1500: line 1: "), err)
++
++
++class CommandLine(Case):
++    def test_usage(self) -> None:
++        for args in (
++            [],
++            ["check"],
++            ["check", "j", "x"],
++            ["balance", "j", "--depth", "0"],
++            ["balance", "j", "--depth", "+1"],
++            ["balance", "j", "--depth"],
++            ["balance", "j", "a", "b"],
++            ["balance", "j", "--period", "month"],
++            ["register", "j"],
++            ["register", "j", "a", "--period", "week"],
++            ["register", "j", "a", "--begin", "2026-02-30"],
++            ["register", "j", "a", "--end", "2026-01-01", "--end", "2026-01-01"],
++            ["balance", "j", "--where", "K"],
++            ["balance", "j", "--where", "k="],
++            ["meta", "j"],
++            ["meta", "j", "Key"],
++            ["lots", "j", "--begin", "2026-01-01"],
++        ):
++            code, out, err = self.tally(*args)
++            self.assertEqual((code, out), (2, ""), args)
++            self.assertTrue(err.startswith("usage:"), (args, err))
++
++
++if __name__ == "__main__":
++    unittest.main()

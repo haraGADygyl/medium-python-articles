@@ -1,0 +1,690 @@
+diff --git a/main.py b/main.py
+index fb3d081..f029605 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,647 @@
++import json
++import os
++import re
+ import sys
+ 
++MAX = 2**63 - 1
++MIN = -(2**63)
++KINDS = {str: "string", dict: "hash", list: "list"}
++
++
++class Err(Exception):
++    pass
++
++
++def up(s):
++    return s.upper() if s.isascii() else s
++
++
++def parse_int(s, plus=True):
++    if plus and s.startswith("+"):
++        s = s[1:]
++        if s.startswith("-"):
++            raise Err("not an integer")
++    if len(s) <= 20 and re.fullmatch(r"0|-?[1-9][0-9]*", s):
++        n = int(s)
++        if MIN <= n <= MAX:
++            return n
++    raise Err("not an integer")
++
++
++TOKEN = re.compile(r' *(?:"((?:[^"\\]|\\(?:["\\ntr]|x[0-9a-fA-F]{2}))*)"(?= |\Z)|([^ "]+)(?= |\Z))')
++ESCAPE = re.compile(r"\\(x..|.)", re.S)
++
++
++def unescape(m):
++    e = m[1]
++    if e[0] == "x":
++        return chr(int(e[1:], 16))
++    return {"n": "\n", "t": "\t", "r": "\r"}.get(e, e)
++
++
++def tokenize(line):
++    line = line.rstrip(" ")
++    pos, out = 0, []
++    while pos < len(line):
++        m = TOKEN.match(line, pos)
++        if not m:
++            raise Err("syntax error")
++        out.append(m[2] if m[1] is None else ESCAPE.sub(unescape, m[1]))
++        pos = m.end()
++    return out
++
++
++QUOTES = {i: f"\\x{i:02x}" for i in [*range(32), 127]}
++QUOTES.update({ord('"'): '\\"', ord("\\"): "\\\\", 10: "\\n", 9: "\\t", 13: "\\r"})
++
++
++def quote(s):
++    return '"' + s.translate(QUOTES) + '"'
++
++
++def integer(n):
++    return f"(integer) {n}"
++
++
++def listing(items, kind="list"):
++    return "\n".join([f"({kind}) {len(items)}", *items])
++
++
++def glob(pattern, text):
++    """Match with backtracking only to the last star, so it cannot blow up."""
++    tokens = []
++    for m in re.finditer(r"\\(.)|(.)", pattern, re.S):
++        if m[1] is not None:
++            tokens.append((False, m[1]))
++        else:
++            tokens.append((m[2] in "*?", m[2]))
++    p = t = mark = 0
++    star = None
++    while t < len(text):
++        if p < len(tokens) and tokens[p] == (True, "*"):
++            star, mark = p, t
++            p += 1
++        elif p < len(tokens) and (tokens[p] == (True, "?") or tokens[p] == (False, text[t])):
++            p += 1
++            t += 1
++        elif star is not None:
++            mark += 1
++            p, t = star + 1, mark
++        else:
++            return False
++    return all(tok == (True, "*") for tok in tokens[p:])
++
++
++def clone(entry):
++    value, exp = entry
++    return [value if isinstance(value, str) else value.copy(), exp]
++
++
++def span(length, start, stop):
++    """Resolve LRANGE indexes to a half-open slice."""
++    if start < 0:
++        start += length
++    if stop < 0:
++        stop += length
++    start = max(start, 0)
++    stop = min(stop, length - 1)
++    return (start, stop + 1) if start <= stop else (0, 0)
++
++
++# (command names, minimum tokens, maximum tokens or None)
++ARITY = {name: (lo, hi) for names, lo, hi in [
++    ("SET", 3, 5),
++    ("GET TTL TICK KEYS SAVE LOAD PERSIST EXPIRETIME GETDEL HLEN HGETALL LLEN SELECT TYPE", 2, 2),
++    ("DEL EXISTS", 2, None),
++    ("INCR LPOP RPOP", 2, 3),
++    ("EXPIRE EXPIREAT HGET LINDEX MOVE SWAPDB RENAME RENAMENX", 3, 3),
++    ("GETEX", 2, 4),
++    ("HSET", 4, None),
++    ("HDEL LPUSH RPUSH", 3, None),
++    ("HINCR LRANGE LSET LTRIM LREM", 4, 4),
++    ("DBSIZE FLUSHDB FLUSHALL KEYSPACE BEGIN COMMIT ROLLBACK", 1, 1),
++    ("COPY", 3, 6),
++    ("LINSERT", 5, 5),
++] for name in names.split()}
++
++
++class Store:
++    def __init__(self):
++        # Each database maps key -> [value, expiry or None]; value is str, dict or list.
++        self.dbs = [{} for _ in range(16)]
++        self.sel = 0
++        self.clock = 0
++        # One (database order at BEGIN, undo log) per open transaction.
++        self.tx = []
++
++    def execute(self, t):
++        name = up(t[0])
++        if name not in ARITY:
++            raise Err("unknown command")
++        lo, hi = ARITY[name]
++        if (len(t) < lo or (hi and len(t) > hi)
++                or (name == "SET" and len(t) == 4) or (name == "HSET" and len(t) % 2)):
++            raise Err("wrong number of arguments")
++        return getattr(self, "c_" + name.lower())(*t[1:])
++
++    # storage helpers
++    @property
++    def db(self):
++        return self.dbs[self.sel]
++
++    def find(self, key, db=None):
++        db = self.db if db is None else db
++        e = db.get(key)
++        if e is not None and e[1] is not None and e[1] <= self.clock:
++            del db[key]  # the clock never goes back, so this needs no undo
++            return None
++        return e
++
++    def typed(self, key, kind):
++        e = self.find(key)
++        if e is not None and not isinstance(e[0], kind):
++            raise Err("wrong type")
++        return e
++
++    def touch(self, key, db=None):
++        """Call before changing a key, so ROLLBACK can restore it."""
++        db = self.db if db is None else db
++        if self.tx:
++            log = self.tx[-1][1]
++            if (id(db), key) not in log:
++                e = db.get(key)
++                log[id(db), key] = (db, key, None if e is None else clone(e))
++
++    def put(self, key, entry, db=None):
++        db = self.db if db is None else db
++        self.touch(key, db)
++        db[key] = entry
++
++    def remove(self, key, db=None):
++        db = self.db if db is None else db
++        self.touch(key, db)
++        del db[key]
++
++    def live(self, db):
++        return [k for k in list(db) if self.find(k, db) is not None]
++
++    def expiry(self, text):
++        n = parse_int(text)
++        if n < 1:
++            raise Err("invalid time")
++        if self.clock + n > MAX:
++            raise Err("overflow")
++        return self.clock + n
++
++    def index(self, text):
++        n = parse_int(text)
++        if not 0 <= n <= 15:
++            raise Err("invalid database")
++        return n
++
++    # strings and generic keys
++    def c_set(self, key, value, word=None, seconds=None):
++        exp = None
++        if word is not None:
++            if up(word) != "EX":
++                raise Err("syntax error")
++            exp = self.expiry(seconds)
++        old = self.find(key)
++        if word is None and old:
++            exp = old[1]
++        self.put(key, [value, exp])
++        return "OK"
++
++    def c_get(self, key):
++        e = self.typed(key, str)
++        return quote(e[0]) if e else "(nil)"
++
++    def c_getdel(self, key):
++        out = self.c_get(key)
++        if self.find(key):
++            self.remove(key)
++        return out
++
++    def c_getex(self, key, word=None, seconds=None):
++        exp = None
++        if word is not None:
++            if up(word) != ("PERSIST" if seconds is None else "EX"):
++                raise Err("syntax error")
++            if seconds is not None:
++                exp = self.expiry(seconds)
++        out = self.c_get(key)
++        if word is not None and self.find(key):
++            self.set_expiry(key, exp)
++        return out
++
++    def c_del(self, *keys):
++        n = 0
++        for key in keys:
++            if self.find(key):
++                self.remove(key)
++                n += 1
++        return integer(n)
++
++    def c_exists(self, *keys):
++        return integer(sum(self.find(k) is not None for k in keys))
++
++    def c_incr(self, key, delta="1"):
++        d = parse_int(delta)
++        e = self.typed(key, str)
++        n = (parse_int(e[0], False) if e else 0) + d
++        if not MIN <= n <= MAX:
++            raise Err("overflow")
++        self.put(key, [str(n), e[1] if e else None])
++        return integer(n)
++
++    def set_expiry(self, key, exp):
++        self.touch(key)
++        self.db[key][1] = exp
++        return integer(1)
++
++    def c_expire(self, key, seconds):
++        exp = self.expiry(seconds)
++        return self.set_expiry(key, exp) if self.find(key) else integer(0)
++
++    def c_expireat(self, key, time):
++        exp = parse_int(time)
++        if exp < 0:
++            raise Err("invalid time")
++        return self.set_expiry(key, exp) if self.find(key) else integer(0)
++
++    def c_persist(self, key):
++        e = self.find(key)
++        return self.set_expiry(key, None) if e and e[1] is not None else integer(0)
++
++    def c_ttl(self, key):
++        e = self.find(key)
++        return integer(-2 if not e else -1 if e[1] is None else e[1] - self.clock)
++
++    def c_expiretime(self, key):
++        e = self.find(key)
++        return integer(-2 if not e else -1 if e[1] is None else e[1])
++
++    def c_tick(self, seconds):
++        n = parse_int(seconds)
++        if n < 0:
++            raise Err("invalid time")
++        if self.clock + n > MAX:
++            raise Err("overflow")
++        self.clock += n
++        return integer(self.clock)
++
++    def c_keys(self, pattern):
++        return listing([quote(k) for k in sorted(self.live(self.db)) if glob(pattern, k)])
++
++    def c_type(self, key):
++        e = self.find(key)
++        return KINDS[type(e[0])] if e else "none"
++
++    def rename(self, key, new, keep):
++        e = self.find(key)
++        if not e:
++            raise Err("no such key")
++        if key == new or (keep and self.find(new)):
++            return False
++        self.put(new, clone(e))
++        self.remove(key)
++        return True
++
++    def c_rename(self, key, new):
++        self.rename(key, new, False)
++        return "OK"
++
++    def c_renamenx(self, key, new):
++        return integer(int(self.rename(key, new, True)))
++
++    def c_copy(self, src, dst, *options):
++        words = list(options)
++        index, replace = None, False
++        while words:
++            word = up(words.pop(0))
++            if word == "DB" and index is None and words:
++                index = words.pop(0)
++            elif word == "REPLACE" and not replace:
++                replace = True
++            else:
++                raise Err("syntax error")
++        n = self.sel if index is None else self.index(index)
++        if n == self.sel and src == dst:
++            raise Err("same key")
++        e, target = self.find(src), self.dbs[n]
++        if not e or (self.find(dst, target) and not replace):
++            return integer(0)
++        self.put(dst, clone(e), target)
++        return integer(1)
++
++    # databases
++    def c_select(self, index):
++        self.sel = self.index(index)
++        return "OK"
++
++    def c_move(self, key, index):
++        n = self.index(index)
++        if n == self.sel:
++            raise Err("same database")
++        e, target = self.find(key), self.dbs[n]
++        if not e or self.find(key, target):
++            return integer(0)
++        self.put(key, clone(e), target)
++        self.remove(key)
++        return integer(1)
++
++    def c_swapdb(self, a, b):
++        a, b = self.index(a), self.index(b)
++        self.dbs[a], self.dbs[b] = self.dbs[b], self.dbs[a]
++        return "OK"
++
++    def c_dbsize(self):
++        return integer(len(self.live(self.db)))
++
++    def flush(self, db):
++        for key in list(db):
++            self.remove(key, db)
++
++    def c_flushdb(self):
++        self.flush(self.db)
++        return "OK"
++
++    def c_flushall(self):
++        for db in self.dbs:
++            self.flush(db)
++        return "OK"
++
++    def c_keyspace(self):
++        lines = []
++        for i, db in enumerate(self.dbs):
++            keys = self.live(db)
++            if keys:
++                expires = sum(db[k][1] is not None for k in keys)
++                lines.append(f"db{i} keys={len(keys)} expires={expires}")
++        return listing(lines)
++
++    # hashes
++    def c_hset(self, key, *pairs):
++        e = self.typed(key, dict)
++        self.touch(key)
++        if not e:
++            e = self.db[key] = [{}, None]
++        before = len(e[0])
++        e[0].update(zip(pairs[::2], pairs[1::2]))
++        return integer(len(e[0]) - before)
++
++    def c_hget(self, key, field):
++        e = self.typed(key, dict)
++        return quote(e[0][field]) if e and field in e[0] else "(nil)"
++
++    def c_hdel(self, key, *fields):
++        e = self.typed(key, dict)
++        if not e:
++            return integer(0)
++        self.touch(key)
++        n = sum(e[0].pop(f, None) is not None for f in fields)
++        if not e[0]:
++            del self.db[key]
++        return integer(n)
++
++    def c_hlen(self, key):
++        e = self.typed(key, dict)
++        return integer(len(e[0]) if e else 0)
++
++    def c_hgetall(self, key):
++        e = self.typed(key, dict)
++        items = sorted(e[0].items()) if e else []
++        return listing([f"{quote(f)} {quote(v)}" for f, v in items], "hash")
++
++    def c_hincr(self, key, field, delta):
++        d = parse_int(delta)
++        e = self.typed(key, dict)
++        n = d + (parse_int(e[0][field], False) if e and field in e[0] else 0)
++        if not MIN <= n <= MAX:
++            raise Err("overflow")
++        self.c_hset(key, field, str(n))
++        return integer(n)
++
++    # lists
++    def push(self, key, items, left):
++        e = self.typed(key, list)
++        self.touch(key)
++        if not e:
++            e = self.db[key] = [[], None]
++        if left:
++            e[0][:0] = items[::-1]
++        else:
++            e[0].extend(items)
++        return integer(len(e[0]))
++
++    def c_lpush(self, key, *items):
++        return self.push(key, items, True)
++
++    def c_rpush(self, key, *items):
++        return self.push(key, items, False)
++
++    def pop(self, key, count, left):
++        n = 1
++        if count is not None:
++            n = parse_int(count)
++            if n < 0:
++                raise Err("invalid count")
++        e = self.typed(key, list)
++        if not e:
++            return "(nil)" if count is None else listing([])
++        self.touch(key)
++        items = e[0]
++        n = min(n, len(items))
++        if left:
++            out = items[:n]
++            del items[:n]
++        else:
++            out = items[len(items) - n:][::-1]
++            del items[len(items) - n:]
++        if not items:
++            del self.db[key]
++        out = [quote(x) for x in out]
++        return out[0] if count is None else listing(out)
++
++    def c_lpop(self, key, count=None):
++        return self.pop(key, count, True)
++
++    def c_rpop(self, key, count=None):
++        return self.pop(key, count, False)
++
++    def c_llen(self, key):
++        e = self.typed(key, list)
++        return integer(len(e[0]) if e else 0)
++
++    def c_lindex(self, key, index):
++        i = parse_int(index)
++        e = self.typed(key, list)
++        return quote(e[0][i]) if e and -len(e[0]) <= i < len(e[0]) else "(nil)"
++
++    def c_lrange(self, key, start, stop):
++        start, stop = parse_int(start), parse_int(stop)
++        e = self.typed(key, list)
++        if not e:
++            return listing([])
++        a, b = span(len(e[0]), start, stop)
++        return listing([quote(x) for x in e[0][a:b]])
++
++    def c_lset(self, key, index, element):
++        i = parse_int(index)
++        e = self.typed(key, list)
++        if not e:
++            raise Err("no such key")
++        if not -len(e[0]) <= i < len(e[0]):
++            raise Err("index out of range")
++        self.touch(key)
++        e[0][i] = element
++        return "OK"
++
++    def c_ltrim(self, key, start, stop):
++        start, stop = parse_int(start), parse_int(stop)
++        e = self.typed(key, list)
++        if e:
++            self.touch(key)
++            a, b = span(len(e[0]), start, stop)
++            e[0][:] = e[0][a:b]
++            if not e[0]:
++                del self.db[key]
++        return "OK"
++
++    def c_lrem(self, key, count, element):
++        count = parse_int(count)
++        e = self.typed(key, list)
++        if not e:
++            return integer(0)
++        found = [i for i, x in enumerate(e[0]) if x == element]
++        if count > 0:
++            found = found[:count]
++        elif count < 0:
++            found = found[::-1][:-count]
++        if found:
++            self.touch(key)
++            drop = set(found)
++            e[0][:] = [x for i, x in enumerate(e[0]) if i not in drop]
++            if not e[0]:
++                del self.db[key]
++        return integer(len(found))
++
++    def c_linsert(self, key, where, pivot, element):
++        where = up(where)
++        if where not in ("BEFORE", "AFTER"):
++            raise Err("syntax error")
++        e = self.typed(key, list)
++        if not e:
++            return integer(0)
++        if pivot not in e[0]:
++            return integer(-1)
++        self.touch(key)
++        e[0].insert(e[0].index(pivot) + (where == "AFTER"), element)
++        return integer(len(e[0]))
++
++    # transactions
++    def c_begin(self):
++        self.tx.append((list(self.dbs), {}))
++        return "OK"
++
++    def c_commit(self):
++        if not self.tx:
++            raise Err("no transaction")
++        _, log = self.tx.pop()
++        if self.tx:
++            for k, v in log.items():
++                self.tx[-1][1].setdefault(k, v)
++        return "OK"
++
++    def c_rollback(self):
++        if not self.tx:
++            raise Err("no transaction")
++        self.dbs, log = self.tx.pop()
++        for db, key, old in log.values():
++            if old is None:
++                db.pop(key, None)
++            else:
++                db[key] = old
++        return "OK"
++
++    # snapshots
++    def c_save(self, path):
++        if self.tx:
++            raise Err("in transaction")
++        dbs = [[[k, KINDS[type(db[k][0])], *db[k]] for k in self.live(db)] for db in self.dbs]
++        try:
++            with open(path, "w", encoding="ascii") as f:
++                json.dump({"stash": 1, "clock": self.clock, "dbs": dbs}, f)
++        except (OSError, ValueError):
++            raise Err("cannot write file")
++        return "OK"
++
++    def c_load(self, path):
++        if self.tx:
++            raise Err("in transaction")
++        try:
++            if not os.path.exists(path):
++                raise Err("no such file")
++            if not os.path.isfile(path):
++                raise Err("bad snapshot")
++            with open(path, "rb") as f:
++                clock, dbs = read_snapshot(json.loads(f.read().decode("ascii")))
++        except (OSError, ValueError, TypeError, KeyError, RecursionError):
++            raise Err("bad snapshot")
++        self.clock, self.dbs = clock, dbs
++        return "OK"
++
++
++def check(ok):
++    if not ok:
++        raise ValueError("bad snapshot")
++
++
++def is_str(s):
++    return type(s) is str
++
++
++def is_time(n):
++    return type(n) is int and 0 <= n <= MAX
++
++
++def read_snapshot(data):
++    check(type(data) is dict and data.get("stash") == 1 and is_time(data["clock"]))
++    check(type(data["dbs"]) is list and len(data["dbs"]) == 16)
++    dbs = []
++    for entries in data["dbs"]:
++        check(type(entries) is list)
++        db = {}
++        for entry in entries:
++            check(type(entry) is list)
++            key, kind, value, exp = entry
++            check(is_str(key) and key not in db and (exp is None or is_time(exp)))
++            if kind == "string":
++                check(is_str(value))
++            elif kind == "hash":
++                check(type(value) is dict and value and all(map(is_str, value.values())))
++            else:
++                check(kind == "list" and type(value) is list and value and all(map(is_str, value)))
++            db[key] = [value, exp]
++        dbs.append(db)
++    return data["clock"], dbs
++
+ 
+ def main() -> None:
+-    sys.exit("not implemented yet")
++    if len(sys.argv) > 1:
++        sys.stderr.write("error: usage: stash takes no arguments\n")
++        sys.exit(2)
++    store = Store()
++    for raw in sys.stdin.buffer:
++        line = raw.removesuffix(b"\n").decode("utf-8", "surrogateescape")
++        try:
++            tokens = tokenize(line)
++            if not tokens:
++                continue
++            out = store.execute(tokens)
++        except Err as e:
++            out = f"ERR {e}"
++        sys.stdout.buffer.write((out + "\n").encode("utf-8", "surrogateescape"))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/test_examples.py b/test_examples.py
+new file mode 100644
+index 0000000..f4f4243
+--- /dev/null
++++ b/test_examples.py
+@@ -0,0 +1,31 @@
++import json
++import pathlib
++import subprocess
++import sys
++import tempfile
++import unittest
++
++ROOT = pathlib.Path(__file__).resolve().parent
++
++
++class Examples(unittest.TestCase):
++    def test_examples(self):
++        for path in sorted((ROOT / "examples").glob("*.json")):
++            case = json.loads(path.read_text())
++            with self.subTest(path.name), tempfile.TemporaryDirectory() as tmp:
++                for name, text in case.get("files", {}).items():
++                    (pathlib.Path(tmp) / name).write_text(text)
++                for step in case.get("steps", [case]):
++                    r = subprocess.run(
++                        [sys.executable, ROOT / "main.py", *step["args"]],
++                        input=step["stdin"], capture_output=True, text=True, cwd=tmp, timeout=10)
++                    self.assertEqual((r.stdout, r.returncode), (step["stdout"], step["exit"]))
++                    prefix = step.get("stderr_prefix")
++                    if prefix:
++                        self.assertTrue(r.stderr.startswith(prefix), r.stderr)
++                    else:
++                        self.assertEqual(r.stderr, "")
++
++
++if __name__ == "__main__":
++    unittest.main()

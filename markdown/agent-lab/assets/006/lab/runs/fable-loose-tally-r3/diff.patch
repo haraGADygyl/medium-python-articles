@@ -1,0 +1,926 @@
+diff --git a/main.py b/main.py
+index fb3d081..a68a982 100644
+--- a/main.py
++++ b/main.py
+@@ -1,9 +1,853 @@
++"""tally: validate a plain-text double-entry journal and report balances."""
++
++import os
++import posixpath
++import re
+ import sys
+ 
++LIMIT = 9223372036854775807
++
++ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*")
++CODE_RE = re.compile(r"[A-Z]{3}")
++KEY_RE = re.compile(r"[a-z][a-z0-9-]*")
++NUMBER_RE = re.compile(
++    r"(-?)(0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.([0-9]+))?"
++)
++DATE_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
++HEADER_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})( +)(.*)", re.S)
++FILTER_RE = re.compile(r"([a-z][a-z0-9-]*)(?:(=|!=)(.+))?", re.S)
++TWO_SPACES_RE = re.compile(r" {2,}")
++
++USAGE = (
++    "usage: tally check FILE\n"
++    "       tally balance FILE [--depth N] [--where FILTER]... [--begin DATE] [--end DATE] [ACCOUNT]\n"
++    "       tally register FILE ACCOUNT [--where FILTER]... [--begin DATE] [--end DATE] [--period P]\n"
++    "       tally meta FILE KEY [--where FILTER]... [ACCOUNT]\n"
++    "       tally files FILE\n"
++    "       tally lots FILE [--end DATE] [ACCOUNT]\n"
++    "       tally gains FILE [--begin DATE] [--end DATE] [ACCOUNT]\n"
++)
++
++
++class UsageError(Exception):
++    pass
++
++
++class CannotRead(Exception):
++    pass
++
++
++class JournalError(Exception):
++    def __init__(self, loc, message):
++        super().__init__(message)
++        self.loc = loc  # (display path or None, line number)
++        self.message = message
++
++
++# ---------------------------------------------------------------- helpers
++
++
++def valid_date(text):
++    m = DATE_RE.fullmatch(text)
++    if not m:
++        return False
++    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
++    if year < 1 or month < 1 or month > 12 or day < 1:
++        return False
++    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
++    days = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
++    return day <= days[month - 1]
++
++
++def round_div(num, den):
++    """num / den rounded half to even (den > 0)."""
++    q, r = divmod(num, den)
++    twice = 2 * r
++    if twice > den or (twice == den and q % 2 == 1):
++        q += 1
++    return q
++
++
++def in_range(value):
++    return -LIMIT <= value <= LIMIT
++
++
++def parse_scaled(text, decimals, signed, what):
++    """Parse a NUMBER-like word into an integer scaled by 10**decimals."""
++    m = NUMBER_RE.fullmatch(text)
++    if not m:
++        raise ValueError("invalid %s '%s'" % (what, text))
++    sign, integer, frac = m.group(1), m.group(2), m.group(3) or ""
++    if sign and not signed:
++        raise ValueError("invalid %s '%s'" % (what, text))
++    if len(frac) > decimals:
++        raise ValueError("too many decimals in %s '%s'" % (what, text))
++    value = int(integer.replace(",", "")) * 10**decimals
++    if frac:
++        value += int(frac) * 10 ** (decimals - len(frac))
++    if sign:
++        value = -value
++    if not in_range(value):
++        raise ValueError("amount too large")
++    return value
++
++
++def fmt_amount(value, decimals):
++    sign = "-" if value < 0 else ""
++    value = abs(value)
++    if decimals:
++        whole, frac = divmod(value, 10**decimals)
++        return "%s%s.%0*d" % (sign, format(whole, ","), decimals, frac)
++    return sign + format(value, ",")
++
++
++def fmt_cost(millionths, decimals):
++    whole, frac = divmod(millionths, 10**6)
++    digits = "%06d" % frac
++    keep = len(digits.rstrip("0"))
++    if keep < decimals:
++        keep = decimals
++    digits = digits[:keep]
++    text = format(whole, ",")
++    if digits:
++        text += "." + digits
++    return text
++
++
++def matches(account, pattern):
++    if pattern is None:
++        return True
++    return account == pattern or account.startswith(pattern + ":")
++
++
++# ---------------------------------------------------------------- model
++
++
++class Posting:
++    __slots__ = (
++        "loc", "account", "kind", "amount", "cur", "weight", "wcur",
++        "assertion", "lot", "sale_price", "basis", "proceeds", "own_meta",
++        "meta",
++    )
++
++    def __init__(self, loc, account):
++        self.loc = loc
++        self.account = account
++        self.kind = "missing"  # missing | plain | assign
++        self.amount = None
++        self.cur = None
++        self.weight = None
++        self.wcur = None
++        self.assertion = None  # (balance, code3)
++        self.lot = None  # (cost millionths, code2)
++        self.sale_price = False
++        self.basis = None
++        self.proceeds = None
++        self.own_meta = {}
++        self.meta = None
++
++
++class Transaction:
++    __slots__ = ("loc", "date", "description", "postings", "meta")
++
++    def __init__(self, loc, date, description):
++        self.loc = loc
++        self.date = date
++        self.description = description
++        self.postings = []
++        self.meta = {}
++
++
++class FileInfo:
++    __slots__ = ("display", "count")
++
++    def __init__(self, display):
++        self.display = display
++        self.count = 0
++
++
++# ---------------------------------------------------------------- reading
++
++
++class Journal:
++    def __init__(self, main_path):
++        self.main_path = main_path
++        self.decimals = {}
++        self.used = set()
++        self.transactions = []
++        self.files = {}  # file id -> FileInfo
++        self.file_order = []
++        self.stack = []
++        self.main_id = None
++
++    def dec(self, code):
++        return self.decimals.get(code, 2)
++
++    # -- files
++
++    @staticmethod
++    def load(path):
++        with open(path, "rb") as handle:
++            st = os.fstat(handle.fileno())
++            data = handle.read()
++        return (st.st_dev, st.st_ino), data
++
++    def read_main(self):
++        try:
++            file_id, data = self.load(self.main_path)
++        except (OSError, ValueError):
++            raise CannotRead()
++        self.main_id = file_id
++        name = os.path.basename(self.main_path)
++        self.files[file_id] = FileInfo(name)
++        self.file_order.append(file_id)
++        self.read_lines(file_id, data, self.main_path, name, None)
++
++    def include(self, loc, path, holder_path, holder_rel):
++        if not path:
++            raise JournalError(loc, "include needs a path")
++        actual = os.path.join(os.path.dirname(holder_path), path)
++        try:
++            file_id, data = self.load(actual)
++        except (OSError, ValueError):
++            # `NAME/..` pairs are removed lexically, so NAME need not exist.
++            try:
++                actual = os.path.normpath(actual)
++                file_id, data = self.load(actual)
++            except (OSError, ValueError):
++                raise JournalError(loc, "cannot read included file '%s'" % path)
++        if file_id in self.stack:
++            raise JournalError(loc, "include cycle: '%s' is being read" % path)
++        generic = path.replace(os.sep, "/")
++        if os.path.isabs(path):
++            base = os.path.abspath(os.path.dirname(self.main_path))
++            rel = os.path.relpath(os.path.abspath(path), base).replace(os.sep, "/")
++        else:
++            rel = posixpath.join(posixpath.dirname(holder_rel), generic)
++        rel = posixpath.normpath(rel)
++        if file_id not in self.files:
++            self.files[file_id] = FileInfo(rel)
++            self.file_order.append(file_id)
++        self.read_lines(file_id, data, actual, rel, self.files[file_id].display)
++
++    def read_lines(self, file_id, data, actual_path, rel, display):
++        self.stack.append(file_id)
++        info = self.files[file_id]
++        text = data.decode("utf-8", "surrogateescape")
++        lines = text.split("\n")
++        last = len(lines) - 1
++        for i in range(last):
++            if lines[i].endswith("\r"):
++                lines[i] = lines[i][:-1]
++        if lines[last] == "":
++            lines.pop()
++
++        current = None
++        for number, line in enumerate(lines, 1):
++            loc = (display, number)
++            stripped = line.lstrip(" ")
++            if stripped == "" or stripped[0] in "#;":
++                continue
++            if line[0] == " ":
++                indent = len(line) - len(stripped)
++                word = stripped.split(" ", 1)[0]
++                is_meta = word.endswith(":")
++                if indent < 2:
++                    raise JournalError(
++                        loc, "an indented line must start with at least two spaces"
++                    )
++                if current is None:
++                    raise JournalError(
++                        loc,
++                        "%s outside a transaction"
++                        % ("metadata" if is_meta else "posting"),
++                    )
++                if is_meta:
++                    self.read_meta(loc, current, word, stripped)
++                else:
++                    current.postings.append(self.read_posting(loc, stripped))
++                continue
++            if current is not None:
++                self.close(current)
++                current = None
++            if line == "currency" or line.startswith("currency "):
++                self.read_currency(loc, line)
++            elif line == "include" or line.startswith("include "):
++                self.include(loc, line[len("include"):].strip(" "), actual_path, rel)
++            else:
++                current = self.read_header(loc, line)
++                self.transactions.append(current)
++                info.count += 1
++        if current is not None:
++            self.close(current)
++        self.stack.pop()
++
++    # -- lines
++
++    def read_currency(self, loc, line):
++        words = [w for w in line.split(" ") if w]
++        if len(words) != 3:
++            raise JournalError(loc, "expected 'currency CODE DECIMALS'")
++        code, decimals = words[1], words[2]
++        if not CODE_RE.fullmatch(code):
++            raise JournalError(loc, "invalid currency code '%s'" % code)
++        if len(decimals) != 1 or decimals not in "0123456":
++            raise JournalError(loc, "invalid decimals '%s'" % decimals)
++        if code in self.decimals:
++            raise JournalError(loc, "currency %s is already declared" % code)
++        if code in self.used:
++            raise JournalError(loc, "currency %s is declared after its first use" % code)
++        self.decimals[code] = int(decimals)
++
++    def read_header(self, loc, line):
++        m = HEADER_RE.fullmatch(line)
++        if not m:
++            raise JournalError(loc, "invalid transaction header")
++        date = m.group(1)
++        if not valid_date(date):
++            raise JournalError(loc, "invalid date '%s'" % date)
++        description = m.group(3).rstrip(" ")
++        if not description:
++            raise JournalError(loc, "missing description")
++        return Transaction(loc, date, description)
++
++    def read_meta(self, loc, tx, word, stripped):
++        key = word[:-1]
++        if not KEY_RE.fullmatch(key):
++            raise JournalError(loc, "invalid metadata key '%s'" % key)
++        value = stripped[len(word):].strip(" ")
++        if not value:
++            raise JournalError(loc, "metadata '%s' has no value" % key)
++        target = tx.postings[-1].own_meta if tx.postings else tx.meta
++        if key in target:
++            raise JournalError(loc, "duplicate metadata key '%s'" % key)
++        target[key] = value
++
++    def code(self, loc, word):
++        if not CODE_RE.fullmatch(word):
++            raise JournalError(loc, "invalid currency code '%s'" % word)
++        self.used.add(word)
++        return word
++
++    def number(self, loc, word, decimals, signed, what):
++        try:
++            return parse_scaled(word, decimals, signed, what)
++        except ValueError as exc:
++            raise JournalError(loc, str(exc))
++
++    def read_posting(self, loc, stripped):
++        body = stripped.rstrip(" ")
++        m = TWO_SPACES_RE.search(body)
++        if m:
++            account, rest = body[: m.start()], body[m.end():]
++        else:
++            account, rest = body, ""
++        if not ACCOUNT_RE.fullmatch(account):
++            raise JournalError(loc, "invalid account name '%s'" % account)
++        posting = Posting(loc, account)
++        words = [w for w in rest.split(" ") if w]
++        if not words:
++            return posting
++        bad = JournalError(loc, "invalid amount '%s'" % rest)
++
++        if words[0] == "=":
++            if len(words) != 3:
++                raise bad
++            code3 = self.code(loc, words[2])
++            balance = self.number(loc, words[1], self.dec(code3), True, "balance")
++            posting.kind = "assign"
++            posting.cur = code3
++            posting.wcur = code3
++            posting.assertion = (balance, code3)
++            return posting
++
++        if len(words) < 2:
++            raise bad
++        code = self.code(loc, words[1])
++        dec1 = self.dec(code)
++        amount = self.number(loc, words[0], dec1, True, "number")
++        posting.kind = "plain"
++        posting.amount = amount
++        posting.cur = code
++        posting.weight = amount
++        posting.wcur = code
++        i = 2
++
++        def cost_of(quantity, millionths, code2):
++            value = round_div(
++                quantity * millionths * 10 ** self.dec(code2), 10 ** (dec1 + 6)
++            )
++            if not in_range(value):
++                raise JournalError(loc, "amount too large")
++            return value
++
++        lot_code = None
++        if i < len(words) and words[i].startswith("{"):
++            if i + 1 >= len(words) or not words[i + 1].endswith("}"):
++                raise bad
++            lot_code = self.code(loc, words[i + 1][:-1])
++            lot_cost = self.number(loc, words[i][1:], 6, False, "cost")
++            if lot_code == code:
++                raise JournalError(loc, "a lot's cost needs another currency")
++            posting.lot = (lot_cost, lot_code)
++            posting.weight = cost_of(amount, lot_cost, lot_code)
++            posting.wcur = lot_code
++            posting.basis = abs(posting.weight)
++            i += 2
++
++        if i < len(words) and words[i] == "@":
++            if i + 2 >= len(words):
++                raise bad
++            code2 = self.code(loc, words[i + 2])
++            price = self.number(loc, words[i + 1], 6, False, "price")
++            if posting.lot is None:
++                if code2 == code:
++                    raise JournalError(loc, "a price needs another currency")
++                posting.weight = cost_of(amount, price, code2)
++                posting.wcur = code2
++            else:
++                if amount >= 0:
++                    raise JournalError(loc, "a price is allowed only on a sale")
++                if code2 != lot_code:
++                    raise JournalError(
++                        loc, "a sale's price must be in the lot's currency"
++                    )
++                posting.sale_price = True
++                posting.proceeds = cost_of(-amount, price, code2)
++            i += 3
++
++        if i < len(words) and words[i] == "=":
++            if i + 2 >= len(words):
++                raise bad
++            code3 = self.code(loc, words[i + 2])
++            balance = self.number(loc, words[i + 1], self.dec(code3), True, "balance")
++            posting.assertion = (balance, code3)
++            i += 3
++
++        if i != len(words):
++            raise bad
++        return posting
++
++    def close(self, tx):
++        postings = tx.postings
++        if len(postings) < 2:
++            raise JournalError(tx.loc, "a transaction needs at least two postings")
++        missing = [k for k, p in enumerate(postings) if p.kind == "missing"]
++        if len(missing) > 1:
++            raise JournalError(tx.loc, "more than one posting omits its amount")
++        if missing:
++            k = missing[0]
++            account = postings[k].account
++            for p in postings[k + 1:]:
++                if p.kind == "assign" and p.account == account:
++                    raise JournalError(
++                        tx.loc,
++                        "a missing amount comes before an assignment to the same account",
++                    )
++        for p in postings:
++            if p.own_meta:
++                meta = dict(tx.meta)
++                meta.update(p.own_meta)
++                p.meta = meta
++            else:
++                p.meta = tx.meta
++
++    # -- settling
++
++    def settle(self):
++        self.transactions.sort(key=lambda tx: tx.date)  # stable
++        own = {}
++        rolled = {}
++        total = {}
++        lots = {}
++        for tx in self.transactions:
++            postings = tx.postings
++            # assigned amounts
++            delta = {}
++            for p in postings:
++                if p.kind == "assign":
++                    key = (p.account, p.cur)
++                    before = own.get(key, 0) + delta.get(key, 0)
++                    p.amount = p.assertion[0] - before
++                    if not in_range(p.amount):
++                        raise JournalError(p.loc, "amount too large")
++                    p.weight = p.amount
++                if p.amount is not None:
++                    key = (p.account, p.cur)
++                    delta[key] = delta.get(key, 0) + p.amount
++            # running sums
++            sums = {}
++            absent = None
++            for p in postings:
++                if p.kind == "missing":
++                    absent = p
++                    continue
++                value = sums.get(p.wcur, 0) + p.weight
++                if not in_range(value):
++                    raise JournalError(tx.loc, "amount too large")
++                sums[p.wcur] = value
++            if absent is not None:
++                if len(sums) != 1:
++                    raise JournalError(
++                        tx.loc,
++                        "the missing amount cannot be inferred from several currencies",
++                    )
++                (cur, value), = sums.items()
++                absent.amount = -value
++                absent.cur = cur
++                absent.weight = -value
++                absent.wcur = cur
++                sums[cur] = 0
++            for cur in sorted(sums):
++                if sums[cur] != 0:
++                    raise JournalError(
++                        tx.loc,
++                        "transaction does not balance: %s %s left over"
++                        % (fmt_amount(sums[cur], self.dec(cur)), cur),
++                    )
++            # apply
++            for p in postings:
++                cur = p.cur
++                amount = p.amount
++                key = (p.account, cur)
++                value = own.get(key, 0) + amount
++                own[key] = value
++                ok = in_range(value)
++                parts = p.account.split(":")
++                for n in range(1, len(parts) + 1):
++                    rkey = (":".join(parts[:n]), cur)
++                    value = rolled.get(rkey, 0) + amount
++                    rolled[rkey] = value
++                    if n < len(parts) and not in_range(value):
++                        ok = False
++                value = total.get(cur, 0) + amount
++                total[cur] = value
++                if not ok or not in_range(value):
++                    raise JournalError(p.loc, "amount too large")
++                if p.lot is not None:
++                    lkey = (p.account, cur, p.lot[0], p.lot[1])
++                    quantity = lots.get(lkey, 0) + amount
++                    if quantity < 0:
++                        raise JournalError(p.loc, "sale takes more than the lot holds")
++                    if not in_range(quantity):
++                        raise JournalError(p.loc, "amount too large")
++                    lots[lkey] = quantity
++                if p.kind != "assign" and p.assertion is not None:
++                    expected, code3 = p.assertion
++                    actual = own.get((p.account, code3), 0)
++                    if actual != expected:
++                        d = self.dec(code3)
++                        raise JournalError(
++                            p.loc,
++                            "balance assertion failed: expected %s %s, found %s %s"
++                            % (
++                                fmt_amount(expected, d), code3,
++                                fmt_amount(actual, d), code3,
++                            ),
++                        )
++
++
++# ---------------------------------------------------------------- command line
++
++
++SPECS = {
++    # command: (options, min positionals, max positionals)
++    "check": ((), 0, 0),
++    "balance": (("--depth", "--where", "--begin", "--end"), 0, 1),
++    "register": (("--where", "--begin", "--end", "--period"), 1, 1),
++    "meta": (("--where",), 1, 2),
++    "files": ((), 0, 0),
++    "lots": (("--end",), 0, 1),
++    "gains": (("--begin", "--end"), 0, 1),
++}
++
++
++class Options:
++    def __init__(self):
++        self.command = None
++        self.file = None
++        self.positionals = []
++        self.depth = None
++        self.filters = []
++        self.begin = None
++        self.end = None
++        self.period = None
++
++
++def parse_args(argv):
++    if not argv:
++        raise UsageError()
++    opts = Options()
++    opts.command = argv[0]
++    if opts.command not in SPECS:
++        raise UsageError()
++    allowed, low, high = SPECS[opts.command]
++    if len(argv) < 2:
++        raise UsageError()
++    opts.file = argv[1]
++    rest = argv[2:]
++    i = 0
++    while i < len(rest):
++        arg = rest[i]
++        if not arg.startswith("-"):
++            opts.positionals.append(arg)
++            i += 1
++            continue
++        if arg not in allowed or i + 1 >= len(rest):
++            raise UsageError()
++        value = rest[i + 1]
++        i += 2
++        if arg == "--depth":
++            if opts.depth is not None:
++                raise UsageError()
++            if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
++                raise UsageError()
++            opts.depth = int(value)
++        elif arg == "--where":
++            m = FILTER_RE.fullmatch(value)
++            if not m:
++                raise UsageError()
++            opts.filters.append((m.group(1), m.group(2), m.group(3)))
++        elif arg == "--begin":
++            if opts.begin is not None or not valid_date(value):
++                raise UsageError()
++            opts.begin = value
++        elif arg == "--end":
++            if opts.end is not None or not valid_date(value):
++                raise UsageError()
++            opts.end = value
++        elif arg == "--period":
++            if opts.period is not None or value not in ("month", "quarter", "year"):
++                raise UsageError()
++            opts.period = value
++    if not low <= len(opts.positionals) <= high:
++        raise UsageError()
++    if opts.command == "meta" and not KEY_RE.fullmatch(opts.positionals[0]):
++        raise UsageError()
++    return opts
++
++
++# ---------------------------------------------------------------- reports
++
++
++def passes(posting, filters):
++    meta = posting.meta
++    for key, op, value in filters:
++        if op is None:
++            if key not in meta:
++                return False
++        elif op == "=":
++            if meta.get(key) != value:
++                return False
++        else:
++            if key in meta and meta[key] == value:
++                return False
++    return True
++
++
++def in_dates(tx, opts):
++    if opts.begin is not None and tx.date < opts.begin:
++        return False
++    if opts.end is not None and tx.date >= opts.end:
++        return False
++    return True
++
++
++def selected(journal, opts, account):
++    for tx in journal.transactions:
++        if not in_dates(tx, opts):
++            continue
++        for p in tx.postings:
++            if matches(p.account, account) and passes(p, opts.filters):
++                yield tx, p
++
++
++def report_check(journal, opts):
++    n = len(journal.transactions)
++    return ["ok: %d transaction%s" % (n, "" if n == 1 else "s")]
++
++
++def report_files(journal, opts):
++    out = []
++    for file_id in journal.file_order:
++        info = journal.files[file_id]
++        out.append("%s  %d" % (info.display, info.count))
++    return out
++
++
++def report_balance(journal, opts):
++    account = opts.positionals[0] if opts.positionals else None
++    balances = {}
++    for tx, p in selected(journal, opts, account):
++        name = p.account
++        if opts.depth is not None:
++            parts = name.split(":")
++            if len(parts) > opts.depth:
++                name = ":".join(parts[: opts.depth])
++        key = (name, p.cur)
++        balances[key] = balances.get(key, 0) + p.amount
++    out = []
++    totals = {}
++    for name, cur in sorted(balances):
++        value = balances[(name, cur)]
++        if value == 0:
++            continue
++        out.append("%s  %s %s" % (name, fmt_amount(value, journal.dec(cur)), cur))
++        totals[cur] = totals.get(cur, 0) + value
++    for cur in sorted(totals):
++        out.append("TOTAL  %s %s" % (fmt_amount(totals[cur], journal.dec(cur)), cur))
++    return out
++
++
++def fmt_multi(journal, amounts):
++    return ", ".join(
++        "%s %s" % (fmt_amount(amounts[cur], journal.dec(cur)), cur)
++        for cur in sorted(amounts)
++    )
++
++
++def period_of(date, period):
++    if period == "month":
++        return date[:7]
++    if period == "quarter":
++        return "%s-Q%d" % (date[:4], (int(date[5:7]) - 1) // 3 + 1)
++    return date[:4]
++
++
++def report_register(journal, opts):
++    account = opts.positionals[0]
++    out = []
++    running = {}
++    if opts.period is None:
++        for tx, p in selected(journal, opts, account):
++            running[p.cur] = running.get(p.cur, 0) + p.amount
++            out.append(
++                "%s %s | %s | %s %s | %s"
++                % (
++                    tx.date, tx.description, p.account,
++                    fmt_amount(p.amount, journal.dec(p.cur)), p.cur,
++                    fmt_multi(journal, running),
++                )
++            )
++        return out
++    label = None
++    change = {}
++
++    def flush():
++        if label is not None:
++            out.append(
++                "%s | %s | %s"
++                % (label, fmt_multi(journal, change), fmt_multi(journal, running))
++            )
++
++    for tx, p in selected(journal, opts, account):
++        this = period_of(tx.date, opts.period)
++        if this != label:
++            flush()
++            label = this
++            change = {}
++        change[p.cur] = change.get(p.cur, 0) + p.amount
++        running[p.cur] = running.get(p.cur, 0) + p.amount
++    flush()
++    return out
++
++
++def report_meta(journal, opts):
++    key = opts.positionals[0]
++    account = opts.positionals[1] if len(opts.positionals) > 1 else None
++    counts = {}
++    for tx, p in selected(journal, opts, account):
++        if key in p.meta:
++            value = p.meta[key]
++            counts[value] = counts.get(value, 0) + 1
++    return ["%s  %d" % (value, counts[value]) for value in sorted(counts)]
++
++
++def report_lots(journal, opts):
++    account = opts.positionals[0] if opts.positionals else None
++    lots = {}
++    for tx, p in selected(journal, opts, account):
++        if p.lot is None:
++            continue
++        key = (p.account, p.cur, p.lot[1], p.lot[0])
++        lots[key] = lots.get(key, 0) + p.amount
++    out = []
++    for key in sorted(lots):
++        quantity = lots[key]
++        if quantity == 0:
++            continue
++        name, code, code2, cost = key
++        out.append(
++            "%s  %s %s {%s %s}"
++            % (
++                name, fmt_amount(quantity, journal.dec(code)), code,
++                fmt_cost(cost, journal.dec(code2)), code2,
++            )
++        )
++    return out
++
++
++def report_gains(journal, opts):
++    account = opts.positionals[0] if opts.positionals else None
++    out = []
++    for tx, p in selected(journal, opts, account):
++        if p.lot is None or not p.sale_price:
++            continue
++        code2 = p.lot[1]
++        d2 = journal.dec(code2)
++        out.append(
++            "%s %s | %s | %s %s | basis %s %s | proceeds %s %s | gain %s %s"
++            % (
++                tx.date, tx.description, p.account,
++                fmt_amount(p.amount, journal.dec(p.cur)), p.cur,
++                fmt_amount(p.basis, d2), code2,
++                fmt_amount(p.proceeds, d2), code2,
++                fmt_amount(p.proceeds - p.basis, d2), code2,
++            )
++        )
++    return out
++
++
++REPORTS = {
++    "check": report_check,
++    "balance": report_balance,
++    "register": report_register,
++    "meta": report_meta,
++    "files": report_files,
++    "lots": report_lots,
++    "gains": report_gains,
++}
++
++
++def emit(stream, text):
++    stream.buffer.write(text.encode("utf-8", "surrogateescape"))
++    stream.buffer.flush()
++
+ 
+-def main() -> None:
+-    sys.exit("not implemented yet")
++def main(argv):
++    try:
++        opts = parse_args(argv)
++    except UsageError:
++        emit(sys.stderr, USAGE)
++        return 2
++    journal = Journal(opts.file)
++    try:
++        journal.read_main()
++        journal.settle()
++    except CannotRead:
++        emit(sys.stderr, "error: cannot read %s\n" % opts.file)
++        return 2
++    except JournalError as exc:
++        display, number = exc.loc
++        prefix = "error: " if display is None else "error: %s: " % display
++        emit(sys.stderr, "%sline %d: %s\n" % (prefix, number, exc.message))
++        return 1
++    lines = REPORTS[opts.command](journal, opts)
++    if lines:
++        emit(sys.stdout, "\n".join(lines) + "\n")
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.setrecursionlimit(10000)
++    sys.exit(main(sys.argv[1:]))
+diff --git a/run_examples.py b/run_examples.py
+new file mode 100644
+index 0000000..9a5c6c2
+--- /dev/null
++++ b/run_examples.py
+@@ -0,0 +1,59 @@
++"""Run every case in examples/ against main.py: python3 run_examples.py"""
++
++import glob
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.abspath(__file__))
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run_case(case):
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, content in (case.get("files") or {}).items():
++            path = os.path.join(tmp, name)
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            with open(path, "w", encoding="utf-8", newline="") as handle:
++                handle.write(content)
++        proc = subprocess.run(
++            [sys.executable, MAIN] + case["args"],
++            cwd=tmp,
++            input=(case.get("stdin") or "").encode(),
++            capture_output=True,
++        )
++    out = proc.stdout.decode("utf-8", "replace")
++    err = proc.stderr.decode("utf-8", "replace")
++    problems = []
++    if out != case["stdout"]:
++        problems.append("stdout: %r != %r" % (out, case["stdout"]))
++    if proc.returncode != case["exit"]:
++        problems.append("exit: %r != %r" % (proc.returncode, case["exit"]))
++    prefix = case.get("stderr_prefix")
++    if prefix and not err.startswith(prefix):
++        problems.append("stderr: %r lacks prefix %r" % (err, prefix))
++    if not prefix and proc.returncode == 0 and err:
++        problems.append("unexpected stderr: %r" % err)
++    return problems
++
++
++def main():
++    failed = 0
++    paths = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
++    for path in paths:
++        with open(path, encoding="utf-8") as handle:
++            case = json.load(handle)
++        problems = run_case(case)
++        if problems:
++            failed += 1
++            print("FAIL", os.path.basename(path))
++            for problem in problems:
++                print("   ", problem)
++    print("%d/%d passed" % (len(paths) - failed, len(paths)))
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

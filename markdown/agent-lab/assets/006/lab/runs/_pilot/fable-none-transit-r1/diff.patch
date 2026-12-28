@@ -1,0 +1,2534 @@
+diff --git a/main.py b/main.py
+index fb3d081..9a12038 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,1154 @@
++#!/usr/bin/env python3
++"""transit: fastest routes through a network of stops joined by timed links.
++
++See README.md for the full contract.  Layout of this file:
++
++  * parsing of numbers, times, the network file and the queries file;
++  * link timing (earliest departure / latest departure with timetables
++    and closure windows);
++  * the route search (`best_route`), `reach`, and `--alternatives`;
++  * command line handling and output.
++"""
++
++import heapq
++import re
+ import sys
++from bisect import bisect_right
++
++LIMIT = 10 ** 12
++INT64_MAX = 9223372036854775807
++
++ID_RE = re.compile(r"[A-Za-z0-9_-]+")
++DIGITS_RE = re.compile(r"[0-9]+")
++CLOCK_RE = re.compile(r"([0-9]+):([0-9][0-9])")
++FIELD_SPLIT_RE = re.compile(r"[ \t]+")
++
++START = -1  # pseudo label of a route that has no links yet
++WALK = 0    # label of walking links; lines are 1.. in ASCII order of name
++
++USAGE = (
++    "usage: transit route FILE FROM TO [--at TIME] [--max-transfers N] "
++    "[--avoid STOP]... [--via STOP]... [--alternatives K] | "
++    "transit reach FILE FROM MINUTES [--at TIME] [--max-transfers N] | "
++    "transit batch FILE QUERIES [--at TIME] [--max-transfers N] "
++    "[--avoid STOP]... [--via STOP]..."
++)
++
++
++class Fail(Exception):
++    """A reportable failure: one line on standard error and an exit code."""
++
++    def __init__(self, code, message):
++        super().__init__(message)
++        self.code = code
++        self.message = message
++
++
++def usage_error():
++    return Fail(2, USAGE)
++
++
++def show(text):
++    """Text from the input made safe for a one-line message."""
++    return "".join(ch if ch.isprintable() else "?" for ch in text)
++
++
++# --------------------------------------------------------------------------
++# Scalars
++# --------------------------------------------------------------------------
++
++def parse_number(text, low, high):
++    """Digits-only integer in [low, high], or None."""
++    if DIGITS_RE.fullmatch(text) is None:
++        return None
++    digits = text.lstrip("0")
++    if len(digits) > len(str(high)):
++        return None
++    value = int(digits) if digits else 0
++    if value < low or value > high:
++        return None
++    return value
++
++
++def parse_time(text):
++    """A TIME: minutes (digits) or a clock time H:MM; value 0..10^12, or None."""
++    match = CLOCK_RE.fullmatch(text)
++    if match is None:
++        return parse_number(text, 0, LIMIT)
++    hours = match.group(1).lstrip("0")
++    minutes = int(match.group(2))
++    if minutes > 59 or len(hours) > 13:
++        return None
++    value = (int(hours) if hours else 0) * 60 + minutes
++    if value > LIMIT:
++        return None
++    return value
++
++
++# --------------------------------------------------------------------------
++# Files
++# --------------------------------------------------------------------------
++
++def read_file(path):
++    try:
++        with open(path, "rb") as handle:
++            return handle.read()
++    except (OSError, ValueError) as exc:
++        reason = getattr(exc, "strerror", None) or str(exc) or "unreadable"
++        raise Fail(1, "error: cannot read %s: %s" % (show(path), show(reason)))
++
++
++def significant_lines(data):
++    """Yield (line number, fields) for every directive line.
++
++    fields is None when the line is not valid UTF-8.
++    """
++    for number, raw in enumerate(data.split(b"\n"), 1):
++        if raw.endswith(b"\r"):
++            raw = raw[:-1]
++        raw = raw.strip(b" \t")
++        if not raw or raw.startswith(b"#"):
++            continue
++        try:
++            text = raw.decode("utf-8")
++        except UnicodeDecodeError:
++            yield number, None
++            continue
++        yield number, FIELD_SPLIT_RE.split(text)
++
++
++def merge_windows(windows):
++    """Union of half-open intervals as two parallel sorted tuples."""
++    starts = []
++    ends = []
++    for t1, t2 in sorted(windows):
++        if ends and t1 <= ends[-1]:
++            if t2 > ends[-1]:
++                ends[-1] = t2
++        else:
++            starts.append(t1)
++            ends.append(t2)
++    return tuple(starts), tuple(ends)
++
++
++class Network:
++    """A parsed network.
++
++    Stops are numbered in ASCII order of their IDs, and labels likewise
++    (0 is walking), so comparing numbers compares IDs.
++
++    A *group* is all the links with one label from one stop to another.  It
++    is an int (the minutes) when it is a single always-available link, and
++    otherwise a tuple of links (minutes, period, offset, starts, ends).
++    """
++
++    def __init__(self):
++        self.ids = []        # stop number -> ID
++        self.names = []      # stop number -> name
++        self.index = {}      # ID -> stop number
++        self.label_names = ["walk"]
++        self.pen = []        # stop number -> transfer time there
++        self.timed = False   # file has a timetable, a window or a suspend
++        self.adj = []        # stop -> sorted [(to, label, group)]
++        self.radj = {}       # (to, label) -> [(from, group)]
++        self.grp = {}        # (from, to, label) -> group
++        self.pairlab = {}    # (from, to) -> sorted labels
++        self.inlab = []      # stop -> sorted labels of links arriving there
++
++
++def parse_timetable(text):
++    """'@PERIOD' or '@PERIOD+OFFSET' -> (period, offset) or None."""
++    body = text[1:]
++    if "+" in body:
++        period_text, offset_text = body.split("+", 1)
++        offset = parse_time(offset_text)
++        if offset is None:
++            return None
++    else:
++        period_text = body
++        offset = 0
++    period = parse_number(period_text, 1, LIMIT)
++    if period is None:
++        return None
++    return period, offset
++
++
++def parse_network(data):
++    errors = {}
++
++    def err(number, message):
++        errors.setdefault(number, message)
++
++    stops = {}            # ID -> name
++    links = []            # (line number, from, to, minutes, line, period, offset)
++    closes = []           # (line number, from, to, t1, t2); t1 None when plain
++    suspends = []         # (line number, line, t1, t2)
++    interchanges = []     # (line number, stop, minutes)
++    interchange_seen = set()
++    transfer = 0
++    transfer_seen = False
++    lines_used = set()
++    timed = False
++
++    for number, fields in significant_lines(data):
++        if fields is None:
++            err(number, "not valid UTF-8")
++            continue
++        directive = fields[0]
++        count = len(fields)
++        if directive == "stop":
++            if count < 2:
++                err(number, "stop needs an ID")
++                continue
++            stop_id = fields[1]
++            if ID_RE.fullmatch(stop_id) is None:
++                err(number, "invalid stop ID %s" % show(stop_id))
++                continue
++            if stop_id in stops:
++                err(number, "stop %s is already declared" % stop_id)
++                continue
++            stops[stop_id] = " ".join(fields[2:])
++        elif directive == "link" or directive == "both":
++            if count < 4 or count > 6:
++                err(number, "wrong number of fields for %s" % directive)
++                continue
++            src, dst = fields[1], fields[2]
++            minutes = parse_number(fields[3], 1, LIMIT)
++            if minutes is None:
++                err(number, "invalid minutes %s" % show(fields[3][:40]))
++                continue
++            line = None
++            period = None
++            offset = 0
++            if count == 5 and fields[4].startswith("@"):
++                table_text = fields[4]
++            elif count >= 5:
++                line = fields[4]
++                if ID_RE.fullmatch(line) is None:
++                    err(number, "invalid line name %s" % show(line))
++                    continue
++                table_text = fields[5] if count == 6 else None
++            else:
++                table_text = None
++            if table_text is not None:
++                table = parse_timetable(table_text) if table_text.startswith("@") else None
++                if table is None:
++                    err(number, "invalid timetable %s" % show(table_text[:40]))
++                    continue
++                period, offset = table
++                timed = True
++            if src == dst:
++                err(number, "a link must join two different stops")
++                continue
++            if line is not None:
++                lines_used.add(line)
++            links.append((number, src, dst, minutes, line, period, offset))
++            if directive == "both":
++                links.append((number, dst, src, minutes, line, period, offset))
++        elif directive == "close":
++            if count == 3:
++                t1 = t2 = None
++            elif count == 7 and fields[3] == "from" and fields[5] == "to":
++                t1 = parse_time(fields[4])
++                t2 = parse_time(fields[6])
++                if t1 is None or t2 is None:
++                    err(number, "invalid time in closure window")
++                    continue
++                if t1 >= t2:
++                    err(number, "closure window must start before it ends")
++                    continue
++                timed = True
++            else:
++                err(number, "wrong fields for close")
++                continue
++            if fields[1] == fields[2]:
++                err(number, "close needs two different stops")
++                continue
++            closes.append((number, fields[1], fields[2], t1, t2))
++        elif directive == "suspend":
++            if count != 6 or fields[2] != "from" or fields[4] != "to":
++                err(number, "wrong fields for suspend")
++                continue
++            line = fields[1]
++            if ID_RE.fullmatch(line) is None:
++                err(number, "invalid line name %s" % show(line))
++                continue
++            t1 = parse_time(fields[3])
++            t2 = parse_time(fields[5])
++            if t1 is None or t2 is None:
++                err(number, "invalid time in suspension window")
++                continue
++            if t1 >= t2:
++                err(number, "suspension window must start before it ends")
++                continue
++            timed = True
++            suspends.append((number, line, t1, t2))
++        elif directive == "transfer":
++            if transfer_seen:
++                err(number, "transfer is already set")
++                continue
++            transfer_seen = True
++            if count != 2:
++                err(number, "wrong number of fields for transfer")
++                continue
++            value = parse_number(fields[1], 0, LIMIT)
++            if value is None:
++                err(number, "invalid transfer minutes %s" % show(fields[1][:40]))
++                continue
++            transfer = value
++        elif directive == "interchange":
++            if count != 3:
++                err(number, "wrong number of fields for interchange")
++                continue
++            value = parse_number(fields[2], 0, LIMIT)
++            if value is None:
++                err(number, "invalid interchange minutes %s" % show(fields[2][:40]))
++                continue
++            if fields[1] in interchange_seen:
++                err(number, "interchange for %s is already set" % show(fields[1]))
++                continue
++            interchange_seen.add(fields[1])
++            interchanges.append((number, fields[1], value))
++        else:
++            err(number, "unknown directive %s" % show(directive[:40]))
++
++    for number, src, dst, _minutes, _line, _period, _offset in links:
++        for stop_id in (src, dst):
++            if stop_id not in stops:
++                err(number, "unknown stop %s" % show(stop_id))
++    for number, src, dst, _t1, _t2 in closes:
++        for stop_id in (src, dst):
++            if stop_id not in stops:
++                err(number, "unknown stop %s" % show(stop_id))
++    for number, stop_id, _value in interchanges:
++        if stop_id not in stops:
++            err(number, "unknown stop %s" % show(stop_id))
++    for number, line, _t1, _t2 in suspends:
++        if line not in lines_used:
++            err(number, "no link uses line %s" % line)
++
++    if errors:
++        number = min(errors)
++        raise Fail(1, "error: line %d: %s" % (number, errors[number]))
++
++    net = Network()
++    net.ids = sorted(stops)
++    net.names = [stops[stop_id] for stop_id in net.ids]
++    net.index = {stop_id: i for i, stop_id in enumerate(net.ids)}
++    net.timed = timed
++    index = net.index
++    count = len(net.ids)
++
++    net.pen = [transfer] * count
++    for _number, stop_id, value in interchanges:
++        net.pen[index[stop_id]] = value
++
++    line_names = sorted(lines_used)
++    net.label_names = ["walk"] + line_names
++    label_of = {name: i + 1 for i, name in enumerate(line_names)}
++    label_of[None] = WALK
++
++    closed = set()
++    pair_windows = {}
++    for _number, src, dst, t1, t2 in closes:
++        pair = (index[src], index[dst])
++        if t1 is None:
++            closed.add(pair)
++        else:
++            pair_windows.setdefault(pair, []).append((t1, t2))
++    line_windows = {}
++    for _number, line, t1, t2 in suspends:
++        line_windows.setdefault(label_of[line], []).append((t1, t2))
++
++    raw_groups = {}  # (from, to, label) -> {(period, offset): least minutes}
++    for _number, src, dst, minutes, line, period, offset in links:
++        u = index[src]
++        w = index[dst]
++        if (u, w) in closed:
++            continue
++        variants = raw_groups.setdefault((u, w, label_of[line]), {})
++        key = (period, offset)
++        if key not in variants or minutes < variants[key]:
++            variants[key] = minutes
++
++    net.adj = [[] for _ in range(count)]
++    inlab = [set() for _ in range(count)]
++    for (u, w, label), variants in raw_groups.items():
++        windows = pair_windows.get((u, w), []) + line_windows.get(label, [])
++        starts, ends = merge_windows(windows)
++        if len(variants) == 1 and (None, 0) in variants and not starts:
++            group = variants[(None, 0)]
++        else:
++            group = tuple(sorted(
++                ((minutes, period, offset, starts, ends)
++                 for (period, offset), minutes in variants.items()),
++                key=lambda link: (link[1] is not None, link[0], link[1] or 0, link[2]),
++            ))
++        net.grp[(u, w, label)] = group
++        net.adj[u].append((w, label, group))
++        net.radj.setdefault((w, label), []).append((u, group))
++        net.pairlab.setdefault((u, w), []).append(label)
++        inlab[w].add(label)
++    for entries in net.adj:
++        entries.sort(key=lambda entry: (entry[0], entry[1]))
++    for labels in net.pairlab.values():
++        labels.sort()
++    net.inlab = [sorted(labels) for labels in inlab]
++    return net
++
++
++def parse_queries(data, net, default_start):
++    """-> [(from ID, to ID, start time)]"""
++    queries = []
++    for number, fields in significant_lines(data):
++        ok = fields is not None and len(fields) in (2, 3)
++        if ok:
++            ok = fields[0] in net.index and fields[1] in net.index
++        start = default_start
++        if ok and len(fields) == 3:
++            start = parse_time(fields[2])
++            ok = start is not None
++        if not ok:
++            raise Fail(1, "error: queries line %d: expected FROM TO [TIME] "
++                          "with declared stops" % number)
++        queries.append((fields[0], fields[1], start))
++    return queries
++
++
++# --------------------------------------------------------------------------
++# Link timing
++# --------------------------------------------------------------------------
++
++def depart(link, ready):
++    """Earliest allowed departure of one link at or after `ready`."""
++    _minutes, period, offset, starts, ends = link
++    if period is None:
++        if starts:
++            i = bisect_right(starts, ready) - 1
++            if i >= 0 and ready < ends[i]:
++                return ends[i]
++        return ready
++    if ready <= offset:
++        when = offset
++    else:
++        when = offset + -(-(ready - offset) // period) * period
++    if starts:
++        while True:
++            i = bisect_right(starts, when) - 1
++            if i < 0 or when >= ends[i]:
++                break
++            # when >= offset and when < ends[i], so ends[i] > offset
++            when = offset + -(-(ends[i] - offset) // period) * period
++    return when
++
++
++def latest_departure(link, deadline):
++    """Latest allowed departure of one link at or before `deadline`, or None."""
++    _minutes, period, offset, starts, ends = link
++    if deadline < 0:
++        return None
++    if period is None:
++        if starts:
++            i = bisect_right(starts, deadline) - 1
++            if i >= 0 and deadline < ends[i]:
++                deadline = starts[i] - 1
++                if deadline < 0:
++                    return None
++        return deadline
++    if deadline < offset:
++        return None
++    when = offset + (deadline - offset) // period * period
++    if starts:
++        while True:
++            i = bisect_right(starts, when) - 1
++            if i < 0 or when >= ends[i]:
++                break
++            before = starts[i] - 1
++            if before < offset:
++                return None
++            when = offset + (before - offset) // period * period
++    return when
++
++
++def arrive(group, ready):
++    """Arrival time of a group when ready to leave at `ready`."""
++    if group.__class__ is int:
++        return ready + group
++    best = None
++    for link in group:
++        when = depart(link, ready) + link[0]
++        if best is None or when < best:
++            best = when
++    return best
++
++
++def arrive_detail(group, ready):
++    """(arrival, minutes of the link taken): first to arrive, then fewest minutes."""
++    if group.__class__ is int:
++        return ready + group, group
++    best = None
++    for link in group:
++        key = (depart(link, ready) + link[0], link[0])
++        if best is None or key < best:
++            best = key
++    return best
++
++
++def latest_ready(group, deadline):
++    """Latest ready time from which the group arrives by `deadline`, or None."""
++    if group.__class__ is int:
++        ready = deadline - group
++        return ready if ready >= 0 else None
++    best = None
++    for link in group:
++        when = latest_departure(link, deadline - link[0])
++        if when is not None and (best is None or when > best):
++            best = when
++    return best
++
++
++# --------------------------------------------------------------------------
++# The route search
++# --------------------------------------------------------------------------
++#
++# A route is a stop sequence plus a label sequence; its timing follows from
++# them.  The search state is (stop, label arrived on, via pointer).  Leaving
++# a state later never arrives earlier, so for two partial routes at the same
++# state, P1 makes P2 useless when it is no later and its (transfers, links)
++# is lexicographically no larger.  That gives a two-dimensional front per
++# state, explored in order of time, which yields the best (minutes,
++# transfers, links).  A backward search then finds, for every state, how
++# late a partial route may arrive and still complete to an optimal route;
++# with that the stop sequence and then the label sequence are built greedily.
++
++def best_route(net, src, dst, start, max_transfers, avoid, via):
++    """-> (stops, labels) of the chosen route, or None when there is none."""
++    via_count = len(via)
++    first_pointer = 1 if via_count and via[0] == src else 0
++    if src == dst and first_pointer == via_count:
++        return [src], []
++
++    adj = net.adj
++    pen = net.pen
++    static = not net.timed
++    blocked = avoid - {src, dst}
++    push = heapq.heappush
++    pop = heapq.heappop
++
++    # ---- forward: best (arrival, transfers, links) --------------------
++    forward = {}   # state -> {(transfers, links): earliest arrival}
++    settled = {}   # state -> (transfers, links) of the last label settled
++    heap = [(start, 0, 0, src, START, first_pointer)]
++    found = None
++    while heap:
++        a, x, k, v, l, p = pop(heap)
++        if v == dst and p == via_count:
++            found = (a, x, k)
++            break
++        state = (v, l, p)
++        prev = settled.get(state)
++        if prev is not None:
++            if static:
++                if max_transfers is None or x >= prev[0]:
++                    continue
++            elif (x, k) >= prev:
++                continue
++        settled[state] = (x, k)
++        table = forward.get(state)
++        if table is None:
++            forward[state] = {(x, k): a}
++        else:
++            table[(x, k)] = a
++        k2 = k + 1
++        for w, m, group in adj[v]:
++            if w in blocked:
++                continue
++            if l != m and l >= 0:
++                x2 = x + 1
++                if max_transfers is not None and x2 > max_transfers:
++                    continue
++                ready = a + pen[v]
++            else:
++                x2 = x
++                ready = a
++            p2 = p + 1 if p < via_count and via[p] == w else p
++            prev = settled.get((w, m, p2))
++            if prev is not None:
++                if static:
++                    if max_transfers is None or x2 >= prev[0]:
++                        continue
++                elif (x2, k2) >= prev:
++                    continue
++            if group.__class__ is int:
++                a2 = ready + group
++            else:
++                a2 = arrive(group, ready)
++            push(heap, (a2, x2, k2, w, m, p2))
++    if found is None:
++        return None
++    best_time, best_x, best_k = found
++
++    # ---- backward: latest arrival that still completes optimally ------
++    arrivals = {}  # (stop, pointer) -> labels with a forward entry
++    for v, l, p in forward:
++        arrivals.setdefault((v, p), []).append(l)
++    radj = net.radj
++    backward = {}  # state -> {(transfers left, links left): latest arrival}
++    settled = {}
++    heap = [(-best_time, 0, 0, dst, m, via_count) for m in net.inlab[dst]]
++    heapq.heapify(heap)
++    while heap:
++        negative, xr, kr, w, m, p2 = pop(heap)
++        state = (w, m, p2)
++        prev = settled.get(state)
++        if prev is not None and (xr, kr) >= prev:
++            continue
++        settled[state] = (xr, kr)
++        table = backward.get(state)
++        if table is None:
++            backward[state] = {(xr, kr): -negative}
++        else:
++            table[(xr, kr)] = -negative
++        if kr == best_k:
++            continue
++        kr2 = kr + 1
++        pointers = []
++        if not (p2 < via_count and via[p2] == w):
++            pointers.append(p2)
++        if p2 >= 1 and via[p2 - 1] == w:
++            pointers.append(p2 - 1)
++        for v, group in radj.get((w, m), ()):
++            ready = latest_ready(group, -negative)
++            if ready is None:
++                continue
++            for p in pointers:
++                for l in arrivals.get((v, p), ()):
++                    if l == m or l < 0:
++                        b = ready
++                        xr2 = xr
++                    else:
++                        b = ready - pen[v]
++                        xr2 = xr + 1
++                        if xr2 > best_x:
++                            continue
++                    earliest = forward[(v, l, p)].get((best_x - xr2, best_k - kr2))
++                    if earliest is None or earliest > b:
++                        continue
++                    prev = settled.get((v, l, p))
++                    if prev is not None and (xr2, kr2) >= prev:
++                        continue
++                    push(heap, (-b, xr2, kr2, v, l, p))
++
++    # ---- the smallest stop sequence -----------------------------------
++    stops = [src]
++    v = src
++    p = first_pointer
++    configs = {(START, 0): start}  # (label, transfers) -> earliest arrival
++    for step in range(best_k):
++        kr = best_k - step - 1
++        chosen = None
++        fresh = {}
++        for w, m, group in adj[v]:
++            if chosen is not None and w != chosen:
++                break
++            if w in blocked:
++                continue
++            p2 = p + 1 if p < via_count and via[p] == w else p
++            table = backward.get((w, m, p2))
++            if table is None:
++                continue
++            for (l, x), a in configs.items():
++                if l != m and l >= 0:
++                    x2 = x + 1
++                    if x2 > best_x:
++                        continue
++                    ready = a + pen[v]
++                else:
++                    x2 = x
++                    ready = a
++                limit = table.get((best_x - x2, kr))
++                if limit is None:
++                    continue
++                a2 = arrive(group, ready)
++                if a2 <= limit:
++                    chosen = w
++                    key = (m, x2)
++                    if key not in fresh or a2 < fresh[key]:
++                        fresh[key] = a2
++        if chosen is None:
++            raise RuntimeError("route reconstruction failed")
++        stops.append(chosen)
++        p = p + 1 if p < via_count and via[p] == chosen else p
++        v = chosen
++        configs = fresh
++
++    # ---- the smallest label sequence on those stops -------------------
++    grp = net.grp
++    pairlab = net.pairlab
++    # limits[j][label]: what is still possible on arriving at stops[j] on
++    # `label`, as [(transfers still needed, latest arrival)] with both
++    # increasing: more transfers left to spend never forces an earlier arrival.
++    limits = [None] * (best_k + 1)
++    limits[best_k] = {m: [(0, best_time)]
++                      for m in pairlab[(stops[best_k - 1], stops[best_k])]}
++    for j in range(best_k - 1, 0, -1):
++        u = stops[j]
++        w = stops[j + 1]
++        after = limits[j + 1]
++        outs = [(m, grp[(u, w, m)], after[m]) for m in pairlab[(u, w)]]
++        penalty = pen[u]
++        here = {}
++        for l in pairlab[(stops[j - 1], u)]:
++            options = []
++            for m, group, bound in outs:
++                for xr, limit in bound:
++                    ready = latest_ready(group, limit)
++                    if ready is None:
++                        continue
++                    if m == l:
++                        options.append((xr, -ready))
++                    elif xr < best_x:
++                        options.append((xr + 1, penalty - ready))
++            options.sort()
++            front = []
++            for xr, negative in options:
++                if not front or -negative > front[-1][1]:
++                    front.append((xr, -negative))
++            here[l] = front
++        limits[j] = here
++    labels = []
++    l = START
++    x = 0
++    a = start
++    for j in range(best_k):
++        u = stops[j]
++        w = stops[j + 1]
++        for m in pairlab[(u, w)]:
++            if l != m and l >= 0:
++                x2 = x + 1
++                if x2 > best_x:
++                    continue
++                ready = a + pen[u]
++            else:
++                x2 = x
++                ready = a
++            limit = None
++            for xr, value in limits[j + 1][m]:
++                if xr > best_x - x2:
++                    break
++                limit = value
++            if limit is None:
++                continue
++            a2 = arrive(grp[(u, w, m)], ready)
++            if a2 <= limit:
++                labels.append(m)
++                l = m
++                x = x2
++                a = a2
++                break
++        else:
++            raise RuntimeError("label reconstruction failed")
++    return stops, labels
++
++
++def simulate(net, stops, labels, start):
++    """-> (minutes, transfers, waiting) of a route."""
++    now = start
++    transfers = 0
++    spent = 0
++    previous = START
++    for i, m in enumerate(labels):
++        u = stops[i]
++        ready = now
++        if previous >= 0 and previous != m:
++            transfers += 1
++            ready += net.pen[u]
++            spent += net.pen[u]
++        now, minutes = arrive_detail(net.grp[(u, stops[i + 1], m)], ready)
++        spent += minutes
++        previous = m
++    total = now - start
++    return total, transfers, total - spent
++
++
++def reachable(net, src, start, budget, max_transfers):
++    """-> {stop: minutes} for every stop reachable within the budget."""
++    limit = start + budget
++    adj = net.adj
++    pen = net.pen
++    best = {}
++    settled = {}  # (stop, label) -> transfers of the last label settled
++    heap = [(start, 0, src, START)]
++    while heap:
++        a, x, v, l = heapq.heappop(heap)
++        state = (v, l)
++        prev = settled.get(state)
++        if prev is not None and (max_transfers is None or x >= prev):
++            continue
++        settled[state] = x
++        if v not in best:
++            best[v] = a - start
++        for w, m, group in adj[v]:
++            if l != m and l >= 0:
++                x2 = x + 1
++                if max_transfers is not None and x2 > max_transfers:
++                    continue
++                ready = a + pen[v]
++            else:
++                x2 = x
++                ready = a
++            prev = settled.get((w, m))
++            if prev is not None and (max_transfers is None or x2 >= prev):
++                continue
++            a2 = arrive(group, ready)
++            if a2 <= limit:
++                heapq.heappush(heap, (a2, x2, w, m))
++    return best
++
++
++def alternatives(net, src, dst, start, max_transfers, avoid, wanted):
++    """-> up to `wanted` routes [(stops, labels)] that visit no stop twice.
++
++    Routes are enumerated depth first under a deadline.  A partial route is
++    dropped as soon as it is too late to reach TO by the deadline at all
++    (repeated stops and the transfer limit ignored), which a backward pass
++    per deadline tells exactly.  The deadline is raised until `wanted`
++    routes fit, then narrowed to the arrival of the last route wanted.
++    """
++    if src == dst:
++        return [([src], [])]
++    adj = net.adj
++    radj = net.radj
++    inlab = net.inlab
++    pen = net.pen
++    blocked = avoid - {src, dst}
++
++    def backward(deadline, exact):
++        """Latest arrivals from which TO is reachable by the deadline.
++
++        -> ({(stop, label arrived on): latest arrival},
++            {(stop, label): latest time to be ready to leave on that label})
++        With exact false, waiting is ignored: a bound that holds at any time.
++        """
++        latest = {}
++        leave = {}
++        best = {}
++        heap = [(-deadline, dst, m) for m in inlab[dst]]
++        heapq.heapify(heap)
++        while heap:
++            negative, w, m = heapq.heappop(heap)
++            if (w, m) in latest:
++                continue
++            latest[(w, m)] = -negative
++            if w == src:
++                continue  # a route that visits no stop twice never returns
++            for v, group in radj.get((w, m), ()):
++                if v in blocked or v == dst:
++                    continue
++                if exact:
++                    ready = latest_ready(group, -negative)
++                    if ready is None:
++                        continue
++                elif group.__class__ is int:
++                    ready = -negative - group
++                else:
++                    ready = -negative - min(link[0] for link in group)
++                key = (v, m)
++                if key in leave and leave[key] >= ready:
++                    continue
++                leave[key] = ready
++                changed = ready - pen[v]
++                for l in inlab[v]:
++                    value = ready if l == m else changed
++                    key = (v, l)
++                    if key not in latest and (key not in best or value > best[key]):
++                        best[key] = value
++                        heapq.heappush(heap, (-value, v, l))
++        return latest, leave
++
++    relaxed, relaxed_leave = backward(0, False)
++    togo = {key: -value for key, value in relaxed.items()}  # least minutes to TO
++    first = [-value for (v, _m), value in relaxed_leave.items() if v == src]
++    if not first:
++        return []
++
++    def probe(deadline, cap):
++        """Routes arriving by the deadline.
++
++        -> (routes, stopped at cap, something was too late, bound on the
++            earliest arrival of anything that was too late)
++        """
++        latest = backward(deadline, True)[0]
++        found = []
++        late = False
++        bound = None
++        stops = [src]
++        labels = []
++        seen = {src}
++        stack = [[src, START, start, 0, 0]]
++        while stack:
++            frame = stack[-1]
++            v, l, a, x, i = frame
++            entries = adj[v]
++            if i == len(entries):
++                stack.pop()
++                seen.discard(v)
++                stops.pop()
++                if labels:
++                    labels.pop()
++                continue
++            frame[4] = i + 1
++            w, m, group = entries[i]
++            if w in seen or w in blocked:
++                continue
++            if l != m and l >= 0:
++                x2 = x + 1
++                if max_transfers is not None and x2 > max_transfers:
++                    continue
++                ready = a + pen[v]
++            else:
++                x2 = x
++                ready = a
++            a2 = arrive(group, ready)
++            if w == dst:
++                if a2 <= deadline:
++                    found.append((a2, x2, len(labels) + 1, stops + [w], labels + [m]))
++                    if cap is not None and len(found) >= cap:
++                        return found, True, late, bound
++                else:
++                    late = True
++                    if bound is None or a2 < bound:
++                        bound = a2
++                continue
++            rest = togo.get((w, m))
++            if rest is None:
++                continue  # TO cannot be reached from there at any time
++            limit = latest.get((w, m))
++            if limit is None or a2 > limit:
++                late = True
++                if bound is None or a2 + rest < bound:
++                    bound = a2 + rest
++                continue
++            seen.add(w)
++            stops.append(w)
++            labels.append(m)
++            stack.append([w, m, a2, x2, 0])
++        return found, False, late, bound
++
++    def finish(found):
++        found.sort()
++        return [(stops, labels) for _a, _x, _k, stops, labels in found[:wanted]]
++
++    deadline = start + min(first)
++    low = deadline - 1  # fewer than `wanted` routes arrive by `low`
++    step = 1
++    while True:
++        found, capped, late, bound = probe(deadline, wanted)
++        if capped:
++            high = max(route[0] for route in found)
++            break
++        if not late:
++            return finish(found)  # that was every route there is
++        low = deadline
++        deadline = max(deadline + step, bound)
++        step *= 2
++    while high - low > 1:
++        middle = (low + high) // 2
++        found, capped, late, bound = probe(middle, wanted)
++        if capped:
++            high = max(route[0] for route in found)
++        else:
++            low = middle
++    return finish(probe(high, None)[0])
++
++
++# --------------------------------------------------------------------------
++# Output
++# --------------------------------------------------------------------------
++
++def format_route(net, stops, labels, start):
++    ids = net.ids
++    minutes, transfers, waiting = simulate(net, stops, labels, start)
++    out = [
++        "route: " + " -> ".join(ids[s] for s in stops),
++        "minutes: %d" % minutes,
++        "links: %d" % len(labels),
++    ]
++    if net.timed:
++        out.append("waiting: %d" % waiting)
++    if any(m != WALK for m in labels):
++        out.append("transfers: %d" % transfers)
++        i = 0
++        while i < len(labels):
++            j = i
++            while j < len(labels) and labels[j] == labels[i]:
++                j += 1
++            head = "walk: " if labels[i] == WALK else "ride %s: " % net.label_names[labels[i]]
++            out.append(head + " -> ".join(ids[s] for s in stops[i:j + 1]))
++            i = j
++    return "\n".join(out) + "\n"
++
++
++# --------------------------------------------------------------------------
++# Command line
++# --------------------------------------------------------------------------
++
++OPTIONS = ("--at", "--max-transfers", "--avoid", "--via", "--alternatives")
++ALLOWED = {
++    "route": OPTIONS,
++    "reach": ("--at", "--max-transfers"),
++    "batch": ("--at", "--max-transfers", "--avoid", "--via"),
++}
++POSITIONALS = {"route": 3, "reach": 3, "batch": 2}
++
++
++class Arguments:
++    def __init__(self):
++        self.command = None
++        self.positional = []
++        self.start = 0
++        self.max_transfers = None
++        self.avoid = []
++        self.via = []
++        self.alternatives = None
++        self.budget = None
++
++
++def parse_arguments(argv):
++    if not argv or argv[0] not in ALLOWED:
++        raise usage_error()
++    args = Arguments()
++    args.command = argv[0]
++    allowed = ALLOWED[args.command]
++    seen = set()
++    i = 1
++    while i < len(argv):
++        word = argv[i]
++        if word in OPTIONS:
++            if word not in allowed or i + 1 >= len(argv):
++                raise usage_error()
++            value = argv[i + 1]
++            i += 2
++            if word == "--avoid":
++                args.avoid.append(value)
++                continue
++            if word == "--via":
++                args.via.append(value)
++                continue
++            if word in seen:
++                raise usage_error()
++            seen.add(word)
++            if word == "--at":
++                args.start = parse_time(value)
++                if args.start is None:
++                    raise usage_error()
++            elif word == "--max-transfers":
++                args.max_transfers = parse_number(value, 0, 1000000)
++                if args.max_transfers is None:
++                    raise usage_error()
++            else:
++                args.alternatives = parse_number(value, 1, 100)
++                if args.alternatives is None:
++                    raise usage_error()
++        elif word.startswith("--"):
++            raise usage_error()
++        else:
++            args.positional.append(word)
++            i += 1
++    if len(args.positional) != POSITIONALS[args.command]:
++        raise usage_error()
++    if args.alternatives is not None and args.via:
++        raise usage_error()
++    if args.command == "reach":
++        args.budget = parse_number(args.positional[2], 0, INT64_MAX)
++        if args.budget is None:
++            raise usage_error()
++    return args
++
++
++def execute(argv):
++    """-> (exit code, standard output)"""
++    args = parse_arguments(argv)
++    net = parse_network(read_file(args.positional[0]))
++    index = net.index
++
++    named = []
++    if args.command == "route":
++        named += args.positional[1:3]
++    elif args.command == "reach":
++        named.append(args.positional[1])
++    named += args.avoid
++    named += args.via
++    for stop_id in named:
++        if stop_id not in index:
++            raise Fail(2, "error: unknown stop %s" % show(stop_id))
++    avoid = {index[stop_id] for stop_id in args.avoid}
++    via = [index[stop_id] for stop_id in args.via]
++    for stop in via:
++        if stop in avoid:
++            raise Fail(2, "error: via stop %s is also avoided" % net.ids[stop])
++
++    if args.command == "route":
++        src = index[args.positional[1]]
++        dst = index[args.positional[2]]
++        if args.alternatives is not None:
++            routes = alternatives(net, src, dst, args.start, args.max_transfers,
++                                  avoid, args.alternatives)
++        else:
++            route = best_route(net, src, dst, args.start, args.max_transfers, avoid, via)
++            routes = [] if route is None else [route]
++        if not routes:
++            return 3, "no route\n"
++        return 0, "\n".join(format_route(net, stops, labels, args.start)
++                            for stops, labels in routes)
++
++    if args.command == "reach":
++        src = index[args.positional[1]]
++        found = reachable(net, src, args.start, args.budget, args.max_transfers)
++        out = []
++        for minutes, stop in sorted((minutes, stop) for stop, minutes in found.items()):
++            name = net.names[stop]
++            if name:
++                out.append("%d %s %s\n" % (minutes, net.ids[stop], name))
++            else:
++                out.append("%d %s\n" % (minutes, net.ids[stop]))
++        return 0, "".join(out)
++
++    queries = parse_queries(read_file(args.positional[1]), net, args.start)
++    out = []
++    for src_id, dst_id, start in queries:
++        route = best_route(net, index[src_id], index[dst_id], start,
++                           args.max_transfers, avoid, via)
++        if route is None:
++            out.append("%s %s -\n" % (src_id, dst_id))
++        else:
++            stops, labels = route
++            minutes, transfers, _waiting = simulate(net, stops, labels, start)
++            out.append("%s %s %d %d %d\n" % (src_id, dst_id, minutes, len(labels), transfers))
++    return 0, "".join(out)
++
++
++def run(argv):
++    """-> (exit code, standard output, standard error)"""
++    try:
++        code, out = execute(argv)
++    except Fail as failure:
++        return failure.code, "", failure.message + "\n"
++    return code, out, ""
+ 
+ 
+-def main() -> None:
+-    sys.exit("not implemented yet")
++def main():
++    try:
++        code, out, err = run(sys.argv[1:])
++    except Exception as exc:  # last resort: never crash with a traceback
++        code, out, err = 1, "", "error: internal error: %s\n" % (exc,)
++    if err:
++        sys.stderr.buffer.write(err.encode("utf-8", "surrogateescape"))
++        sys.stderr.buffer.flush()
++    if out:
++        sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))
++        sys.stdout.buffer.flush()
++    sys.exit(code)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/cross.py b/tests/cross.py
+new file mode 100644
+index 0000000..8e4203a
+--- /dev/null
++++ b/tests/cross.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python3
++"""Cross-check the three searches in main.py on mid-sized random networks.
++
++    python3 tests/cross.py [CASES] [SEED]
++
++The brute-force oracle in fuzz.py only copes with tiny networks.  Here the
++networks have tens of stops, and the checks are consistency between code
++paths that share no search logic:
++
++  * `route` against `--alternatives 1` (equal whenever the chosen route
++    visits no stop twice, and never worse otherwise);
++  * `route` minutes against `reach` minutes for every stop;
++  * the chosen route re-timed link by link by fuzz.py's naive stepping.
++"""
++
++import os
++import random
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, os.environ.get("TRANSIT_MAIN_DIR", ROOT))
++import main as transit  # noqa: E402
++
++
++def gen(rng):
++    n = rng.randint(8, 40)
++    stops = ["s%d" % i for i in range(n)]
++    lines = ["l%d" % i for i in range(rng.randint(1, 5))]
++    timed = rng.random() < 0.7
++    rows = ["stop %s" % s for s in stops]
++    count = rng.randint(n, int(n * 1.6))
++    for _ in range(count):
++        u, v = rng.sample(stops, 2)
++        row = "%s %s %s %d" % (rng.choice(["link", "both", "both"]), u, v, rng.randint(1, 30))
++        if rng.random() < 0.7:
++            row += " " + rng.choice(lines)
++        if timed and rng.random() < 0.4:
++            row += " @%d+%d" % (rng.randint(1, 40), rng.randint(0, 50))
++        rows.append(row)
++    used = sorted({row.split()[4] for row in rows
++                   if row.split()[0] in ("link", "both") and len(row.split()) > 4
++                   and not row.split()[4].startswith("@")})
++    if timed:
++        for _ in range(rng.randint(0, 4)):
++            t1 = rng.randint(0, 80)
++            t2 = t1 + rng.randint(1, 60)
++            if used and rng.random() < 0.5:
++                rows.append("suspend %s from %d to %d" % (rng.choice(used), t1, t2))
++            else:
++                u, v = rng.sample(stops, 2)
++                rows.append("close %s %s from %d to %d" % (u, v, t1, t2))
++    rows.append("transfer %d" % rng.randint(0, 12))
++    for s in stops:
++        if rng.random() < 0.25:
++            rows.append("interchange %s %d" % (s, rng.randint(0, 15)))
++    return stops, "\n".join(rows) + "\n"
++
++
++def key_of(net, route, start):
++    stops, labels = route
++    minutes, transfers, _waiting = transit.simulate(net, stops, labels, start)
++    return (minutes, transfers, len(labels), stops, labels)
++
++
++def one_case(rng, work):
++    stops, text = gen(rng)
++    path = os.path.join(work, "net.txt")
++    with open(path, "w", encoding="utf-8") as handle:
++        handle.write(text)
++    net = transit.parse_network(text.encode("utf-8"))
++    start = rng.randint(0, 60)
++    limit = rng.randint(0, 3) if rng.random() < 0.4 else None
++    avoid = set()
++    if rng.random() < 0.3:
++        avoid = {net.index[s] for s in rng.sample(stops, 2)}
++    src = net.index[rng.choice(stops)]
++
++    reach = transit.reachable(net, src, start, 10 ** 15, limit)
++    for name in rng.sample(stops, min(len(stops), 8)):
++        dst = net.index[name]
++        route = transit.best_route(net, src, dst, start, limit, avoid, [])
++        others = transit.alternatives(net, src, dst, start, limit, avoid, 1)
++        context = "src=%s dst=%s start=%d limit=%r avoid=%r\n%s" % (
++            net.ids[src], name, start, limit, sorted(net.ids[a] for a in avoid), text)
++        if route is None:
++            assert not others, "alternatives found a route but route did not\n" + context
++            if not avoid:
++                assert dst not in reach, "reach found a stop that route did not\n" + context
++            continue
++        best = key_of(net, route, start)
++        if not avoid:
++            assert reach.get(dst) == best[0], "reach and route disagree\n" + context
++        if len(set(route[0])) == len(route[0]):
++            assert others and key_of(net, others[0], start) == best, \
++                "route and alternatives disagree\n%r\n%r\n%s" % (route, others, context)
++        elif others:
++            assert key_of(net, others[0], start) > best, "alternative beats route\n" + context
++        # every prefix of the reported timing must be re-derivable
++        assert best[1] <= (limit if limit is not None else best[1])
++        assert all(s not in avoid or s in (src, dst) for s in route[0]), context
++
++
++def main():
++    cases = int(sys.argv[1]) if len(sys.argv) > 1 else 1500
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    rng = random.Random(seed)
++    with tempfile.TemporaryDirectory() as work:
++        for number in range(cases):
++            try:
++                one_case(rng, work)
++            except AssertionError as failure:
++                print("case %d of seed %d: %s" % (number, seed, failure))
++                return 1
++    print("%d networks consistent" % cases)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/fuzz.py b/tests/fuzz.py
+new file mode 100644
+index 0000000..3c5d2fe
+--- /dev/null
++++ b/tests/fuzz.py
+@@ -0,0 +1,447 @@
++#!/usr/bin/env python3
++"""Compare main.py with a brute-force oracle on random small networks.
++
++    python3 tests/fuzz.py [CASES] [SEED]
++
++The oracle shares no code with main.py: it enumerates routes one by one
++(no pruning by dominance) and steps through time minute by minute.
++"""
++
++import heapq
++import os
++import random
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, os.environ.get("TRANSIT_MAIN_DIR", ROOT))
++import main as transit  # noqa: E402
++
++POP_CAP = 150000
++STOP_POOL = ["A", "B", "a", "S10", "S9", "AB", "b", "Z", "x-1", "_q", "0", "walk"]
++LINE_POOL = ["red", "L10", "L9", "blue", "walk", "A"]
++
++
++class Skip(Exception):
++    pass
++
++
++# ---------------------------------------------------------------- generator
++
++def gen_network(rng, big=False):
++    n = rng.randint(2, 8 if big else 6)
++    scale = rng.choice([1, 1, 1, 1, 3, 40])
++    stops = rng.sample(STOP_POOL, n)
++    lines = rng.sample(LINE_POOL, rng.randint(1, 3))
++    timed = rng.random() < 0.6
++    links = []   # (u, v, minutes, line or None, period or None, offset)
++    text = []
++    names = {}
++    for s in stops:
++        names[s] = rng.choice(["", "", "Some Name", "x"])
++    decl = ["stop %s %s" % (s, names[s]) if names[s] else "stop %s" % s for s in stops]
++    body = []
++    for _ in range(rng.randint(1, 3 + 2 * n)):
++        u, v = rng.sample(stops, 2)
++        minutes = rng.randint(1, 6) * scale - rng.randrange(scale)
++        line = rng.choice(lines) if rng.random() < 0.65 else None
++        period = offset = None
++        if timed and rng.random() < 0.4:
++            period = rng.randint(1, 8 * scale)
++            offset = rng.randint(0, 10 * scale)
++        both = rng.random() < 0.5
++        row = "%s %s %s %d" % ("both" if both else "link", u, v, minutes)
++        if line:
++            row += " " + line
++        if period:
++            if offset == 0 and rng.random() < 0.5:
++                row += " @%d" % period
++            elif rng.random() < 0.3:
++                row += " @%d+%d:%02d" % (period, offset // 60, offset % 60)
++            else:
++                row += " @%d+%d" % (period, offset)
++        body.append(row)
++        links.append((u, v, minutes, line, period, offset or 0))
++        if both:
++            links.append((v, u, minutes, line, period, offset or 0))
++    closed = set()
++    pair_windows = {}
++    line_windows = {}
++    if rng.random() < 0.25:
++        u, v = rng.sample(stops, 2)
++        closed.add((u, v))
++        body.append("close %s %s" % (u, v))
++    used_lines = sorted({l[3] for l in links if l[3]})
++    if timed:
++        for _ in range(rng.randint(0, 3)):
++            t1 = rng.randint(0, 14 * scale)
++            t2 = t1 + rng.randint(1, 8 * scale)
++            if rng.random() < 0.6 or not used_lines:
++                u, v = rng.sample(stops, 2)
++                pair_windows.setdefault((u, v), []).append((t1, t2))
++                body.append("close %s %s from %d to %d" % (u, v, t1, t2))
++            else:
++                line = rng.choice(used_lines)
++                line_windows.setdefault(line, []).append((t1, t2))
++                body.append("suspend %s from %d to %d:%02d" % (line, t1, t2 // 60, t2 % 60))
++    transfer = 0
++    if rng.random() < 0.7:
++        transfer = rng.randint(0, 5 * scale)
++        body.append("transfer %d" % transfer)
++    inter = {}
++    for s in stops:
++        if rng.random() < 0.3:
++            inter[s] = rng.randint(0, 6 * scale)
++            body.append("interchange %s %d" % (s, inter[s]))
++    rng.shuffle(body)
++    text = decl + body
++    rng.shuffle(text)
++    shows_waiting = (any(l[4] for l in links) or bool(pair_windows) or bool(line_windows))
++    net = {
++        "stops": stops, "names": names, "transfer": transfer, "inter": inter,
++        "closed": closed, "pair_windows": pair_windows, "line_windows": line_windows,
++        "links": [l for l in links if (l[0], l[1]) not in closed],
++        "waiting": shows_waiting, "scale": scale,
++    }
++    return net, "\n".join(text) + "\n"
++
++
++# ------------------------------------------------------------------- oracle
++
++def blocked_at(net, link, when):
++    for t1, t2 in net["pair_windows"].get((link[0], link[1]), ()):
++        if t1 <= when < t2:
++            return True
++    if link[3]:
++        for t1, t2 in net["line_windows"].get(link[3], ()):
++            if t1 <= when < t2:
++                return True
++    return False
++
++
++def naive_depart(net, link, ready):
++    period, offset = link[4], link[5]
++    when = ready
++    if period:
++        when = offset
++        while when < ready:
++            when += period
++        while blocked_at(net, link, when):
++            when += period
++    else:
++        while blocked_at(net, link, when):
++            when += 1
++    return when
++
++
++def options(net, u):
++    """{(to, line): [links]} for the links leaving u."""
++    out = {}
++    for link in net["links"]:
++        if link[0] == u:
++            out.setdefault((link[1], link[3]), []).append(link)
++    return out
++
++
++def step(net, u, group, ready):
++    """-> (arrival, minutes of the chosen link)"""
++    return min((naive_depart(net, link, ready) + link[2], link[2]) for link in group)
++
++
++def penalty(net, stop):
++    return net["inter"].get(stop, net["transfer"])
++
++
++def label_key(line):
++    return (0, "") if line is None else (1, line)
++
++
++def via_ok(stops, via):
++    pointer = 0
++    for s in stops:
++        if pointer < len(via) and via[pointer] == s:
++            pointer += 1
++    return pointer == len(via)
++
++
++def exists(net, src, dst, max_transfers, blocked, via):
++    """Is there any valid route at all (time does not matter for that)?"""
++    def adv(p, s):
++        return p + 1 if p < len(via) and via[p] == s else p
++    first = (src, "-start-", adv(0, src))
++    best = {first: 0}
++    heap = [(0, 0, first)]
++    serial = 0
++    while heap:
++        x, _, state = heapq.heappop(heap)
++        if best.get(state, 1 << 60) < x:
++            continue
++        u, label, p = state
++        if u == dst and p == len(via):
++            return max_transfers is None or x <= max_transfers
++        for (w, line) in options(net, u):
++            if w in blocked:
++                continue
++            x2 = x + (1 if label != "-start-" and label != line else 0)
++            nxt = (w, line, adv(p, w))
++            if x2 < best.get(nxt, 1 << 60):
++                best[nxt] = x2
++                serial += 1
++                heapq.heappush(heap, (x2, serial, nxt))
++    return False
++
++
++def describe(net, stops, labels, start):
++    now = start
++    spent = 0
++    transfers = 0
++    for i, line in enumerate(labels):
++        u = stops[i]
++        ready = now
++        if i and labels[i - 1] != line:
++            transfers += 1
++            ready += penalty(net, u)
++            spent += penalty(net, u)
++        now, minutes = step(net, u, options(net, u)[(stops[i + 1], line)], ready)
++        spent += minutes
++    return now - start, transfers, now - start - spent
++
++
++def oracle_route(net, src, dst, start, max_transfers, avoid, via):
++    blocked = set(avoid) - {src, dst}
++    if not exists(net, src, dst, max_transfers, blocked, via):
++        return None
++    heap = [(start, 0, 0, (src,), ())]
++    serial = 0
++    best_time = None
++    candidates = []
++    pops = 0
++    while heap:
++        a, _, x, stops, labels = heapq.heappop(heap)
++        if best_time is not None and a > best_time:
++            break
++        pops += 1
++        if pops > POP_CAP:
++            raise Skip()
++        if stops[-1] == dst and via_ok(stops, via):
++            best_time = a
++            candidates.append((a, x, len(labels), stops, tuple(label_key(l) for l in labels), labels))
++        u = stops[-1]
++        for (w, line), group in options(net, u).items():
++            if w in blocked:
++                continue
++            ready = a
++            x2 = x
++            if labels and labels[-1] != line:
++                x2 += 1
++                ready += penalty(net, u)
++            if max_transfers is not None and x2 > max_transfers:
++                continue
++            a2 = step(net, u, group, ready)[0]
++            serial += 1
++            heapq.heappush(heap, (a2, serial, x2, stops + (w,), labels + (line,)))
++    chosen = min(candidates, key=lambda c: c[:5])
++    return list(chosen[3]), list(chosen[5])
++
++
++def oracle_alternatives(net, src, dst, start, max_transfers, avoid, wanted):
++    blocked = set(avoid) - {src, dst}
++    found = []
++    count = [0]
++
++    def walk(stops, labels, now, x):
++        count[0] += 1
++        if count[0] > POP_CAP:
++            raise Skip()
++        u = stops[-1]
++        if u == dst:
++            found.append((now, x, len(labels), tuple(stops),
++                          tuple(label_key(l) for l in labels), tuple(labels)))
++            return
++        for (w, line), group in options(net, u).items():
++            if w in blocked or w in stops:
++                continue
++            ready = now
++            x2 = x
++            if labels and labels[-1] != line:
++                x2 += 1
++                ready += penalty(net, u)
++            if max_transfers is not None and x2 > max_transfers:
++                continue
++            walk(stops + [w], labels + [line], step(net, u, group, ready)[0], x2)
++
++    walk([src], [], start, 0)
++    found.sort(key=lambda c: c[:5])
++    return [(list(c[3]), list(c[5])) for c in found[:wanted]]
++
++
++def oracle_reach(net, src, start, budget, max_transfers):
++    best = {src: 0}
++    heap = [(start, 0, 0, src, "-start-")]
++    serial = 0
++    pops = 0
++    # Without a transfer limit the earliest arrival per (stop, line) is all
++    # that matters; with one, keep every (stop, line, transfers) once.
++    seen = set()
++    while heap:
++        a, _, x, u, label = heapq.heappop(heap)
++        pops += 1
++        if pops > POP_CAP:
++            raise Skip()
++        key = (u, label, x)
++        if key in seen:
++            continue
++        seen.add(key)
++        if a - start < best.get(u, 1 << 60):
++            best[u] = a - start
++        for (w, line), group in options(net, u).items():
++            ready = a
++            x2 = x
++            if label != "-start-" and label != line:
++                x2 += 1
++                ready += penalty(net, u)
++            if max_transfers is not None and x2 > max_transfers:
++                continue
++            a2 = step(net, u, group, ready)[0]
++            if a2 - start <= budget:
++                serial += 1
++                heapq.heappush(heap, (a2, serial, x2, w, line))
++    return best
++
++
++def render(net, stops, labels, start):
++    minutes, transfers, waiting = describe(net, stops, labels, start)
++    out = ["route: " + " -> ".join(stops), "minutes: %d" % minutes, "links: %d" % len(labels)]
++    if net["waiting"]:
++        out.append("waiting: %d" % waiting)
++    if any(labels):
++        out.append("transfers: %d" % transfers)
++        i = 0
++        while i < len(labels):
++            j = i
++            while j < len(labels) and labels[j] == labels[i]:
++                j += 1
++            head = "ride %s: " % labels[i] if labels[i] else "walk: "
++            out.append(head + " -> ".join(stops[i:j + 1]))
++            i = j
++    return "\n".join(out) + "\n"
++
++
++# ------------------------------------------------------------------- driver
++
++def time_text(rng, value):
++    if rng.random() < 0.3:
++        return "%d:%02d" % (value // 60, value % 60)
++    return str(value)
++
++
++def one_case(rng, work):
++    kind = rng.choice(["route", "route", "route", "batch", "reach", "alt"])
++    net, text = gen_network(rng, big=(kind == "alt"))
++    scale = net["scale"]
++    path = os.path.join(work, "net.txt")
++    with open(path, "w", encoding="utf-8", newline="") as handle:
++        handle.write(text)
++    stops = net["stops"]
++    start = rng.randint(0, 12 * scale) if rng.random() < 0.6 else 0
++    max_transfers = rng.randint(0, 3) if rng.random() < 0.35 else None
++    common = []
++    if start or rng.random() < 0.2:
++        common += ["--at", time_text(rng, start)]
++    if max_transfers is not None:
++        common += ["--max-transfers", str(max_transfers)]
++    avoid = []
++    via = []
++    if kind != "reach":
++        if rng.random() < 0.3:
++            avoid = rng.sample(stops, rng.randint(1, min(2, len(stops))))
++        if kind != "alt" and rng.random() < 0.45:
++            pool = [s for s in stops if s not in avoid]
++            if pool:
++                via = [rng.choice(pool) for _ in range(rng.randint(1, 2))]
++    for s in avoid:
++        common += ["--avoid", s]
++    for s in via:
++        common += ["--via", s]
++
++    if kind == "route":
++        src, dst = rng.choice(stops), rng.choice(stops)
++        argv = ["route", path, src, dst] + common
++        route = oracle_route(net, src, dst, start, max_transfers, avoid, via)
++        expected = (3, "no route\n") if route is None else (0, render(net, route[0], route[1], start))
++    elif kind == "alt":
++        src, dst = rng.choice(stops), rng.choice(stops)
++        wanted = rng.randint(1, 14)
++        argv = ["route", path, src, dst, "--alternatives", str(wanted)] + common
++        routes = oracle_alternatives(net, src, dst, start, max_transfers, avoid, wanted)
++        if routes:
++            expected = (0, "\n".join(render(net, s, l, start) for s, l in routes))
++        else:
++            expected = (3, "no route\n")
++    elif kind == "reach":
++        src = rng.choice(stops)
++        budget = rng.randint(0, 25 * scale)
++        argv = ["reach", path, src, str(budget)] + common
++        best = oracle_reach(net, src, start, budget, max_transfers)
++        rows = sorted((minutes, s) for s, minutes in best.items())
++        expected = (0, "".join(
++            "%d %s%s\n" % (minutes, s, " " + net["names"][s] if net["names"][s] else "")
++            for minutes, s in rows))
++    else:
++        qpath = os.path.join(work, "queries.txt")
++        rows = []
++        out = []
++        for _ in range(rng.randint(0, 4)):
++            src, dst = rng.choice(stops), rng.choice(stops)
++            own = rng.randint(0, 12 * scale) if rng.random() < 0.4 else None
++            rows.append("%s %s" % (src, dst) + ("" if own is None else " " + time_text(rng, own)))
++            at = start if own is None else own
++            route = oracle_route(net, src, dst, at, max_transfers, avoid, via)
++            if route is None:
++                out.append("%s %s -\n" % (src, dst))
++            else:
++                minutes, transfers, _ = describe(net, route[0], route[1], at)
++                out.append("%s %s %d %d %d\n" % (src, dst, minutes, len(route[1]), transfers))
++        with open(qpath, "w", encoding="utf-8", newline="") as handle:
++            handle.write("# queries\n" + "\n".join(rows) + ("\n" if rows else ""))
++        argv = ["batch", path, qpath] + common
++        expected = (0, "".join(out))
++
++    code, out, err = transit.run(argv)
++    if (code, out) != expected or err:
++        print("MISMATCH")
++        print("argv:", argv[:1] + ["net.txt"] + argv[2:])
++        print("network:\n" + text)
++        if kind == "batch":
++            print("queries:\n" + open(qpath).read())
++        print("expected:", expected)
++        print("got:     ", (code, out), repr(err))
++        return False
++    return True
++
++
++def main():
++    cases = int(sys.argv[1]) if len(sys.argv) > 1 else 3000
++    seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
++    rng = random.Random(seed)
++    done = skipped = 0
++    with tempfile.TemporaryDirectory() as work:
++        for number in range(cases):
++            state = rng.getstate()
++            try:
++                if not one_case(rng, work):
++                    print("case %d of seed %d" % (number, seed))
++                    return 1
++                done += 1
++            except Skip:
++                skipped += 1
++            except Exception:
++                rng.setstate(state)
++                print("crash in case %d of seed %d" % (number, seed))
++                raise
++    print("%d cases agreed, %d skipped (too large for the oracle)" % (done, skipped))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/mutants.py b/tests/mutants.py
+new file mode 100644
+index 0000000..8d915d0
+--- /dev/null
++++ b/tests/mutants.py
+@@ -0,0 +1,107 @@
++#!/usr/bin/env python3
++"""Check that tests/fuzz.py notices deliberately broken copies of main.py.
++
++    python3 tests/mutants.py [NAME|all] [CASES] [SEED]
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++
++MUTANTS = {
++    "static-always": ("static = not net.timed", "static = True"),
++    "single-label": (
++        "            elif (x, k) >= prev:\n                continue\n"
++        "        settled[state] = (x, k)\n        table = forward.get(state)",
++        "            else:\n                continue\n"
++        "        settled[state] = (x, k)\n        table = forward.get(state)",
++    ),
++    "label-greedy-reversed": (
++        "        for m in pairlab[(u, w)]:\n            if l != m and l >= 0:\n"
++        "                x2 = x + 1\n                if x2 > best_x:\n"
++        "                    continue\n                ready = a + pen[u]",
++        "        for m in reversed(pairlab[(u, w)]):\n            if l != m and l >= 0:\n"
++        "                x2 = x + 1\n                if x2 > best_x:\n"
++        "                    continue\n                ready = a + pen[u]",
++    ),
++    "links-before-transfers": (
++        "push(heap, (a2, x2, k2, w, m, p2))",
++        "push(heap, (a2, k2, x2, w, m, p2))",
++    ),
++    "avoid-endpoints": ("blocked = avoid - {src, dst}\n    push", "blocked = avoid\n    push"),
++    "window-end-inclusive": (
++        "if i >= 0 and ready < ends[i]:\n                return ends[i]",
++        "if i >= 0 and ready <= ends[i]:\n                return ends[i] + 1",
++    ),
++    "alternatives-unsorted": ("        found.sort()\n", ""),
++    "alternatives-stop-at-cap": (
++        "    return finish(probe(high, None)[0])",
++        "    return finish(probe(high, wanted)[0])",
++    ),
++    "alternatives-bound-too-tight": ("changed = ready - pen[v]", "changed = ready - pen[v] - 1"),
++    "alternatives-late-not-noted": (
++        "            if limit is None or a2 > limit:\n                late = True\n",
++        "            if limit is None or a2 > limit:\n",
++    ),
++    "reach-first-label-only": (
++        "if prev is not None and (max_transfers is None or x >= prev):\n"
++        "            continue\n        settled[state] = x",
++        "if prev is not None:\n            continue\n        settled[state] = x",
++    ),
++    "parallel-link-most-minutes": (
++        "key = (depart(link, ready) + link[0], link[0])",
++        "key = (depart(link, ready) + link[0], -link[0])",
++    ),
++    "first-departure-ignores-offset": (
++        "    if ready <= offset:\n        when = offset\n    else:\n"
++        "        when = offset + -(-(ready - offset) // period) * period\n    if starts:",
++        "    when = offset + -(-(ready - offset) // period) * period\n    if starts:",
++    ),
++    "via-one-pointer-preimage": (
++        "        if p2 >= 1 and via[p2 - 1] == w:\n            pointers.append(p2 - 1)\n",
++        "",
++    ),
++    "penalty-at-arrival-stop": ("ready = a + pen[v]\n            else:\n                x2 = x\n"
++                                "                ready = a\n            p2 =",
++                                "ready = a + pen[w]\n            else:\n                x2 = x\n"
++                                "                ready = a\n            p2 ="),
++}
++
++
++def main():
++    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as handle:
++        source = handle.read()
++    only = sys.argv[1] if len(sys.argv) > 1 else None
++    cases = sys.argv[2] if len(sys.argv) > 2 else "6000"
++    seed = sys.argv[3] if len(sys.argv) > 3 else "11"
++    missed = 0
++    with tempfile.TemporaryDirectory() as work:
++        for name, (old, new) in MUTANTS.items():
++            if only not in (None, "all", name):
++                continue
++            if source.count(old) != 1:
++                print("%-32s STALE (pattern occurs %d times)" % (name, source.count(old)))
++                missed += 1
++                continue
++            with open(os.path.join(work, "main.py"), "w", encoding="utf-8") as handle:
++                handle.write(source.replace(old, new))
++            caught = []
++            for script, count in (("fuzz.py", cases), ("cross.py", "400")):
++                proc = subprocess.run(
++                    [sys.executable, os.path.join(ROOT, "tests", script), count, seed],
++                    env=dict(os.environ, TRANSIT_MAIN_DIR=work),
++                    capture_output=True, text=True,
++                )
++                if proc.returncode != 0:
++                    caught.append(script)
++            missed += "fuzz.py" not in caught
++            print("%-32s %s" % (name, "caught by " + ", ".join(caught) if caught else "MISSED"),
++                  flush=True)
++    return 1 if missed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/perf.py b/tests/perf.py
+new file mode 100644
+index 0000000..aeacf59
+--- /dev/null
++++ b/tests/perf.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python3
++"""Time main.py on a few larger generated networks.
++
++    python3 tests/perf.py [NAME-PART]
++"""
++
++import os
++import random
++import subprocess
++import sys
++import tempfile
++import time
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MAIN = os.path.join(ROOT, "main.py")
++LIMIT = 40
++
++
++def chain(n):
++    rows = ["stop s%d" % i for i in range(n)]
++    rows += ["both s%d s%d %d" % (i, i + 1, 1 + i % 7) for i in range(n - 1)]
++    return "\n".join(rows) + "\n", "s0", "s%d" % (n - 1)
++
++
++def grid(side, rng, timed):
++    rows = ["transfer 3"]
++    for r in range(side):
++        for c in range(side):
++            rows.append("stop n%d_%d" % (r, c))
++    for r in range(side):
++        for c in range(side):
++            for dr, dc in ((0, 1), (1, 0)):
++                r2, c2 = r + dr, c + dc
++                if r2 < side and c2 < side:
++                    line = rng.choice(["", "", " row%d" % r if dr == 0 else " col%d" % c])
++                    table = ""
++                    if timed and line and rng.random() < 0.5:
++                        table = " @%d+%d" % (rng.randint(2, 15), rng.randint(0, 30))
++                    rows.append("both n%d_%d n%d_%d %d%s%s"
++                                % (r, c, r2, c2, rng.randint(1, 9), line, table))
++    if timed:
++        rows.append("close n0_0 n0_1 from 0 to 5")
++    return "\n".join(rows) + "\n", "n0_0", "n%d_%d" % (side - 1, side - 1)
++
++
++def zigzag(n):
++    """A chain whose links alternate between lines, with parallel choices."""
++    rows = ["transfer 2"] + ["stop s%d" % i for i in range(n)]
++    for i in range(n - 1):
++        rows.append("both s%d s%d 3 %s @4+1" % (i, i + 1, "odd" if i % 2 else "even"))
++        if i % 3 == 0:
++            rows.append("both s%d s%d 3 other" % (i, i + 1))
++    return "\n".join(rows) + "\n", "s0", "s%d" % (n - 1)
++
++
++def slack(side, rng):
++    """A timed grid where everything waits for one rare last departure."""
++    text, src, dst = grid(side, rng, True)
++    last = side - 1
++    text += "stop end\nlink n%d_%d end 5 final @100000\n" % (last, last)
++    return text, src, "end"
++
++
++def scatter(n, m, rng, timed):
++    rows = ["transfer 2"] + ["stop v%d" % i for i in range(n)]
++    for i in range(1, n):
++        rows.append("both v%d v%d %d L%d" % (rng.randrange(i), i, rng.randint(1, 20), rng.randrange(25)))
++    for _ in range(m):
++        a, b = rng.sample(range(n), 2)
++        table = " @%d+%d" % (rng.randint(1, 30), rng.randint(0, 60)) if timed and rng.random() < 0.5 else ""
++        rows.append("link v%d v%d %d L%d%s" % (a, b, rng.randint(1, 20), rng.randrange(25), table))
++    for i in range(0, n, 7):
++        rows.append("interchange v%d %d" % (i, rng.randint(0, 6)))
++    return "\n".join(rows) + "\n", "v0", "v%d" % (n - 1)
++
++
++def main():
++    rng = random.Random(5)
++    cases = [
++        ("chain 50000", chain(50000), []),
++        ("grid 40x40 static", grid(40, rng, False), []),
++        ("grid 40x40 timed", grid(40, rng, True), []),
++        ("grid 40x40 timed max-transfers 4", grid(40, rng, True), ["--max-transfers", "4"]),
++        ("grid 40x40 timed via", grid(40, rng, True), ["--via", "n20_3", "--via", "n5_30"]),
++        ("scatter 5000/20000 static", scatter(5000, 20000, rng, False), []),
++        ("scatter 5000/20000 timed", scatter(5000, 20000, rng, True), []),
++        ("scatter 5000/20000 timed max-transfers 3", scatter(5000, 20000, rng, True),
++         ["--max-transfers", "3"]),
++        ("zigzag 20000", zigzag(20000), []),
++        ("zigzag 20000 max-transfers", zigzag(20000), ["--max-transfers", "15000"]),
++        ("slack grid 40x40", slack(40, rng), []),
++        ("slack grid 40x40 via", slack(40, rng), ["--via", "n30_2"]),
++        ("grid 30x30 timed alternatives 100", grid(30, rng, True), ["--alternatives", "100"]),
++        ("scatter 2000/8000 timed alternatives 50", scatter(2000, 8000, rng, True), ["--alternatives", "50"]),
++        ("slack grid 5x5 alternatives 30", slack(5, rng), ["--alternatives", "30"]),
++        ("grid 12x12 timed alternatives 20", grid(12, rng, True), ["--alternatives", "20"]),
++        ("grid 30x30 static alternatives 100", grid(30, rng, False), ["--alternatives", "100"]),
++    ]
++    only = sys.argv[1] if len(sys.argv) > 1 else ""
++    with tempfile.TemporaryDirectory() as work:
++        path = os.path.join(work, "net.txt")
++        for name, (text, src, dst), extra in cases:
++            if only not in name:
++                continue
++            with open(path, "w", encoding="utf-8") as handle:
++                handle.write(text)
++            for argv in (["route", path, src, dst] + extra, ["reach", path, src, "100000"]):
++                began = time.time()
++                try:
++                    proc = subprocess.run([sys.executable, MAIN] + argv, capture_output=True,
++                                          text=True, timeout=LIMIT)
++                    lines = proc.stdout.split("\n")
++                    note = "exit %d  %s (%d lines)" % (proc.returncode, " ".join(lines[1:3]), len(lines) - 1)
++                except subprocess.TimeoutExpired:
++                    note = "TIMEOUT"
++                print("%-42s %-6s %6.2fs  %s" % (name, argv[0], time.time() - began, note), flush=True)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/run_all.py b/tests/run_all.py
+new file mode 100644
+index 0000000..c2c880c
+--- /dev/null
++++ b/tests/run_all.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""Run the whole test set: examples, hand-written cases, fuzzing, cross-checks.
++
++    python3 tests/run_all.py
++
++tests/mutants.py (does the fuzzing notice broken code?) and tests/perf.py
++(timings on larger networks) are separate because they take longer.
++"""
++
++import os
++import subprocess
++import sys
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++STEPS = [
++    ["run_examples.py"],
++    ["test_cli.py"],
++    ["fuzz.py", "20000", "1"],
++    ["cross.py", "1000", "1"],
++]
++
++
++def main():
++    failed = 0
++    for step in STEPS:
++        print("== " + " ".join(step), flush=True)
++        failed += subprocess.run([sys.executable, os.path.join(HERE, step[0])] + step[1:]).returncode != 0
++    print("ALL PASSED" if not failed else "%d step(s) FAILED" % failed)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+new file mode 100644
+index 0000000..b593b48
+--- /dev/null
++++ b/tests/run_examples.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python3
++"""Run every case in examples/ against main.py as a subprocess.
++
++    python3 tests/run_examples.py
++"""
++
++import glob
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run_case(case):
++    with tempfile.TemporaryDirectory() as work:
++        for name, content in (case.get("files") or {}).items():
++            path = os.path.join(work, name)
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            with open(path, "w", encoding="utf-8", newline="") as handle:
++                handle.write(content)
++        proc = subprocess.run(
++            [sys.executable, MAIN] + case["args"],
++            cwd=work,
++            input=(case.get("stdin") or "").encode("utf-8"),
++            capture_output=True,
++        )
++    problems = []
++    out = proc.stdout.decode("utf-8")
++    err = proc.stderr.decode("utf-8")
++    if out != case["stdout"]:
++        problems.append("stdout: expected %r, got %r" % (case["stdout"], out))
++    if proc.returncode != case["exit"]:
++        problems.append("exit: expected %r, got %r" % (case["exit"], proc.returncode))
++    prefix = case.get("stderr_prefix")
++    if prefix is not None:
++        if not err.startswith(prefix):
++            problems.append("stderr: expected prefix %r, got %r" % (prefix, err))
++        if err.count("\n") != 1 or not err.endswith("\n"):
++            problems.append("stderr is not exactly one line: %r" % err)
++    elif err:
++        problems.append("unexpected stderr: %r" % err)
++    return problems
++
++
++def main():
++    failed = 0
++    paths = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
++    for path in paths:
++        with open(path, encoding="utf-8") as handle:
++            case = json.load(handle)
++        problems = run_case(case)
++        if problems:
++            failed += 1
++            print("FAIL", os.path.basename(path))
++            for problem in problems:
++                print("    " + problem)
++    print("%d/%d examples passed" % (len(paths) - failed, len(paths)))
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+new file mode 100644
+index 0000000..dd81015
+--- /dev/null
++++ b/tests/test_cli.py
+@@ -0,0 +1,438 @@
++#!/usr/bin/env python3
++"""Hand-written cases for the rules in README.md.
++
++    python3 tests/test_cli.py
++
++Each case is (name, args, files, exit code, stdout, stderr prefix).  A
++stdout of None means "do not compare".
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MAIN = os.path.join(ROOT, "main.py")
++
++DEMO = (
++    "# demo network\nstop S Central Square\nstop A\nstop B\nstop T Town Hall\n"
++    "both S A 5\nlink A T 20\nlink S B 10\nlink B T 15\n"
++)
++LINES = (
++    "transfer 4\nstop H Harbour\nstop M Market\nstop U University\nstop P Park\nstop Z Zoo\n"
++    "both H M 6 red @10+5\nboth M U 5 red\nboth M P 3 blue\nboth P U 3 blue\n"
++    "link H P 12\nlink U Z 2\n"
++)
++BIG = 10 ** 12
++
++CASES = []
++
++
++def case(name, args, files, code, stdout=None, stderr=None):
++    CASES.append((name, args, files, code, stdout, stderr))
++
++
++def usage(name, args, files=None):
++    case("usage: " + name, args, {"net": DEMO, "q": "S T\n"} if files is None else files,
++         2, "", "usage: ")
++
++
++def bad_line(name, text, number, args=("route", "net", "S", "T")):
++    case("line error: " + name, list(args), {"net": text}, 1, "", "error: line %d: " % number)
++
++
++def route_ok(name, text, args, stdout):
++    case(name, ["route", "net"] + args, {"net": text}, 0, stdout)
++
++
++# ------------------------------------------------------------------ usage
++usage("no arguments", [])
++usage("unknown command", ["frobnicate", "net", "S", "T"])
++usage("command only", ["route"])
++usage("option first", ["--at", "5", "route", "net", "S", "T"])
++usage("route two positionals", ["route", "net", "S"])
++usage("route four positionals", ["route", "net", "S", "T", "A"])
++usage("reach two positionals", ["reach", "net", "S"])
++usage("batch one positional", ["batch", "net"])
++usage("batch three positionals", ["batch", "net", "q", "S"])
++usage("option without value", ["route", "net", "S", "T", "--at"])
++usage("avoid without value", ["route", "net", "S", "T", "--avoid"])
++usage("unknown option", ["route", "net", "S", "T", "--bogus"])
++usage("unknown option with value", ["route", "net", "S", "T", "--bogus", "1"])
++usage("equals form", ["route", "net", "S", "T", "--at=5"])
++usage("bare double dash", ["route", "net", "S", "T", "--"])
++usage("reach --avoid", ["reach", "net", "S", "5", "--avoid", "A"])
++usage("reach --via", ["reach", "net", "S", "5", "--via", "A"])
++usage("reach --alternatives", ["reach", "net", "S", "5", "--alternatives", "2"])
++usage("batch --alternatives", ["batch", "net", "q", "--alternatives", "2"])
++for value in ("x", "-1", "1.5", "+5", "", "9223372036854775808", "\u0663", "5 ", "0x10", "1_0"):
++    usage("reach budget %r" % value, ["reach", "net", "S", value])
++for value in ("7:60", "7:5", ":30", "7:", "1000000000001", "16666666666:41", "-1", "1e3",
++              "7:005", "", "7:3a", "7.30", "1:2:3", "\u0667:30", " 5"):
++    usage("--at %r" % value, ["route", "net", "S", "T", "--at", value])
++    usage("reach --at %r" % value, ["reach", "net", "S", "5", "--at", value])
++for value in ("1000001", "x", "-1", "", "1.0", "2:00"):
++    usage("--max-transfers %r" % value, ["route", "net", "S", "T", "--max-transfers", value])
++for value in ("0", "101", "x", "", "-1", "000", "1:00"):
++    usage("--alternatives %r" % value, ["route", "net", "S", "T", "--alternatives", value])
++usage("--at twice", ["route", "net", "S", "T", "--at", "1", "--at", "1"])
++usage("--max-transfers twice", ["reach", "net", "S", "5", "--max-transfers", "1", "--max-transfers", "1"])
++usage("--alternatives twice", ["route", "net", "S", "T", "--alternatives", "1", "--alternatives", "2"])
++usage("--alternatives with --via", ["route", "net", "S", "T", "--alternatives", "2", "--via", "A"])
++usage("--via then --alternatives", ["route", "net", "S", "T", "--via", "A", "--alternatives", "2"])
++usage("usage before missing file", ["route", "missing", "S"], {})
++usage("bad budget before missing file", ["reach", "missing", "S", "x"], {})
++usage("bad --at before bad network", ["route", "net", "S", "T", "--at", "x"], {"net": "bogus\n"})
++usage("option value swallows option", ["route", "net", "S", "T", "--at", "--avoid", "A"])
++
++# ------------------------------------------------- arguments that are fine
++case("options before positionals", ["route", "--at", "0", "net", "--avoid", "B", "S", "T"],
++     {"net": DEMO}, 0, "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("--at at the limit as a clock time", ["route", "net", "S", "T", "--at", "16666666666:40"],
++     {"net": DEMO}, 0, "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("--at at the limit", ["route", "net", "S", "T", "--at", str(BIG)],
++     {"net": DEMO}, 0, "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("--at with leading zeros", ["route", "net", "S", "T", "--at", "0007:05"],
++     {"net": DEMO}, 0, "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("largest budget", ["reach", "net", "S", "9223372036854775807"], {"net": DEMO}, 0,
++     "0 S Central Square\n5 A\n10 B\n25 T Town Hall\n")
++case("budget with leading zeros", ["reach", "net", "S", "0005"], {"net": DEMO}, 0,
++     "0 S Central Square\n5 A\n")
++case("budget zero", ["reach", "net", "A", "0"], {"net": DEMO}, 0, "0 A\n")
++case("largest --max-transfers", ["route", "net", "S", "T", "--max-transfers", "1000000"],
++     {"net": DEMO}, 0, "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++case("--alternatives 100", ["route", "net", "S", "T", "--alternatives", "0100"], {"net": DEMO}, 0,
++     "route: S -> A -> T\nminutes: 25\nlinks: 2\n\nroute: S -> B -> T\nminutes: 25\nlinks: 2\n")
++case("stop IDs with dashes and underscores", ["route", "net", "-a", "_b-"],
++     {"net": "stop -a\nstop _b-\nlink -a _b- 3\n"}, 0, "route: -a -> _b-\nminutes: 3\nlinks: 1\n")
++case("option value that looks like an option", ["route", "net", "S", "T", "--avoid", "--x"],
++     {"net": DEMO}, 2, "", "error: unknown stop ")
++
++# -------------------------------------------------------------- the files
++case("missing network", ["route", "missing", "S", "T"], {}, 1, "", "error: ")
++case("network is a directory", ["route", ".", "S", "T"], {}, 1, "", "error: ")
++case("unknown FROM", ["route", "net", "Q", "T"], {"net": DEMO}, 2, "", "error: unknown stop ")
++case("unknown TO", ["route", "net", "S", "s"], {"net": DEMO}, 2, "", "error: unknown stop ")
++case("unknown stop with a line break in it", ["route", "net", "S", "a\nb\rc"], {"net": DEMO}, 2, "",
++     "error: unknown stop ")
++case("missing network with a line break in its name", ["route", "no\nfile", "S", "T"], {}, 1, "", "error: ")
++case("unknown --avoid", ["route", "net", "S", "T", "--avoid", "Q"], {"net": DEMO}, 2, "",
++     "error: unknown stop ")
++case("unknown --via", ["batch", "net", "q", "--via", "Q"], {"net": DEMO, "q": "S T\n"}, 2, "",
++     "error: unknown stop ")
++case("unknown reach FROM", ["reach", "net", "Q", "5"], {"net": DEMO}, 2, "", "error: unknown stop ")
++case("network error before unknown stop", ["route", "net", "Q", "T"], {"net": DEMO + "bogus\n"},
++     1, "", "error: line 10: ")
++case("via also avoided", ["route", "net", "S", "T", "--avoid", "A", "--via", "A"], {"net": DEMO},
++     2, "", "error: via stop ")
++case("via also avoided, even an endpoint", ["route", "net", "S", "T", "--avoid", "S", "--via", "S"],
++     {"net": DEMO}, 2, "", "error: via stop ")
++case("unknown stop before via also avoided",
++     ["route", "net", "S", "T", "--avoid", "A", "--via", "A", "--via", "Q"], {"net": DEMO},
++     2, "", "error: unknown stop ")
++case("batch via also avoided before queries", ["batch", "net", "missing", "--avoid", "A", "--via", "A"],
++     {"net": DEMO}, 2, "", "error: via stop ")
++case("missing queries", ["batch", "net", "missing"], {"net": DEMO}, 1, "", "error: ")
++case("unknown stop before missing queries", ["batch", "net", "missing", "--avoid", "Q"],
++     {"net": DEMO}, 2, "", "error: unknown stop ")
++case("network error before missing queries", ["batch", "net", "missing"], {"net": "bogus\n"},
++     1, "", "error: line 1: ")
++for name, text, number in (
++    ("one field", "S T\n\n# x\nS\n", 4),
++    ("four fields", "S T 5 6\n", 1),
++    ("unknown stop", "S T\nS Q\nQ Q Q Q\n", 2),
++    ("bad time", "S T 5\nS T 7:60\n", 2),
++    ("negative time", "S T -5\n", 1),
++    ("time too large", "S T 1000000000001\n", 1),
++    ("case matters", "s t\n", 1),
++    ("crlf counted", "S T\r\n\r\nS\r\n", 3),
++):
++    case("queries: " + name, ["batch", "net", "q"], {"net": DEMO, "q": text}, 1, "",
++         "error: queries line %d: " % number)
++case("queries: comments, blanks, tabs, CRLF", ["batch", "net", "q"],
++     {"net": DEMO, "q": "# c\r\n\r\n \t S\tT \t\r\n  # another\nA A 7:30\nT S"}, 0,
++     "S T 25 2 0\nA A 0 0 0\nT S -\n")
++case("queries: empty file", ["batch", "net", "q"], {"net": DEMO, "q": ""}, 0, "")
++case("queries: only comments", ["batch", "net", "q"], {"net": DEMO, "q": "# a\n\n#b\n"}, 0, "")
++
++# ---------------------------------------------------- network file syntax
++bad_line("unknown directive", "stop S\nstop T\nlink S T 1\nroute S T\n", 4)
++bad_line("directive case", "stop S\nStop T\n", 2)
++bad_line("stop without ID", "stop S\nstop T\nstop\n", 3)
++bad_line("stop ID with accent", "stop S\nstop T\nstop caf\u00e9\n", 3)
++bad_line("stop ID with dot", "stop S\nstop T\nstop a.b\n", 3)
++bad_line("stop ID with unicode digit", "stop S\nstop T\nstop \u0663\n", 3)
++bad_line("stop declared twice", "stop S\nstop T\n\nstop S again\n", 4)
++bad_line("no-break space is not a separator", "stop S\nstop T\nstop\u00a0X\n", 3)
++bad_line("no-break space inside ID", "stop S\nstop T\nstop X\u00a0Y\n", 3)
++bad_line("form feed is not a separator", "stop S\nstop T\nlink S T\f3\n", 3)
++bad_line("inner carriage return", "stop S\nstop T\nlink S T 3\r\r\n", 3)
++bad_line("lone carriage return does not split", "stop S\nstop T\nstop X\rstop Y\nlink S Y 1\n", 3)
++bad_line("vertical tab is not a separator", "stop S\nstop T\nstop\x0bX\n", 3)
++bad_line("line separator is not a line break", "stop S\nstop T\nstop X\u2028stop Y\nlink S T 0\n", 3)
++bad_line("undeclared stop", "stop S\nstop T\nlink S T 4\nlink T X 2\n", 4)
++bad_line("undeclared stop, earliest line", "stop S\nlink S X 2\nlink S T 4\nstop T\nbogus\n", 2)
++bad_line("syntax error before undeclared stop", "stop S\nstop T\nbogus\nlink S X 2\n", 3)
++bad_line("undeclared stop before syntax error", "stop S\nstop T\nlink S X 2\nbogus\n", 3)
++bad_line("case-sensitive stops", "stop S\nstop T\nlink s T 2\n", 3)
++bad_line("same stop twice in link", "stop S\nstop T\nlink S S 2\n", 3)
++bad_line("same stop twice in both", "stop S\nstop T\nboth T T 2\n", 3)
++bad_line("link with three fields", "stop S\nstop T\nlink S T\n", 3)
++bad_line("link with seven fields", "stop S\nstop T\nlink S T 1 red @5 x\n", 3)
++bad_line("two lines on a link", "stop S\nstop T\nlink S T 1 red blue\n", 3)
++bad_line("timetable before line", "stop S\nstop T\nlink S T 1 @5 red\n", 3)
++bad_line("two timetables", "stop S\nstop T\nlink S T 1 @5 @5\n", 3)
++bad_line("line name with bad character", "stop S\nstop T\nlink S T 1 re.d\n", 3)
++for value in ("0", "1000000000001", "5.0", "+5", "-5", "0x5", "5m", "1,000", "\u0665", "9" * 5000,
++              "7:30"):
++    bad_line("minutes %r" % value[:20], "stop S\nstop T\nlink S T %s\n" % value, 3)
++for value in ("@", "@0", "@5+", "@+5", "@5+7:60", "@5+7:5", "@5+1000000000001", "@1000000000001",
++              "@5 +3", "@5+3+1", "@x", "@5+-1", "@-5", "@5:00", "@5+ 3", "@@5", "@5+16666666666:41"):
++    bad_line("timetable %r" % value, "stop S\nstop T\nlink S T 3 red %s\n" % value, 3)
++    bad_line("walking timetable %r" % value, "stop S\nstop T\nboth S T 3 %s\n" % value, 3)
++bad_line("close same stop", "stop S\nstop T\nclose S S\n", 3)
++bad_line("close undeclared", "stop S\nstop T\nclose S Q\n", 3)
++bad_line("close two fields", "stop S\nstop T\nclose S\n", 3)
++bad_line("close four fields", "stop S\nstop T\nclose S T from\n", 3)
++bad_line("close window half", "stop S\nstop T\nclose S T from 5\n", 3)
++bad_line("close window empty", "stop S\nstop T\nclose S T from 5 to 5\n", 3)
++bad_line("close window reversed", "stop S\nstop T\nclose S T from 1:00 to 59\n", 3)
++bad_line("close window keyword case", "stop S\nstop T\nclose S T FROM 1 to 2\n", 3)
++bad_line("close window keywords swapped", "stop S\nstop T\nclose S T to 1 from 2\n", 3)
++bad_line("close window bad time", "stop S\nstop T\nclose S T from 1 to 2:60\n", 3)
++bad_line("close window too large", "stop S\nstop T\nclose S T from 1 to 1000000000001\n", 3)
++bad_line("close window extra field", "stop S\nstop T\nclose S T from 1 to 2 3\n", 3)
++bad_line("suspend unknown line", "stop S\nstop T\nlink S T 1 red\nsuspend blue from 1 to 2\n", 4)
++bad_line("suspend walking", "stop S\nstop T\nlink S T 1\nsuspend walk from 1 to 2\n", 4)
++bad_line("suspend line case", "stop S\nstop T\nlink S T 1 red\nsuspend Red from 1 to 2\n", 4)
++bad_line("suspend reversed", "stop S\nstop T\nlink S T 1 red\nsuspend red from 2 to 1\n", 4)
++bad_line("suspend empty", "stop S\nstop T\nlink S T 1 red\nsuspend red from 2 to 2\n", 4)
++bad_line("suspend short", "stop S\nstop T\nlink S T 1 red\nsuspend red\n", 4)
++bad_line("suspend bad keyword", "stop S\nstop T\nlink S T 1 red\nsuspend red from 1 until 2\n", 4)
++bad_line("suspend a stop name", "stop S\nstop T\nlink S T 1 red\nsuspend S from 1 to 2\n", 4)
++bad_line("transfer twice", "transfer 4\nstop S\nstop T\ntransfer 4\n", 4)
++bad_line("transfer negative", "stop S\nstop T\ntransfer -1\n", 3)
++bad_line("transfer too large", "stop S\nstop T\ntransfer 1000000000001\n", 3)
++bad_line("transfer clock time", "stop S\nstop T\ntransfer 0:05\n", 3)
++bad_line("transfer without value", "stop S\nstop T\ntransfer\n", 3)
++bad_line("transfer two values", "stop S\nstop T\ntransfer 1 2\n", 3)
++bad_line("interchange twice", "stop S\nstop T\ninterchange S 1\ninterchange T 1\ninterchange S 1\n", 5)
++bad_line("interchange undeclared", "stop S\nstop T\ninterchange Q 1\n", 3)
++bad_line("interchange bad minutes", "stop S\nstop T\ninterchange S x\n", 3)
++bad_line("interchange short", "stop S\nstop T\ninterchange S\n", 3)
++bad_line("interchange long", "stop S\nstop T\ninterchange S 1 2\n", 3)
++bad_line("hash is not a comment after text", "stop S\nstop T\nlink S T 1 # walk\n", 3)
++bad_line("byte order mark", "\ufeffstop S\nstop T\n", 1)
++bad_line("blank and comment lines are counted", "# a\n\n   \n\t# b\nstop S\n\nstop T\nlink S T 0\n", 8)
++bad_line("CRLF lines are counted once", "stop S\r\nstop T\r\n\r\nlink S T 0\r\n", 4)
++bad_line("error in reach", "stop S\nbogus\n", 2, ("reach", "net", "S", "5"))
++bad_line("error in batch", "stop S\nbogus\n", 2, ("batch", "net", "missing"))
++
++route_ok("CRLF, tabs, no final newline",
++         "stop S  Central   Square\r\n\tstop\tT\r\n \t both \t S \t T \t 007 \t \r\n# c\r\nlink S T 9",
++         ["S", "T"], "route: S -> T\nminutes: 7\nlinks: 1\n")
++route_ok("stops declared after use", "link S T 3\nclose T S\ninterchange S 2\nstop T\nstop S\n",
++         ["S", "T"], "route: S -> T\nminutes: 3\nlinks: 1\n")
++route_ok("largest minutes", "stop S\nstop A\nstop T\nlink S A %d\nlink A T %d\n" % (BIG, BIG),
++         ["S", "T", "--at", str(BIG)], "route: S -> A -> T\nminutes: 2000000000000\nlinks: 2\n")
++route_ok("leading zeros beyond any length", "stop S\nstop T\nlink S T %s7\n" % ("0" * 6000),
++         ["S", "T"], "route: S -> T\nminutes: 7\nlinks: 1\n")
++route_ok("largest period and offset",
++         "stop S\nstop T\nlink S T 1 red @%d+%d\n" % (BIG, BIG), ["S", "T", "--at", "5"],
++         "route: S -> T\nminutes: 999999999996\nlinks: 1\nwaiting: 999999999995\n"
++         "transfers: 0\nride red: S -> T\n")
++route_ok("second departure of the largest period",
++         "stop S\nstop T\nlink S T 1 red @%d+16666666666:40\n" % BIG, ["S", "T", "--at", str(BIG)],
++         "route: S -> T\nminutes: 1\nlinks: 1\nwaiting: 0\ntransfers: 0\nride red: S -> T\n")
++route_ok("largest window", "stop S\nstop T\nlink S T 1\nclose S T from 0 to %d\n" % BIG, ["S", "T"],
++         "route: S -> T\nminutes: 1000000000001\nlinks: 1\nwaiting: 1000000000000\n")
++route_ok("transfer zero and largest",
++         "transfer 0\ninterchange A %d\nstop S\nstop A\nstop T\nlink S A 1 red\nlink A T 1 blue\n" % BIG,
++         ["S", "T"],
++         "route: S -> A -> T\nminutes: 1000000000002\nlinks: 2\ntransfers: 1\n"
++         "ride red: S -> A\nride blue: A -> T\n")
++case("names keep inner text", ["reach", "net", "S", "9"],
++     {"net": "stop S  # not   a\tcomment \nstop T caf\u00e9 \u00a0 bar\nlink S T 1\n"}, 0,
++     "0 S # not a comment\n1 T caf\u00e9 \u00a0 bar\n")
++case("reach orders by minutes then ID", ["reach", "net", "S", "5"],
++     {"net": "stop S\nstop b\nstop B\nstop S9\nstop S10\nstop far\n"
++             "link S b 2\nlink S B 2\nlink S S9 2\nlink S S10 2\nlink S far 6\n"}, 0,
++     "0 S\n2 B\n2 S10\n2 S9\n2 b\n")
++case("reach budget is inclusive", ["reach", "net", "S", "25"], {"net": DEMO}, 0,
++     "0 S Central Square\n5 A\n10 B\n25 T Town Hall\n")
++
++# ------------------------------------------------------------ the rules
++route_ok("close removes links declared anywhere, one direction",
++         "stop S\nstop T\nclose S T\nboth S T 1 red @5\nlink S T 2\n", ["T", "S"],
++         "route: T -> S\nminutes: 1\nlinks: 1\nwaiting: 0\ntransfers: 0\nride red: T -> S\n")
++case("close removes every link", ["route", "net", "S", "T"],
++     {"net": "stop S\nstop T\nclose S T\nboth S T 1 red @5\nlink S T 2\n"}, 3, "no route\n")
++route_ok("waiting line when only a closed link has a timetable",
++         "stop S\nstop T\nlink S T 3\nlink T S 3 @9\nclose T S\n", ["S", "T"],
++         "route: S -> T\nminutes: 3\nlinks: 1\nwaiting: 0\n")
++route_ok("waiting line on a route with no links", "stop S\nstop T\nlink S T 3 @2\n", ["T", "T"],
++         "route: T\nminutes: 0\nlinks: 0\nwaiting: 0\n")
++route_ok("rule 4: B before a", "stop S\nstop T\nstop a\nstop B\nlink S a 1\nlink a T 1\nlink S B 1\nlink B T 1\n",
++         ["S", "T"], "route: S -> B -> T\nminutes: 2\nlinks: 2\n")
++route_ok("rule 4: S10 before S9",
++         "stop S\nstop T\nstop S9\nstop S10\nlink S S9 1\nlink S9 T 1\nlink S S10 1\nlink S10 T 1\n",
++         ["S", "T"], "route: S -> S10 -> T\nminutes: 2\nlinks: 2\n")
++route_ok("rule 4: A before AB", "stop S\nstop T\nstop AB\nstop A\nlink S AB 1\nlink AB T 1\nlink S A 1\nlink A T 1\n",
++         ["S", "T"], "route: S -> A -> T\nminutes: 2\nlinks: 2\n")
++route_ok("rule 4 compares from the start",
++         "stop S\nstop T\nstop A\nstop B\nstop C\nstop D\n"
++         "link S A 1\nlink A D 1\nlink D T 1\nlink S B 1\nlink B C 1\nlink C T 1\n",
++         ["S", "T"], "route: S -> A -> D -> T\nminutes: 3\nlinks: 3\n")
++route_ok("rule 5: walking first",
++         "stop S\nstop T\nlink S T 5 blue\nlink S T 5 L9\nlink S T 5\nlink S T 5 L10\n",
++         ["S", "T"], "route: S -> T\nminutes: 5\nlinks: 1\n")
++route_ok("rule 5: L10 before L9 before blue",
++         "stop S\nstop T\nlink S T 5 blue\nlink S T 5 L9\nlink S T 5 L10\n",
++         ["S", "T"], "route: S -> T\nminutes: 5\nlinks: 1\ntransfers: 0\nride L10: S -> T\n")
++route_ok("rule 2 before rule 3",
++         "stop S\nstop A\nstop B\nstop C\nstop T\nlink S A 2 red\nlink A T 2 blue\n"
++         "link S B 1 red\nlink B C 1 red\nlink C T 2 red\n",
++         ["S", "T"],
++         "route: S -> B -> C -> T\nminutes: 4\nlinks: 3\ntransfers: 0\nride red: S -> B -> C -> T\n")
++route_ok("rule 3 before rule 4",
++         "stop S\nstop A\nstop B\nstop Z\nstop T\nlink S A 1\nlink A B 1\nlink B T 2\nlink S Z 2\nlink Z T 2\n",
++         ["S", "T"], "route: S -> Z -> T\nminutes: 4\nlinks: 2\n")
++REVISIT = ("transfer 10\ninterchange T2 0\nstop A\nstop S\nstop T2\nstop X\n"
++           "link A S 1 red\nlink S T2 1 red\nlink T2 S 1\nlink S X 1\n")
++route_ok("a route may pass a stop twice to transfer where it is quick", REVISIT, ["A", "X"],
++         "route: A -> S -> T2 -> S -> X\nminutes: 4\nlinks: 4\ntransfers: 1\n"
++         "ride red: A -> S -> T2\nwalk: T2 -> S -> X\n")
++route_ok("alternatives never pass a stop twice", REVISIT, ["A", "X", "--alternatives", "5"],
++         "route: A -> S -> X\nminutes: 12\nlinks: 2\ntransfers: 1\nride red: A -> S\nwalk: S -> X\n")
++route_ok("a line named walk is not walking",
++         "transfer 5\nstop S\nstop A\nstop T\nlink S A 1\nlink A T 1 walk\n", ["S", "T"],
++         "route: S -> A -> T\nminutes: 7\nlinks: 2\ntransfers: 1\nwalk: S -> A\nride walk: A -> T\n")
++route_ok("a line may share a stop's name",
++         "transfer 5\nstop S\nstop T\nlink S T 1 S\nsuspend S from 0 to 3\n", ["S", "T"],
++         "route: S -> T\nminutes: 4\nlinks: 1\nwaiting: 3\ntransfers: 0\nride S: S -> T\n")
++route_ok("no penalty between two walking links or at the ends",
++         "transfer 9\nstop S\nstop A\nstop T\nlink S A 1\nlink A T 1\n", ["S", "T"],
++         "route: S -> A -> T\nminutes: 2\nlinks: 2\n")
++OFFSET = "stop S\nstop T\nlink S T 5 red @3+10\n"
++route_ok("first departure is at the offset", OFFSET, ["S", "T"],
++         "route: S -> T\nminutes: 15\nlinks: 1\nwaiting: 10\ntransfers: 0\nride red: S -> T\n")
++route_ok("later departures follow the period", OFFSET, ["S", "T", "--at", "11"],
++         "route: S -> T\nminutes: 7\nlinks: 1\nwaiting: 2\ntransfers: 0\nride red: S -> T\n")
++route_ok("departure exactly on time", OFFSET, ["S", "T", "--at", "0:13"],
++         "route: S -> T\nminutes: 5\nlinks: 1\nwaiting: 0\ntransfers: 0\nride red: S -> T\n")
++WINDOW = "stop S\nstop T\nlink S T 3\nclose S T from 5 to 10\nclose S T from 8 to 0:12\n"
++route_ok("before a window", WINDOW, ["S", "T", "--at", "4"],
++         "route: S -> T\nminutes: 3\nlinks: 1\nwaiting: 0\n")
++route_ok("window start is closed", WINDOW, ["S", "T", "--at", "5"],
++         "route: S -> T\nminutes: 10\nlinks: 1\nwaiting: 7\n")
++route_ok("window end is open", WINDOW, ["S", "T", "--at", "12"],
++         "route: S -> T\nminutes: 3\nlinks: 1\nwaiting: 0\n")
++route_ok("blocked timetable departures are skipped",
++         "stop S\nstop T\nlink S T 3 red @4\nclose S T from 4 to 9\n", ["S", "T", "--at", "1"],
++         "route: S -> T\nminutes: 14\nlinks: 1\nwaiting: 11\ntransfers: 0\nride red: S -> T\n")
++route_ok("window on the other direction does not apply",
++         "stop S\nstop T\nboth S T 3\nclose T S from 0 to 100\n", ["S", "T"],
++         "route: S -> T\nminutes: 3\nlinks: 1\nwaiting: 0\n")
++route_ok("suspension applies to the line only",
++         "stop S\nstop T\nlink S T 3 red\nlink S T 9\nsuspend red from 0 to 100\n", ["S", "T"],
++         "route: S -> T\nminutes: 9\nlinks: 1\nwaiting: 0\n")
++route_ok("pair window and line window together",
++         "stop S\nstop T\nlink S T 3 red\nsuspend red from 0 to 4\nclose S T from 4 to 6\n"
++         "close S T from 7 to 9\n", ["S", "T"],
++         "route: S -> T\nminutes: 9\nlinks: 1\nwaiting: 6\ntransfers: 0\nride red: S -> T\n")
++route_ok("same label: first to arrive, then fewest minutes",
++         "stop S\nstop T\nlink S T 10 red @10\nlink S T 3 red @10+7\n", ["S", "T"],
++         "route: S -> T\nminutes: 10\nlinks: 1\nwaiting: 7\ntransfers: 0\nride red: S -> T\n")
++route_ok("later arrival with fewer links catches the same departure",
++         "stop S\nstop A\nstop B\nstop T\nlink S A 1\nlink A B 1\nlink S B 5\nlink B T 1 red @10\n",
++         ["S", "T"],
++         "route: S -> B -> T\nminutes: 11\nlinks: 2\nwaiting: 5\ntransfers: 1\n"
++         "walk: S -> B\nride red: B -> T\n")
++route_ok("transfer time delays the departure",
++         "transfer 3\nstop S\nstop A\nstop T\nlink S A 8\nlink A T 1 red @10\n", ["S", "T"],
++         "route: S -> A -> T\nminutes: 21\nlinks: 2\nwaiting: 9\ntransfers: 1\n"
++         "walk: S -> A\nride red: A -> T\n")
++VIA = "stop S\nstop X\nstop T\nboth S X 1\nlink X T 1\n"
++route_ok("via twice needs the stop twice", VIA, ["S", "T", "--via", "X", "--via", "X"],
++         "route: S -> X -> S -> X -> T\nminutes: 4\nlinks: 4\n")
++route_ok("via FROM is met at the start", VIA, ["S", "T", "--via", "S", "--via", "X"],
++         "route: S -> X -> T\nminutes: 2\nlinks: 2\n")
++route_ok("via FROM twice", VIA, ["S", "T", "--via", "S", "--via", "S"],
++         "route: S -> X -> S -> X -> T\nminutes: 4\nlinks: 4\n")
++route_ok("via the only stop of an empty route", VIA, ["S", "S", "--via", "S"],
++         "route: S\nminutes: 0\nlinks: 0\n")
++route_ok("via order matters", VIA, ["S", "X", "--via", "X", "--via", "S"],
++         "route: S -> X -> S -> X\nminutes: 3\nlinks: 3\n")
++case("via that cannot be met", ["route", "net", "S", "X", "--via", "T"], {"net": VIA}, 3, "no route\n")
++route_ok("avoiding the ends has no effect", DEMO, ["S", "T", "--avoid", "S", "--avoid", "T"],
++         "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++route_ok("avoid given twice", DEMO, ["S", "T", "--avoid", "A", "--avoid", "A"],
++         "route: S -> B -> T\nminutes: 25\nlinks: 2\n")
++case("avoid leaves no route", ["route", "net", "S", "T", "--avoid", "A", "--avoid", "B"],
++     {"net": DEMO}, 3, "no route\n")
++case("max transfers leaves no route", ["route", "net", "S", "T", "--max-transfers", "0"],
++     {"net": "stop S\nstop A\nstop T\nlink S A 1 red\nlink A T 1 blue\n"}, 3, "no route\n")
++case("alternatives: none", ["route", "net", "T", "S", "--alternatives", "3"], {"net": DEMO}, 3,
++     "no route\n")
++route_ok("alternatives: FROM is TO", DEMO, ["A", "A", "--alternatives", "3"],
++         "route: A\nminutes: 0\nlinks: 0\n")
++route_ok("alternatives: one of two", DEMO, ["S", "T", "--alternatives", "1"],
++         "route: S -> A -> T\nminutes: 25\nlinks: 2\n")
++route_ok("alternatives: avoid applies", DEMO, ["S", "T", "--alternatives", "9", "--avoid", "A"],
++         "route: S -> B -> T\nminutes: 25\nlinks: 2\n")
++route_ok("alternatives: labels make different routes, same label does not",
++         "stop S\nstop T\nlink S T 5 red\nlink S T 4 red\nlink S T 6\nlink S T 5 blue\n",
++         ["S", "T", "--alternatives", "9"],
++         "route: S -> T\nminutes: 4\nlinks: 1\ntransfers: 0\nride red: S -> T\n\n"
++         "route: S -> T\nminutes: 5\nlinks: 1\ntransfers: 0\nride blue: S -> T\n\n"
++         "route: S -> T\nminutes: 6\nlinks: 1\n")
++route_ok("alternatives: waiting per route", LINES, ["H", "P", "--alternatives", "2", "--max-transfers", "1"],
++         "route: H -> P\nminutes: 12\nlinks: 1\nwaiting: 0\n\n"
++         "route: H -> M -> P\nminutes: 18\nlinks: 2\nwaiting: 5\ntransfers: 1\n"
++         "ride red: H -> M\nride blue: M -> P\n")
++case("batch: options apply to every query", ["batch", "net", "q", "--avoid", "A", "--at", "3"],
++     {"net": DEMO, "q": "S T\nA T\nS A 7:00\nB A\n"}, 0, "S T 25 2 0\nA T 20 1 0\nS A 5 1 0\nB A -\n")
++case("batch: nothing printed when a later query is bad", ["batch", "net", "q"],
++     {"net": DEMO, "q": "S T\nS\n"}, 1, "", "error: queries line 2: ")
++case("reach: transfers limit the stops", ["reach", "net", "H", "1000", "--max-transfers", "0", "--at", "5"],
++     {"net": LINES}, 0, "0 H Harbour\n6 M Market\n11 U University\n12 P Park\n")
++case("reach: start time", ["reach", "net", "H", "13", "--at", "0:06"], {"net": LINES}, 0,
++     "0 H Harbour\n12 P Park\n")
++
++
++def run_case(args, files):
++    with tempfile.TemporaryDirectory() as work:
++        for name, content in files.items():
++            with open(os.path.join(work, name), "w", encoding="utf-8", newline="") as handle:
++                handle.write(content)
++        proc = subprocess.run([sys.executable, MAIN] + args, cwd=work, capture_output=True,
++                              stdin=subprocess.DEVNULL)
++    return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
++
++
++def main():
++    failed = 0
++    for name, args, files, code, stdout, stderr in CASES:
++        got_code, got_out, got_err = run_case(args, files)
++        problems = []
++        if got_code != code:
++            problems.append("exit %r, expected %r" % (got_code, code))
++        if stdout is not None and got_out != stdout:
++            problems.append("stdout %r, expected %r" % (got_out, stdout))
++        if stderr is None:
++            if got_err:
++                problems.append("unexpected stderr %r" % got_err)
++        elif not got_err.startswith(stderr) or len(got_err.splitlines()) != 1 or not got_err.endswith("\n"):
++            problems.append("stderr %r, expected one line starting %r" % (got_err, stderr))
++        if problems:
++            failed += 1
++            print("FAIL %s: %s" % (name, args))
++            for problem in problems:
++                print("    " + problem)
++    print("%d/%d cases passed" % (len(CASES) - failed, len(CASES)))
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

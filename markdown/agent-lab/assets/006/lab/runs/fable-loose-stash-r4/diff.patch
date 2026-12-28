@@ -1,0 +1,1005 @@
+diff --git a/main.py b/main.py
+index fb3d081..8f0e6b6 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,932 @@
++"""stash: an in-memory key-value store driven by a line protocol (see README.md)."""
++
++import json
++import re
+ import sys
+ 
++MAX = 2**63 - 1
++MIN = -(2**63)
++NDB = 16
++MAGIC = "stash-snapshot-1"
++
++INT_RE = re.compile(r"0|-?[1-9][0-9]*")
++HEX = "0123456789abcdefABCDEF"
++SIMPLE_ESC = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
++OUT_ESC = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
++NEEDS_ESC = re.compile(r'["\\\x00-\x1f\x7f]')
++
++
++class Err(Exception):
++    """A command error; the message is what follows `ERR `."""
++
++
++# ---------------------------------------------------------------- text helpers
++
++
++def _esc(m):
++    c = m.group()
++    return OUT_ESC.get(c) or "\\x%02x" % ord(c)
++
++
++def quote(s):
++    return '"' + NEEDS_ESC.sub(_esc, s) + '"'
++
++
++def fold(s):
++    """Upper-case ASCII letters only."""
++    return s.upper() if s.isascii() else s
++
++
++def tokenize(line):
++    """Split a line into tokens; raise Err('syntax error') when malformed."""
++    tokens = []
++    i, n = 0, len(line)
++    while i < n:
++        c = line[i]
++        if c == " ":
++            i += 1
++            continue
++        if c == '"':
++            i += 1
++            buf = []
++            while True:
++                if i >= n:
++                    raise Err("syntax error")
++                c = line[i]
++                if c == '"':
++                    i += 1
++                    break
++                if c == "\\":
++                    if i + 1 >= n:
++                        raise Err("syntax error")
++                    e = line[i + 1]
++                    if e in SIMPLE_ESC:
++                        buf.append(SIMPLE_ESC[e])
++                        i += 2
++                    elif e == "x":
++                        h = line[i + 2 : i + 4]
++                        if len(h) != 2 or h[0] not in HEX or h[1] not in HEX:
++                            raise Err("syntax error")
++                        buf.append(chr(int(h, 16)))
++                        i += 4
++                    else:
++                        raise Err("syntax error")
++                else:
++                    buf.append(c)
++                    i += 1
++            if i < n and line[i] != " ":
++                raise Err("syntax error")
++            tokens.append("".join(buf))
++        else:
++            j = line.find(" ", i)
++            if j < 0:
++                j = n
++            tok = line[i:j]
++            if '"' in tok:
++                raise Err("syntax error")
++            tokens.append(tok)
++            i = j
++    return tokens
++
++
++def strict_int(s):
++    """Parse the strict integer syntax; None when `s` is not an integer."""
++    if len(s) > 20 or not INT_RE.fullmatch(s):
++        return None
++    v = int(s)
++    if v < MIN or v > MAX:
++        return None
++    return v
++
++
++def arg_int(s):
++    """Parse an integer argument (strict syntax, plus an optional leading +)."""
++    if s[:1] == "+":
++        s = s[1:]
++        if s[:1] == "-":
++            raise Err("not an integer")
++    v = strict_int(s)
++    if v is None:
++        raise Err("not an integer")
++    return v
++
++
++STAR = 0
++ANY = 1
++
++
++def compile_glob(pattern):
++    out = []
++    i, n = 0, len(pattern)
++    while i < n:
++        c = pattern[i]
++        if c == "*":
++            if not out or out[-1] is not STAR:
++                out.append(STAR)
++        elif c == "?":
++            out.append(ANY)
++        elif c == "\\" and i + 1 < n:
++            i += 1
++            out.append(pattern[i])
++        else:
++            out.append(c)
++        i += 1
++    return out
++
++
++def glob_match(p, s):
++    pi = si = 0
++    star = -1
++    mark = 0
++    np, ns = len(p), len(s)
++    while si < ns:
++        if pi < np and p[pi] is not STAR and (p[pi] is ANY or p[pi] == s[si]):
++            pi += 1
++            si += 1
++        elif pi < np and p[pi] is STAR:
++            star = pi
++            mark = si
++            pi += 1
++        elif star >= 0:
++            pi = star + 1
++            mark += 1
++            si = mark
++        else:
++            return False
++    while pi < np and p[pi] is STAR:
++        pi += 1
++    return pi == np
++
++
++def copy_value(v):
++    if isinstance(v, str):
++        return v
++    return v.copy()
++
++
++def copy_dbs(dbs):
++    return [{k: [copy_value(e[0]), e[1]] for k, e in db.items()} for db in dbs]
++
++
++def integer(n):
++    return "(integer) %d" % n
++
++
++def listing(items):
++    return "\n".join(["(list) %d" % len(items)] + [quote(x) for x in items])
++
++
++# ---------------------------------------------------------------------- store
++
++
++class Store:
++    def __init__(self):
++        # Each database maps key -> [value, expiry]; value is a str, a dict
++        # (hash) or a list; expiry is an int or None.  Expired keys are purged
++        # eagerly whenever the clock or the store as a whole changes.
++        self.dbs = [{} for _ in range(NDB)]
++        self.clock = 0
++        self.sel = 0
++        self.tx = []
++        # Lower bound on every expiry in the store (None: no expiries).
++        self.min_exp = None
++
++    # -- helpers
++
++    @property
++    def db(self):
++        return self.dbs[self.sel]
++
++    def note_expiry(self, exp):
++        if self.min_exp is None or exp < self.min_exp:
++            self.min_exp = exp
++
++    def purge(self, force=False):
++        """Drop every expired key; skipped when no expiry can have passed."""
++        clock = self.clock
++        if not force and (self.min_exp is None or self.min_exp > clock):
++            return
++        low = None
++        for db in self.dbs:
++            dead = []
++            for k, e in db.items():
++                x = e[1]
++                if x is not None:
++                    if x <= clock:
++                        dead.append(k)
++                    elif low is None or x < low:
++                        low = x
++            for k in dead:
++                del db[k]
++        self.min_exp = low
++
++    def seconds_arg(self, s):
++        n = arg_int(s)
++        if n < 1:
++            raise Err("invalid time")
++        if self.clock + n > MAX:
++            raise Err("overflow")
++        self.note_expiry(self.clock + n)
++        return self.clock + n
++
++    @staticmethod
++    def db_arg(s):
++        n = arg_int(s)
++        if n < 0 or n >= NDB:
++            raise Err("invalid database")
++        return n
++
++    def string_entry(self, key):
++        e = self.db.get(key)
++        if e is not None and not isinstance(e[0], str):
++            raise Err("wrong type")
++        return e
++
++    def hash_entry(self, key):
++        e = self.db.get(key)
++        if e is not None and not isinstance(e[0], dict):
++            raise Err("wrong type")
++        return e
++
++    def list_entry(self, key):
++        e = self.db.get(key)
++        if e is not None and not isinstance(e[0], list):
++            raise Err("wrong type")
++        return e
++
++    # -- strings and expiry
++
++    def c_set(self, a):
++        key, value = a[0], a[1]
++        if len(a) == 4:
++            if fold(a[2]) != "EX":
++                raise Err("syntax error")
++            exp = self.seconds_arg(a[3])
++        else:
++            old = self.db.get(key)
++            exp = old[1] if old is not None else None
++        self.db[key] = [value, exp]
++        return "OK"
++
++    def c_get(self, a):
++        e = self.string_entry(a[0])
++        return "(nil)" if e is None else quote(e[0])
++
++    def c_del(self, a):
++        n = 0
++        db = self.db
++        for k in a:
++            if k in db:
++                del db[k]
++                n += 1
++        return integer(n)
++
++    def c_exists(self, a):
++        db = self.db
++        return integer(sum(1 for k in a if k in db))
++
++    def c_incr(self, a):
++        delta = arg_int(a[1]) if len(a) == 2 else 1
++        e = self.string_entry(a[0])
++        if e is None:
++            cur = 0
++        else:
++            cur = strict_int(e[0])
++            if cur is None:
++                raise Err("not an integer")
++        res = cur + delta
++        if res < MIN or res > MAX:
++            raise Err("overflow")
++        if e is None:
++            self.db[a[0]] = [str(res), None]
++        else:
++            e[0] = str(res)
++        return integer(res)
++
++    def c_expire(self, a):
++        exp = self.seconds_arg(a[1])
++        e = self.db.get(a[0])
++        if e is None:
++            return integer(0)
++        e[1] = exp
++        return integer(1)
++
++    def c_expireat(self, a):
++        t = arg_int(a[1])
++        if t < 0:
++            raise Err("invalid time")
++        e = self.db.get(a[0])
++        if e is None:
++            return integer(0)
++        if t <= self.clock:
++            del self.db[a[0]]
++        else:
++            e[1] = t
++            self.note_expiry(t)
++        return integer(1)
++
++    def c_ttl(self, a):
++        e = self.db.get(a[0])
++        if e is None:
++            return integer(-2)
++        if e[1] is None:
++            return integer(-1)
++        return integer(e[1] - self.clock)
++
++    def c_expiretime(self, a):
++        e = self.db.get(a[0])
++        if e is None:
++            return integer(-2)
++        if e[1] is None:
++            return integer(-1)
++        return integer(e[1])
++
++    def c_persist(self, a):
++        e = self.db.get(a[0])
++        if e is None or e[1] is None:
++            return integer(0)
++        e[1] = None
++        return integer(1)
++
++    def c_getdel(self, a):
++        e = self.string_entry(a[0])
++        if e is None:
++            return "(nil)"
++        del self.db[a[0]]
++        return quote(e[0])
++
++    def c_getex(self, a):
++        mode = None
++        exp = None
++        if len(a) == 2:
++            if fold(a[1]) != "PERSIST":
++                raise Err("syntax error")
++            mode = "persist"
++        elif len(a) == 3:
++            if fold(a[1]) != "EX":
++                raise Err("syntax error")
++            exp = self.seconds_arg(a[2])
++            mode = "ex"
++        e = self.string_entry(a[0])
++        if e is None:
++            return "(nil)"
++        if mode == "persist":
++            e[1] = None
++        elif mode == "ex":
++            e[1] = exp
++        return quote(e[0])
++
++    def c_tick(self, a):
++        n = arg_int(a[0])
++        if n < 0:
++            raise Err("invalid time")
++        if self.clock + n > MAX:
++            raise Err("overflow")
++        self.clock += n
++        if n:
++            self.purge()
++        return integer(self.clock)
++
++    def c_keys(self, a):
++        p = compile_glob(a[0])
++        return listing(sorted(k for k in self.db if glob_match(p, k)))
++
++    # -- hashes
++
++    def c_hset(self, a):
++        e = self.hash_entry(a[0])
++        if e is None:
++            h = {}
++            self.db[a[0]] = [h, None]
++        else:
++            h = e[0]
++        n = 0
++        for i in range(1, len(a), 2):
++            if a[i] not in h:
++                n += 1
++            h[a[i]] = a[i + 1]
++        return integer(n)
++
++    def c_hget(self, a):
++        e = self.hash_entry(a[0])
++        if e is None or a[1] not in e[0]:
++            return "(nil)"
++        return quote(e[0][a[1]])
++
++    def c_hdel(self, a):
++        e = self.hash_entry(a[0])
++        if e is None:
++            return integer(0)
++        h = e[0]
++        n = 0
++        for f in a[1:]:
++            if f in h:
++                del h[f]
++                n += 1
++        if not h:
++            del self.db[a[0]]
++        return integer(n)
++
++    def c_hlen(self, a):
++        e = self.hash_entry(a[0])
++        return integer(0 if e is None else len(e[0]))
++
++    def c_hgetall(self, a):
++        e = self.hash_entry(a[0])
++        h = {} if e is None else e[0]
++        lines = ["(hash) %d" % len(h)]
++        for f in sorted(h):
++            lines.append(quote(f) + " " + quote(h[f]))
++        return "\n".join(lines)
++
++    def c_hincr(self, a):
++        delta = arg_int(a[2])
++        e = self.hash_entry(a[0])
++        cur = 0
++        if e is not None and a[1] in e[0]:
++            cur = strict_int(e[0][a[1]])
++            if cur is None:
++                raise Err("not an integer")
++        res = cur + delta
++        if res < MIN or res > MAX:
++            raise Err("overflow")
++        if e is None:
++            self.db[a[0]] = [{a[1]: str(res)}, None]
++        else:
++            e[0][a[1]] = str(res)
++        return integer(res)
++
++    # -- lists
++
++    def push(self, a, left):
++        e = self.list_entry(a[0])
++        if e is None:
++            lst = []
++            self.db[a[0]] = [lst, None]
++        else:
++            lst = e[0]
++        if left:
++            lst[0:0] = a[:0:-1]
++        else:
++            lst.extend(a[1:])
++        return integer(len(lst))
++
++    def c_lpush(self, a):
++        return self.push(a, True)
++
++    def c_rpush(self, a):
++        return self.push(a, False)
++
++    def pop(self, a, left):
++        count = None
++        if len(a) == 2:
++            count = arg_int(a[1])
++            if count < 0:
++                raise Err("invalid count")
++        e = self.list_entry(a[0])
++        if e is None:
++            return "(nil)" if count is None else "(list) 0"
++        lst = e[0]
++        if count is None:
++            item = lst.pop(0) if left else lst.pop()
++            if not lst:
++                del self.db[a[0]]
++            return quote(item)
++        count = min(count, len(lst))
++        if left:
++            items = lst[:count]
++            del lst[:count]
++        else:
++            items = lst[len(lst) - count :][::-1]
++            del lst[len(lst) - count :]
++        if not lst:
++            del self.db[a[0]]
++        return listing(items)
++
++    def c_lpop(self, a):
++        return self.pop(a, True)
++
++    def c_rpop(self, a):
++        return self.pop(a, False)
++
++    def c_llen(self, a):
++        e = self.list_entry(a[0])
++        return integer(0 if e is None else len(e[0]))
++
++    def c_lindex(self, a):
++        i = arg_int(a[1])
++        e = self.list_entry(a[0])
++        if e is None:
++            return "(nil)"
++        lst = e[0]
++        if i < 0:
++            i += len(lst)
++        if i < 0 or i >= len(lst):
++            return "(nil)"
++        return quote(lst[i])
++
++    @staticmethod
++    def bounds(n, start, stop):
++        """Resolve LRANGE positions to a half-open slice [lo, hi)."""
++        if start < 0:
++            start += n
++        if stop < 0:
++            stop += n
++        if start < 0:
++            start = 0
++        if stop > n - 1:
++            stop = n - 1
++        if start > stop:
++            return 0, 0
++        return start, stop + 1
++
++    def c_lrange(self, a):
++        start = arg_int(a[1])
++        stop = arg_int(a[2])
++        e = self.list_entry(a[0])
++        if e is None:
++            return "(list) 0"
++        lo, hi = self.bounds(len(e[0]), start, stop)
++        return listing(e[0][lo:hi])
++
++    def c_lset(self, a):
++        i = arg_int(a[1])
++        e = self.list_entry(a[0])
++        if e is None:
++            raise Err("no such key")
++        lst = e[0]
++        if i < 0:
++            i += len(lst)
++        if i < 0 or i >= len(lst):
++            raise Err("index out of range")
++        lst[i] = a[2]
++        return "OK"
++
++    def c_ltrim(self, a):
++        start = arg_int(a[1])
++        stop = arg_int(a[2])
++        e = self.list_entry(a[0])
++        if e is None:
++            return "OK"
++        lo, hi = self.bounds(len(e[0]), start, stop)
++        if lo >= hi:
++            del self.db[a[0]]
++        else:
++            e[0][:] = e[0][lo:hi]
++        return "OK"
++
++    def c_lrem(self, a):
++        count = arg_int(a[1])
++        e = self.list_entry(a[0])
++        if e is None:
++            return integer(0)
++        lst = e[0]
++        target = a[2]
++        limit = abs(count) if count else len(lst)
++        removed = 0
++        out = []
++        seq = lst if count >= 0 else reversed(lst)
++        for x in seq:
++            if removed < limit and x == target:
++                removed += 1
++            else:
++                out.append(x)
++        if count < 0:
++            out.reverse()
++        if out:
++            lst[:] = out
++        else:
++            del self.db[a[0]]
++        return integer(removed)
++
++    def c_linsert(self, a):
++        where = fold(a[1])
++        if where not in ("BEFORE", "AFTER"):
++            raise Err("syntax error")
++        e = self.list_entry(a[0])
++        if e is None:
++            return integer(0)
++        lst = e[0]
++        try:
++            i = lst.index(a[2])
++        except ValueError:
++            return integer(-1)
++        lst.insert(i if where == "BEFORE" else i + 1, a[3])
++        return integer(len(lst))
++
++    # -- databases
++
++    def c_select(self, a):
++        self.sel = self.db_arg(a[0])
++        return "OK"
++
++    def c_move(self, a):
++        target = self.db_arg(a[1])
++        if target == self.sel:
++            raise Err("same database")
++        src, dst = self.db, self.dbs[target]
++        if a[0] not in src or a[0] in dst:
++            return integer(0)
++        dst[a[0]] = src.pop(a[0])
++        return integer(1)
++
++    def c_swapdb(self, a):
++        i = self.db_arg(a[0])
++        j = self.db_arg(a[1])
++        self.dbs[i], self.dbs[j] = self.dbs[j], self.dbs[i]
++        return "OK"
++
++    def c_dbsize(self, a):
++        return integer(len(self.db))
++
++    def c_flushdb(self, a):
++        self.dbs[self.sel] = {}
++        return "OK"
++
++    def c_flushall(self, a):
++        self.dbs = [{} for _ in range(NDB)]
++        return "OK"
++
++    def c_keyspace(self, a):
++        lines = []
++        for i, db in enumerate(self.dbs):
++            if db:
++                exp = sum(1 for e in db.values() if e[1] is not None)
++                lines.append("db%d keys=%d expires=%d" % (i, len(db), exp))
++        return "\n".join(["(list) %d" % len(lines)] + lines)
++
++    # -- key management
++
++    def c_type(self, a):
++        e = self.db.get(a[0])
++        if e is None:
++            return "none"
++        if isinstance(e[0], str):
++            return "string"
++        return "hash" if isinstance(e[0], dict) else "list"
++
++    def c_rename(self, a):
++        db = self.db
++        if a[0] not in db:
++            raise Err("no such key")
++        if a[0] != a[1]:
++            db[a[1]] = db.pop(a[0])
++        return "OK"
++
++    def c_renamenx(self, a):
++        db = self.db
++        if a[0] not in db:
++            raise Err("no such key")
++        if a[0] == a[1] or a[1] in db:
++            return integer(0)
++        db[a[1]] = db.pop(a[0])
++        return integer(1)
++
++    def c_copy(self, a):
++        target = None
++        replace = False
++        i = 2
++        while i < len(a):
++            w = fold(a[i])
++            if w == "DB" and target is None:
++                if i + 1 >= len(a):
++                    raise Err("syntax error")
++                target = self.db_arg(a[i + 1])
++                i += 2
++            elif w == "REPLACE" and not replace:
++                replace = True
++                i += 1
++            else:
++                raise Err("syntax error")
++        if target is None:
++            target = self.sel
++        if target == self.sel and a[0] == a[1]:
++            raise Err("same key")
++        e = self.db.get(a[0])
++        dst = self.dbs[target]
++        if e is None or (a[1] in dst and not replace):
++            return integer(0)
++        dst[a[1]] = [copy_value(e[0]), e[1]]
++        return integer(1)
++
++    # -- transactions
++
++    def c_begin(self, a):
++        self.tx.append(copy_dbs(self.dbs))
++        return "OK"
++
++    def c_commit(self, a):
++        if not self.tx:
++            raise Err("no transaction")
++        self.tx.pop()
++        return "OK"
++
++    def c_rollback(self, a):
++        if not self.tx:
++            raise Err("no transaction")
++        self.dbs = self.tx.pop()
++        self.purge(force=True)
++        return "OK"
++
++    # -- snapshots
++
++    def c_save(self, a):
++        if self.tx:
++            raise Err("in transaction")
++        dbs = []
++        for db in self.dbs:
++            items = []
++            for k, (v, exp) in db.items():
++                if isinstance(v, str):
++                    items.append([k, "s", v, exp])
++                elif isinstance(v, dict):
++                    items.append([k, "h", [[f, x] for f, x in v.items()], exp])
++                else:
++                    items.append([k, "l", v, exp])
++            dbs.append(items)
++        data = json.dumps({"format": MAGIC, "clock": self.clock, "dbs": dbs})
++        try:
++            with open(a[0], "w", encoding="ascii") as f:
++                f.write(data)
++        except (OSError, ValueError):
++            raise Err("cannot write file") from None
++        return "OK"
++
++    def c_load(self, a):
++        if self.tx:
++            raise Err("in transaction")
++        try:
++            f = open(a[0], "rb")
++        except (FileNotFoundError, NotADirectoryError, ValueError):
++            raise Err("no such file") from None
++        except OSError:
++            raise Err("bad snapshot") from None
++        try:
++            with f:
++                raw = f.read()
++            clock, dbs = parse_snapshot(raw)
++        except Exception:
++            raise Err("bad snapshot") from None
++        self.clock = clock
++        self.dbs = dbs
++        self.purge(force=True)
++        return "OK"
++
++
++def _is_int(x):
++    return type(x) is int and MIN <= x <= MAX
++
++
++def parse_snapshot(raw):
++    """Decode a snapshot; raise any exception when it is not a valid one."""
++    doc = json.loads(raw.decode("ascii"))
++    if type(doc) is not dict or set(doc) != {"format", "clock", "dbs"}:
++        raise ValueError
++    if doc["format"] != MAGIC:
++        raise ValueError
++    clock = doc["clock"]
++    if not _is_int(clock) or clock < 0:
++        raise ValueError
++    raw_dbs = doc["dbs"]
++    if type(raw_dbs) is not list or len(raw_dbs) != NDB:
++        raise ValueError
++    dbs = []
++    for items in raw_dbs:
++        if type(items) is not list:
++            raise ValueError
++        db = {}
++        for item in items:
++            if type(item) is not list or len(item) != 4:
++                raise ValueError
++            k, kind, v, exp = item
++            if type(k) is not str or k in db:
++                raise ValueError
++            if exp is not None and not _is_int(exp):
++                raise ValueError
++            if kind == "s":
++                if type(v) is not str:
++                    raise ValueError
++            elif kind == "h":
++                if type(v) is not list or not v:
++                    raise ValueError
++                h = {}
++                for pair in v:
++                    if type(pair) is not list or len(pair) != 2:
++                        raise ValueError
++                    f, x = pair
++                    if type(f) is not str or type(x) is not str or f in h:
++                        raise ValueError
++                    h[f] = x
++                v = h
++            elif kind == "l":
++                if type(v) is not list or not v:
++                    raise ValueError
++                if any(type(x) is not str for x in v):
++                    raise ValueError
++            else:
++                raise ValueError
++            db[k] = [v, exp]
++        dbs.append(db)
++    return clock, dbs
++
++
++def _arity(spec):
++    if spec == "pairs":
++        return lambda n: n >= 4 and n % 2 == 0
++    if isinstance(spec, int):
++        return lambda n: n == spec
++    if isinstance(spec, tuple):
++        return lambda n: n in spec
++    lo = int(spec[:-1])
++    return lambda n: n >= lo
++
++
++# name -> (token-count rule, method name); "N+" means N or more tokens.
++COMMANDS = {
++    "SET": ((3, 5), "c_set"),
++    "GET": (2, "c_get"),
++    "TTL": (2, "c_ttl"),
++    "TICK": (2, "c_tick"),
++    "KEYS": (2, "c_keys"),
++    "SAVE": (2, "c_save"),
++    "LOAD": (2, "c_load"),
++    "DEL": ("2+", "c_del"),
++    "EXISTS": ("2+", "c_exists"),
++    "INCR": ((2, 3), "c_incr"),
++    "EXPIRE": (3, "c_expire"),
++    "EXPIREAT": (3, "c_expireat"),
++    "PERSIST": (2, "c_persist"),
++    "EXPIRETIME": (2, "c_expiretime"),
++    "GETDEL": (2, "c_getdel"),
++    "GETEX": ((2, 3, 4), "c_getex"),
++    "HSET": ("pairs", "c_hset"),
++    "HGET": (3, "c_hget"),
++    "HDEL": ("3+", "c_hdel"),
++    "HLEN": (2, "c_hlen"),
++    "HGETALL": (2, "c_hgetall"),
++    "HINCR": (4, "c_hincr"),
++    "LPUSH": ("3+", "c_lpush"),
++    "RPUSH": ("3+", "c_rpush"),
++    "LPOP": ((2, 3), "c_lpop"),
++    "RPOP": ((2, 3), "c_rpop"),
++    "LLEN": (2, "c_llen"),
++    "LINDEX": (3, "c_lindex"),
++    "LRANGE": (4, "c_lrange"),
++    "LSET": (4, "c_lset"),
++    "SELECT": (2, "c_select"),
++    "MOVE": (3, "c_move"),
++    "SWAPDB": (3, "c_swapdb"),
++    "DBSIZE": (1, "c_dbsize"),
++    "FLUSHDB": (1, "c_flushdb"),
++    "FLUSHALL": (1, "c_flushall"),
++    "KEYSPACE": (1, "c_keyspace"),
++    "TYPE": (2, "c_type"),
++    "RENAME": (3, "c_rename"),
++    "RENAMENX": (3, "c_renamenx"),
++    "COPY": ((3, 4, 5, 6), "c_copy"),
++    "LTRIM": (4, "c_ltrim"),
++    "LREM": (4, "c_lrem"),
++    "LINSERT": (5, "c_linsert"),
++    "BEGIN": (1, "c_begin"),
++    "COMMIT": (1, "c_commit"),
++    "ROLLBACK": (1, "c_rollback"),
++}
++
++
++def run(text, out):
++    store = Store()
++    table = {
++        name: (_arity(spec), getattr(store, meth))
++        for name, (spec, meth) in COMMANDS.items()
++    }
++    for line in text.split("\n"):
++        try:
++            tokens = tokenize(line)
++            if not tokens:
++                continue
++            cmd = table.get(fold(tokens[0]))
++            if cmd is None:
++                raise Err("unknown command")
++            if not cmd[0](len(tokens)):
++                raise Err("wrong number of arguments")
++            out.append(cmd[1](tokens[1:]))
++        except Err as e:
++            out.append("ERR " + str(e))
++
+ 
+ def main() -> None:
+-    sys.exit("not implemented yet")
++    if len(sys.argv) > 1:
++        sys.stderr.write("error: usage: python3 main.py (no arguments; commands on stdin)\n")
++        sys.exit(2)
++    text = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
++    out = []
++    try:
++        run(text, out)
++    finally:
++        if out:
++            out.append("")
++            sys.stdout.buffer.write("\n".join(out).encode("utf-8", "surrogateescape"))
++            sys.stdout.buffer.flush()
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/run_examples.py b/run_examples.py
+new file mode 100644
+index 0000000..52cbb53
+--- /dev/null
++++ b/run_examples.py
+@@ -0,0 +1,61 @@
++"""Run every case in examples/ against main.py: python3 run_examples.py"""
++
++import glob
++import json
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.abspath(__file__))
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run_case(path):
++    case = json.load(open(path, encoding="utf-8"))
++    steps = case.get("steps") or [case]
++    problems = []
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, content in (case.get("files") or {}).items():
++            full = os.path.join(tmp, name)
++            os.makedirs(os.path.dirname(full), exist_ok=True)
++            with open(full, "w", encoding="utf-8") as f:
++                f.write(content)
++        for i, step in enumerate(steps):
++            p = subprocess.run(
++                [sys.executable, MAIN] + step.get("args", []),
++                input=step.get("stdin", "").encode("utf-8"),
++                capture_output=True,
++                cwd=tmp,
++            )
++            out = p.stdout.decode("utf-8")
++            err = p.stderr.decode("utf-8")
++            if out != step["stdout"]:
++                problems.append("step %d stdout:\n want %r\n  got %r" % (i, step["stdout"], out))
++            if p.returncode != step["exit"]:
++                problems.append("step %d exit: want %r got %r" % (i, step["exit"], p.returncode))
++            prefix = step.get("stderr_prefix")
++            if prefix is None:
++                if err:
++                    problems.append("step %d unexpected stderr: %r" % (i, err))
++            elif not err.startswith(prefix):
++                problems.append("step %d stderr: want prefix %r got %r" % (i, prefix, err))
++    return problems
++
++
++def main():
++    failed = 0
++    paths = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
++    for path in paths:
++        problems = run_case(path)
++        if problems:
++            failed += 1
++            print("FAIL", os.path.basename(path))
++            for p in problems:
++                print("  " + p)
++    print("%d/%d passed" % (len(paths) - failed, len(paths)))
++    sys.exit(1 if failed else 0)
++
++
++if __name__ == "__main__":
++    main()

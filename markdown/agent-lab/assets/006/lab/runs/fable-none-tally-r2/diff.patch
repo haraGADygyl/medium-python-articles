@@ -1,0 +1,1706 @@
+diff --git a/main.py b/main.py
+index fb3d081..ac19dfe 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,862 @@
++"""tally: validate a plain-text double-entry journal and report balances.
++
++See README.md for the full contract.  The program has three parts:
++
++* the command line (``parse_args``),
++* reading and settling the journal (``Journal``), which is the validation,
++* the reports (``cmd_*``).
++"""
++
++import os
++import re
+ import sys
+ 
++MAX_AMOUNT = 2**63 - 1
++PRICE_DECIMALS = 6
++
++USAGE = """usage: tally check FILE
++       tally balance FILE [--depth N] [--where FILTER]... [--begin DATE] [--end DATE] [ACCOUNT]
++       tally register FILE ACCOUNT [--where FILTER]... [--begin DATE] [--end DATE] [--period P]
++       tally meta FILE KEY [--where FILTER]... [ACCOUNT]
++       tally files FILE
++       tally lots FILE [--end DATE] [ACCOUNT]
++       tally gains FILE [--begin DATE] [--end DATE] [ACCOUNT]"""
++
++DATE_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
++CODE_RE = re.compile(r"[A-Z]{3}")
++ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*")
++KEY_RE = re.compile(r"[a-z][a-z0-9-]*")
++NUMBER_RE = re.compile(
++    r"(-?)(0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.([0-9]+))?"
++)
++FILTER_RE = re.compile(r"([a-z][a-z0-9-]*)(?:(=|!=)(.+))?", re.DOTALL)
++TWO_SPACES_RE = re.compile(r" {2,}")
++
++
++# --------------------------------------------------------------------------
++# Errors
++# --------------------------------------------------------------------------
++
++
++class UsageError(Exception):
++    pass
++
++
++class JournalError(Exception):
++    """A validation error at a line of the journal (exit 1)."""
++
++    def __init__(self, path, line, message):
++        super().__init__(message)
++        self.path = path  # None for FILE itself, else the display path
++        self.line = line
++        self.message = message
++
++    def render(self):
++        if self.path is None:
++            return f"error: line {self.line}: {self.message}"
++        return f"error: {self.path}: line {self.line}: {self.message}"
++
++
++class LineError(Exception):
++    """An error about the line being read; the reader adds file and line."""
++
++
++# --------------------------------------------------------------------------
++# Small helpers: dates, numbers, formatting
++# --------------------------------------------------------------------------
++
++
++def parse_date(text):
++    """Return (year, month, day) for a real calendar date, else None."""
++    m = DATE_RE.fullmatch(text)
++    if not m:
++        return None
++    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
++    if year < 1 or not 1 <= month <= 12 or day < 1:
++        return None
++    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
++    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
++    if day > days[month - 1]:
++        return None
++    return (year, month, day)
++
++
++def in_range(value):
++    return -MAX_AMOUNT <= value <= MAX_AMOUNT
++
++
++def parse_number(text, decimals, what, signed=True):
++    """Parse a NUMBER (or PRICE when not signed) into units of 10**-decimals."""
++    m = NUMBER_RE.fullmatch(text)
++    if not m or (m.group(1) and not signed):
++        raise LineError(f"invalid {what} '{text}'")
++    frac = m.group(3) or ""
++    if len(frac) > decimals:
++        raise LineError(f"too many decimals in {what} '{text}'")
++    value = int(m.group(2).replace(",", "") + frac.ljust(decimals, "0"))
++    if m.group(1):
++        value = -value
++    if not in_range(value):
++        raise LineError(f"amount too large: {what} '{text}'")
++    return value
++
++
++def times_price(amount, amount_decimals, price, target_decimals):
++    """amount (minor units) x price (millionths), rounded half to even to
++    minor units of the target currency."""
++    num = amount * price * 10**target_decimals
++    den = 10 ** (amount_decimals + PRICE_DECIMALS)
++    quotient, remainder = divmod(num, den)
++    twice = 2 * remainder
++    if twice > den or (twice == den and quotient % 2 == 1):
++        quotient += 1
++    return quotient
++
++
++def group_digits(digits):
++    return f"{int(digits):,}"
++
++
++def fmt_number(value, decimals):
++    sign = "-" if value < 0 else ""
++    digits = str(abs(value)).rjust(decimals + 1, "0")
++    if decimals == 0:
++        return sign + group_digits(digits)
++    return f"{sign}{group_digits(digits[:-decimals])}.{digits[-decimals:]}"
++
++
++def fmt_cost(value, min_decimals):
++    """A lot's COST (millionths): as many decimals as needed, at least
++    min_decimals and at most 6."""
++    digits = str(value).rjust(PRICE_DECIMALS + 1, "0")
++    whole, frac = digits[:-PRICE_DECIMALS], digits[-PRICE_DECIMALS:]
++    while len(frac) > min_decimals and frac.endswith("0"):
++        frac = frac[:-1]
++    if not frac:
++        return group_digits(whole)
++    return f"{group_digits(whole)}.{frac}"
++
++
++def account_matches(account, pattern):
++    return account == pattern or account.startswith(pattern + ":")
++
++
++# --------------------------------------------------------------------------
++# Journal model
++# --------------------------------------------------------------------------
++
++
++class Posting:
++    __slots__ = (
++        "line",
++        "account",
++        "amount",  # minor units of ``code``; None until inferred / assigned
++        "code",
++        "weight",  # what the transaction balances with
++        "weight_code",
++        "missing",  # the posting that omits its amount
++        "assigned",  # ``= BALANCE CODE3`` with no amount
++        "balance",  # asserted or assigned BALANCE, or None
++        "balance_code",
++        "lot_cost",  # COST in millionths for a lot posting, else None
++        "lot_code",
++        "has_price",
++        "proceeds",  # for a lot sale with a price
++        "meta",
++    )
++
++    def __init__(self, line, account):
++        self.line = line
++        self.account = account
++        self.amount = None
++        self.code = None
++        self.weight = None
++        self.weight_code = None
++        self.missing = False
++        self.assigned = False
++        self.balance = None
++        self.balance_code = None
++        self.lot_cost = None
++        self.lot_code = None
++        self.has_price = False
++        self.proceeds = None
++        self.meta = {}
++
++
++class Transaction:
++    __slots__ = ("path", "line", "date", "date_text", "description", "meta", "postings")
++
++    def __init__(self, path, line, date, date_text, description):
++        self.path = path
++        self.line = line
++        self.date = date
++        self.date_text = date_text
++        self.description = description
++        self.meta = {}
++        self.postings = []
++
++
++class Journal:
++    def __init__(self):
++        self.declared = {}  # currency code -> decimals
++        self.used = set()  # currency codes used in a posting so far
++        self.transactions = []  # reading order, then date order after settle
++        self.file_counts = {}  # display path -> transactions read (ordered)
++        self.shown_as = {}  # real path -> display path it was first read under
++        self.reading = []  # real paths of the files being read
++        self.root_dir = "."
++
++    def decimals(self, code):
++        return self.declared.get(code, 2)
++
++    # ---------------------------------------------------------------- reading
++
++    def load(self, filename):
++        """Read FILE and everything it includes.  OSError if FILE is unreadable."""
++        with open(filename, "rb") as handle:
++            data = handle.read()
++        self.root_dir = os.path.dirname(filename) or "."
++        real = os.path.realpath(filename)
++        display = os.path.basename(filename)
++        self.shown_as[real] = display
++        self.file_counts[display] = 0
++        self._read(data, filename, real, is_root=True)
++
++    @staticmethod
++    def _split_lines(data):
++        text = data.decode("utf-8", "surrogateescape")
++        lines = text.split("\n")
++        last = lines.pop()
++        # Only a CR directly before an LF is dropped.
++        lines = [line[:-1] if line.endswith("\r") else line for line in lines]
++        if last:
++            lines.append(last)
++        return lines
++
++    def _read(self, data, os_path, real, is_root=False):
++        display = self.shown_as[real]
++        err_path = None if is_root else display
++        self.reading.append(real)
++        txn = None
++        last_posting = None
++
++        for number, line in enumerate(self._split_lines(data), 1):
++            stripped = line.strip(" ")
++            if not stripped or stripped[0] in "#;":
++                continue
++            try:
++                if line[0] == " ":
++                    if not line.startswith("  "):
++                        raise LineError("an indented line needs at least two spaces")
++                    if txn is None:
++                        raise LineError("posting or metadata outside a transaction")
++                    first_word = stripped.split(" ", 1)[0]
++                    if first_word.endswith(":"):
++                        key, value = self._parse_metadata(stripped, first_word)
++                        target = txn.meta if last_posting is None else last_posting.meta
++                        if key in target:
++                            raise LineError(f"duplicate metadata key '{key}'")
++                        target[key] = value
++                    else:
++                        last_posting = self._parse_posting(stripped, number)
++                        txn.postings.append(last_posting)
++                    continue
++
++                # Any other line ends the open transaction, which is checked
++                # before the line itself.
++                if txn is not None:
++                    self._check_transaction(txn)
++                    txn = None
++                    last_posting = None
++
++                if line == "currency" or line.startswith("currency "):
++                    self._currency_directive(line)
++                elif line == "include" or line.startswith("include "):
++                    self._include_directive(line, os_path)
++                else:
++                    txn = self._parse_header(line, number, err_path)
++                    self.transactions.append(txn)
++                    self.file_counts[display] += 1
++            except LineError as exc:
++                raise JournalError(err_path, number, str(exc)) from None
++
++        if txn is not None:
++            self._check_transaction(txn)
++        self.reading.pop()
++
++    def _parse_header(self, line, number, err_path):
++        date_text, rest = line[:10], line[10:]
++        date = parse_date(date_text)
++        if date is None:
++            raise LineError("invalid date")
++        if not rest.startswith(" "):
++            raise LineError("a date must be followed by a space and a description")
++        description = rest.strip(" ")
++        if not description:
++            raise LineError("missing description")
++        return Transaction(err_path, number, date, date_text, description)
++
++    def _currency_directive(self, line):
++        words = [word for word in line.split(" ") if word]
++        if len(words) != 3:
++            raise LineError("expected: currency CODE DECIMALS")
++        _, code, decimals = words
++        if not CODE_RE.fullmatch(code):
++            raise LineError(f"invalid currency code '{code}'")
++        if len(decimals) != 1 or decimals not in "0123456":
++            raise LineError(f"invalid number of decimals '{decimals}'")
++        if code in self.declared:
++            raise LineError(f"currency {code} is already declared")
++        if code in self.used:
++            raise LineError(f"currency {code} is declared after its first use")
++        self.declared[code] = int(decimals)
++
++    def _include_directive(self, line, os_path):
++        path = line[len("include"):].strip(" ")
++        if not path:
++            raise LineError("include needs a path")
++
++        target = os.path.join(os.path.dirname(os_path), path)
++        # Shown relative to the directory of FILE; abspath() drops the ``.``
++        # segments and the NAME/.. pairs without looking at the disk.
++        shown = os.path.relpath(os.path.abspath(target), os.path.abspath(self.root_dir))
++        shown = shown.replace(os.sep, "/")
++
++        # The path as written first; then with its NAME/.. pairs removed, so
++        # that ``sub/../x`` names ``x`` even when ``sub`` does not exist.
++        data = None
++        for candidate in dict.fromkeys((target, os.path.normpath(target))):
++            try:
++                with open(candidate, "rb") as handle:
++                    data = handle.read()
++            except (OSError, ValueError):
++                continue
++            target = candidate
++            break
++        if data is None:
++            raise LineError(f"cannot read included file '{path}'")
++
++        real = os.path.realpath(target)
++        if real in self.reading:
++            raise LineError(f"include cycle: '{path}' is being read")
++        if real not in self.shown_as:
++            self.shown_as[real] = shown
++            self.file_counts.setdefault(shown, 0)
++        self._read(data, target, real)
++
++    @staticmethod
++    def _parse_metadata(stripped, first_word):
++        key = first_word[:-1]
++        if not KEY_RE.fullmatch(key):
++            raise LineError(f"invalid metadata key '{key}'")
++        value = stripped[len(first_word):].strip(" ")
++        if not value:
++            raise LineError(f"metadata '{key}' has no value")
++        return key, value
++
++    def _currency(self, code):
++        if not CODE_RE.fullmatch(code):
++            raise LineError(f"invalid currency code '{code}'")
++        self.used.add(code)
++        return code
++
++    def _parse_posting(self, stripped, number):
++        gap = TWO_SPACES_RE.search(stripped)
++        if gap:
++            account, rest = stripped[: gap.start()], stripped[gap.end():]
++        else:
++            account, rest = stripped, ""
++        if not ACCOUNT_RE.fullmatch(account):
++            raise LineError(f"invalid account name '{account}'")
++        posting = Posting(number, account)
++        words = [word for word in rest.split(" ") if word]
++
++        if not words:
++            posting.missing = True
++            return posting
++
++        if words[0] == "=":
++            if len(words) != 3:
++                raise LineError("expected: = BALANCE CODE")
++            self._parse_balance(posting, words[1], words[2])
++            posting.assigned = True
++            return posting
++
++        if len(words) < 2:
++            raise LineError("expected: NUMBER CODE")
++        code = self._currency(words[1])
++        decimals = self.decimals(code)
++        amount = parse_number(words[0], decimals, "amount")
++        posting.amount = amount
++        posting.code = code
++        posting.weight = amount
++        posting.weight_code = code
++        pos = 2
++
++        if pos < len(words) and words[pos].startswith("{"):
++            if pos + 1 >= len(words) or not words[pos + 1].endswith("}"):
++                raise LineError("expected: {COST CODE}")
++            lot_code = self._currency(words[pos + 1][:-1])
++            if lot_code == code:
++                raise LineError("a lot's cost must be in another currency")
++            cost = parse_number(words[pos][1:], PRICE_DECIMALS, "cost", signed=False)
++            posting.lot_cost = cost
++            posting.lot_code = lot_code
++            posting.weight = times_price(amount, decimals, cost, self.decimals(lot_code))
++            posting.weight_code = lot_code
++            if not in_range(posting.weight):
++                raise LineError("amount too large: cost")
++            pos += 2
++
++        if pos < len(words) and words[pos] == "@":
++            if pos + 2 >= len(words):
++                raise LineError("expected: @ PRICE CODE")
++            price_code = self._currency(words[pos + 2])
++            price = parse_number(words[pos + 1], PRICE_DECIMALS, "price", signed=False)
++            posting.has_price = True
++            if posting.lot_cost is None:
++                if price_code == code:
++                    raise LineError("a price must be in another currency")
++                posting.weight = times_price(
++                    amount, decimals, price, self.decimals(price_code)
++                )
++                posting.weight_code = price_code
++                if not in_range(posting.weight):
++                    raise LineError("amount too large: cost")
++            else:
++                if amount >= 0:
++                    raise LineError("a price is allowed only on a sale from a lot")
++                if price_code != posting.lot_code:
++                    raise LineError("a sale's price must be in the lot's currency")
++                posting.proceeds = times_price(
++                    -amount, decimals, price, self.decimals(price_code)
++                )
++                if not in_range(posting.proceeds):
++                    raise LineError("amount too large: proceeds")
++            pos += 3
++
++        if pos < len(words) and words[pos] == "=":
++            if pos + 2 >= len(words):
++                raise LineError("expected: = BALANCE CODE")
++            self._parse_balance(posting, words[pos + 1], words[pos + 2])
++            pos += 3
++
++        if pos != len(words):
++            raise LineError(f"unexpected '{words[pos]}' in posting")
++        return posting
++
++    def _parse_balance(self, posting, number, code):
++        code = self._currency(code)
++        posting.balance = parse_number(number, self.decimals(code), "balance")
++        posting.balance_code = code
++
++    @staticmethod
++    def _check_transaction(txn):
++        """The checks made when a transaction ends, all at the header's line."""
++
++        def fail(message):
++            raise JournalError(txn.path, txn.line, message)
++
++        if len(txn.postings) < 2:
++            fail("a transaction needs at least two postings")
++        missing = [p for p in txn.postings if p.missing]
++        if len(missing) > 1:
++            fail("more than one posting omits its amount")
++        if missing:
++            seen_missing = False
++            for posting in txn.postings:
++                if posting.missing:
++                    seen_missing = True
++                elif seen_missing and posting.assigned and posting.account == missing[0].account:
++                    fail("a missing amount comes before an assignment to the same account")
++
++    # --------------------------------------------------------------- settling
++
++    def settle(self):
++        """Second stage: balance and apply every transaction in date order."""
++        self.transactions.sort(key=lambda txn: txn.date)  # stable
++        own = {}  # (account, code) -> balance of exactly that account
++        rolled = {}  # (account or parent, code) -> balance with sub-accounts
++        whole = {}  # code -> balance of the whole journal
++        lots = {}  # (account, code, cost, lot code) -> quantity
++
++        for txn in self.transactions:
++
++            def fail(line, message, txn=txn):
++                raise JournalError(txn.path, line, message)
++
++            # 1. Assigned amounts, in posting order.
++            pending = {}
++            for posting in txn.postings:
++                if posting.assigned:
++                    key = (posting.account, posting.balance_code)
++                    amount = posting.balance - own.get(key, 0) - pending.get(key, 0)
++                    if not in_range(amount):
++                        fail(posting.line, "amount too large: assigned amount")
++                    posting.amount = posting.weight = amount
++                    posting.code = posting.weight_code = posting.balance_code
++                if not posting.missing:
++                    key = (posting.account, posting.code)
++                    pending[key] = pending.get(key, 0) + posting.amount
++
++            # 2. Running sums, the missing amount, the zero sums.
++            sums = {}
++            for posting in txn.postings:
++                if posting.missing:
++                    continue
++                total = sums.get(posting.weight_code, 0) + posting.weight
++                sums[posting.weight_code] = total
++                if not in_range(total):
++                    fail(txn.line, "amount too large: sum of the transaction")
++            for posting in txn.postings:
++                if posting.missing:
++                    if len(sums) != 1:
++                        fail(txn.line, "cannot infer the missing amount: several currencies")
++                    (code, total), = sums.items()
++                    posting.amount = posting.weight = -total
++                    posting.code = posting.weight_code = code
++                    sums[code] = 0
++            for code in sorted(sums):
++                if sums[code] != 0:
++                    fail(
++                        txn.line,
++                        "transaction does not balance: "
++                        f"{fmt_number(sums[code], self.decimals(code))} {code}",
++                    )
++
++            # 3. Apply the postings one by one.
++            for posting in txn.postings:
++                code, amount = posting.code, posting.amount
++                parts = posting.account.split(":")
++                for depth in range(1, len(parts) + 1):
++                    key = (":".join(parts[:depth]), code)
++                    rolled[key] = rolled.get(key, 0) + amount
++                    if not in_range(rolled[key]):
++                        fail(posting.line, f"amount too large: balance of {key[0]}")
++                key = (posting.account, code)
++                own[key] = own.get(key, 0) + amount
++                whole[code] = whole.get(code, 0) + amount
++                if not in_range(whole[code]):
++                    fail(posting.line, "amount too large: balance of the journal")
++
++                if posting.lot_cost is not None:
++                    key = (posting.account, code, posting.lot_cost, posting.lot_code)
++                    quantity = lots.get(key, 0) + amount
++                    if quantity < 0:
++                        fail(posting.line, "sale exceeds the lot's quantity")
++                    if not in_range(quantity):
++                        fail(posting.line, "amount too large: lot quantity")
++                    lots[key] = quantity
++
++                if posting.balance is not None and not posting.assigned:
++                    actual = own.get((posting.account, posting.balance_code), 0)
++                    if actual != posting.balance:
++                        decimals = self.decimals(posting.balance_code)
++                        fail(
++                            posting.line,
++                            f"balance assertion failed: {posting.account} has "
++                            f"{fmt_number(actual, decimals)} {posting.balance_code}, not "
++                            f"{fmt_number(posting.balance, decimals)} {posting.balance_code}",
++                        )
++
++    # ---------------------------------------------------------------- reports
++
++    def amount(self, value, code):
++        return f"{fmt_number(value, self.decimals(code))} {code}"
++
++    def amounts(self, totals):
++        return ", ".join(self.amount(totals[code], code) for code in sorted(totals))
++
++
++# --------------------------------------------------------------------------
++# Command line
++# --------------------------------------------------------------------------
++
++# command -> (min positionals, max positionals, allowed options)
++COMMANDS = {
++    "check": (0, 0, ()),
++    "balance": (0, 1, ("--depth", "--where", "--begin", "--end")),
++    "register": (1, 1, ("--where", "--begin", "--end", "--period")),
++    "meta": (1, 2, ("--where",)),
++    "files": (0, 0, ()),
++    "lots": (0, 1, ("--end",)),
++    "gains": (0, 1, ("--begin", "--end")),
++}
++
++
++class Options:
++    def __init__(self):
++        self.command = None
++        self.file = None
++        self.positionals = []
++        self.depth = None
++        self.filters = []  # (key, op, value); op is None, "=" or "!="
++        self.begin = None
++        self.end = None
++        self.period = None
++
++    def in_dates(self, txn):
++        if self.begin is not None and txn.date < self.begin:
++            return False
++        if self.end is not None and txn.date >= self.end:
++            return False
++        return True
++
++    def passes(self, txn, posting):
++        if not self.filters:
++            return True
++        meta = {**txn.meta, **posting.meta}
++        for key, op, value in self.filters:
++            if op is None:
++                if key not in meta:
++                    return False
++            elif op == "=":
++                if meta.get(key) != value:
++                    return False
++            elif meta.get(key) == value:
++                return False
++        return True
++
++
++def parse_args(argv):
++    if not argv:
++        raise UsageError("no command")
++    opts = Options()
++    opts.command = argv[0]
++    if opts.command not in COMMANDS:
++        raise UsageError(f"unknown command '{opts.command}'")
++    least, most, allowed = COMMANDS[opts.command]
++    if len(argv) < 2:
++        raise UsageError("missing FILE")
++    opts.file = argv[1]
++
++    seen = set()
++    pos = 2
++    while pos < len(argv):
++        arg = argv[pos]
++        pos += 1
++        if arg in allowed:
++            if pos >= len(argv):
++                raise UsageError(f"{arg} needs a value")
++            value = argv[pos]
++            pos += 1
++            if arg == "--where":
++                m = FILTER_RE.fullmatch(value)
++                if not m:
++                    raise UsageError(f"bad filter '{value}'")
++                opts.filters.append(m.groups())
++                continue
++            if arg in seen:
++                raise UsageError(f"{arg} given more than once")
++            seen.add(arg)
++            if arg == "--depth":
++                if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
++                    raise UsageError(f"bad depth '{value}'")
++                opts.depth = int(value)
++            elif arg == "--period":
++                if value not in ("month", "quarter", "year"):
++                    raise UsageError(f"bad period '{value}'")
++                opts.period = value
++            else:
++                date = parse_date(value)
++                if date is None:
++                    raise UsageError(f"bad date '{value}'")
++                if arg == "--begin":
++                    opts.begin = date
++                else:
++                    opts.end = date
++        elif arg.startswith("-"):
++            raise UsageError(f"unknown option '{arg}'")
++        else:
++            opts.positionals.append(arg)
++
++    if not least <= len(opts.positionals) <= most:
++        raise UsageError("wrong number of arguments")
++    if opts.command == "meta" and not KEY_RE.fullmatch(opts.positionals[0]):
++        raise UsageError(f"bad key '{opts.positionals[0]}'")
++    return opts
++
++
++# --------------------------------------------------------------------------
++# Reports
++# --------------------------------------------------------------------------
++
++
++def selected(journal, opts, account):
++    """The (transaction, posting) pairs a report counts, in date order."""
++    for txn in journal.transactions:
++        if not opts.in_dates(txn):
++            continue
++        for posting in txn.postings:
++            if account is not None and not account_matches(posting.account, account):
++                continue
++            if opts.passes(txn, posting):
++                yield txn, posting
++
++
++def cmd_check(journal, opts):
++    count = len(journal.transactions)
++    return [f"ok: {count} transaction{'' if count == 1 else 's'}"]
++
++
++def cmd_files(journal, opts):
++    return [f"{path}  {count}" for path, count in journal.file_counts.items()]
++
++
++def cmd_balance(journal, opts):
++    account = opts.positionals[0] if opts.positionals else None
++    balances = {}
++    for _, posting in selected(journal, opts, account):
++        name = posting.account
++        if opts.depth is not None:
++            name = ":".join(name.split(":")[: opts.depth])
++        key = (name, posting.code)
++        balances[key] = balances.get(key, 0) + posting.amount
++    out = []
++    totals = {}
++    for (name, code), value in sorted(balances.items()):
++        if value != 0:
++            out.append(f"{name}  {journal.amount(value, code)}")
++            totals[code] = totals.get(code, 0) + value
++    for code in sorted(totals):
++        out.append(f"TOTAL  {journal.amount(totals[code], code)}")
++    return out
++
++
++def period_of(date, period):
++    year, month, _ = date
++    if period == "month":
++        return f"{year:04d}-{month:02d}"
++    if period == "quarter":
++        return f"{year:04d}-Q{(month - 1) // 3 + 1}"
++    return f"{year:04d}"
++
++
++def cmd_register(journal, opts):
++    out = []
++    running = {}
++    current = None  # label of the open period
++    change = {}
++
++    def close_period():
++        if current is not None:
++            out.append(f"{current} | {journal.amounts(change)} | {journal.amounts(running)}")
++
++    for txn, posting in selected(journal, opts, opts.positionals[0]):
++        if opts.period is not None:
++            label = period_of(txn.date, opts.period)
++            if label != current:
++                close_period()
++                current = label
++                change = {}
++            change[posting.code] = change.get(posting.code, 0) + posting.amount
++        running[posting.code] = running.get(posting.code, 0) + posting.amount
++        if opts.period is None:
++            out.append(
++                f"{txn.date_text} {txn.description} | {posting.account} | "
++                f"{journal.amount(posting.amount, posting.code)} | {journal.amounts(running)}"
++            )
++    close_period()
++    return out
++
++
++def cmd_meta(journal, opts):
++    key = opts.positionals[0]
++    account = opts.positionals[1] if len(opts.positionals) > 1 else None
++    counts = {}
++    for txn, posting in selected(journal, opts, account):
++        value = posting.meta.get(key, txn.meta.get(key))
++        if value is not None:
++            counts[value] = counts.get(value, 0) + 1
++    return [f"{value}  {counts[value]}" for value in sorted(counts)]
++
++
++def cmd_lots(journal, opts):
++    account = opts.positionals[0] if opts.positionals else None
++    lots = {}
++    for _, posting in selected(journal, opts, account):
++        if posting.lot_cost is not None:
++            key = (posting.account, posting.code, posting.lot_code, posting.lot_cost)
++            lots[key] = lots.get(key, 0) + posting.amount
++    out = []
++    for (name, code, lot_code, cost), quantity in sorted(lots.items()):
++        if quantity != 0:
++            shown = fmt_cost(cost, journal.decimals(lot_code))
++            out.append(f"{name}  {journal.amount(quantity, code)} {{{shown} {lot_code}}}")
++    return out
++
++
++def cmd_gains(journal, opts):
++    account = opts.positionals[0] if opts.positionals else None
++    out = []
++    for txn, posting in selected(journal, opts, account):
++        if posting.proceeds is None:
++            continue
++        basis = -posting.weight
++        code = posting.lot_code
++        out.append(
++            f"{txn.date_text} {txn.description} | {posting.account} | "
++            f"{journal.amount(posting.amount, posting.code)} | "
++            f"basis {journal.amount(basis, code)} | "
++            f"proceeds {journal.amount(posting.proceeds, code)} | "
++            f"gain {journal.amount(posting.proceeds - basis, code)}"
++        )
++    return out
++
++
++REPORTS = {
++    "check": cmd_check,
++    "balance": cmd_balance,
++    "register": cmd_register,
++    "meta": cmd_meta,
++    "files": cmd_files,
++    "lots": cmd_lots,
++    "gains": cmd_gains,
++}
++
++
++# --------------------------------------------------------------------------
++# Entry point
++# --------------------------------------------------------------------------
++
++
++def emit(stream, text):
++    data = text.encode("utf-8", "surrogateescape")
++    try:
++        stream.buffer.write(data)
++        stream.flush()
++    except BrokenPipeError:
++        pass
++
++
++def run(argv):
++    try:
++        opts = parse_args(argv)
++    except UsageError as exc:
++        emit(sys.stderr, f"{USAGE}\ntally: {exc}\n")
++        return 2
++
++    journal = Journal()
++    try:
++        journal.load(opts.file)
++        journal.settle()
++    except JournalError as exc:
++        emit(sys.stderr, exc.render() + "\n")
++        return 1
++    except (OSError, ValueError) as exc:
++        reason = getattr(exc, "strerror", None) or str(exc)
++        emit(sys.stderr, f"error: cannot read {opts.file}: {reason}\n")
++        return 2
++
++    lines = REPORTS[opts.command](journal, opts)
++    emit(sys.stdout, "".join(line + "\n" for line in lines))
++    return 0
++
+ 
+ def main() -> None:
+-    sys.exit("not implemented yet")
++    sys.setrecursionlimit(20000)  # deeply nested includes
++    sys.set_int_max_str_digits(0)  # an absurdly long number is an error, not a crash
++    sys.exit(run(sys.argv[1:]))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/adhoc.py b/tests/adhoc.py
+new file mode 100644
+index 0000000..d9c108c
+--- /dev/null
++++ b/tests/adhoc.py
+@@ -0,0 +1,71 @@
++"""Robustness checks that do not fit the JSON-like case table.
++
++Usage: python3 tests/adhoc.py
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run(args, cwd, env=None):
++    proc = subprocess.run([sys.executable, MAIN, *args], cwd=cwd, capture_output=True, env=env)
++    return proc.stdout, proc.stderr, proc.returncode
++
++
++def main():
++    failures = []
++
++    def expect(name, got, want):
++        if got != want:
++            failures.append(f"{name}: expected {want!r}, got {got!r}")
++
++    with tempfile.TemporaryDirectory() as tmp:
++        def write(name, data):
++            with open(os.path.join(tmp, name), "wb") as handle:
++                handle.write(data if isinstance(data, bytes) else data.encode("utf-8"))
++
++        big = "9" * 6000
++        write("big.txt", f"2026-01-01 A\n  a  {big} EUR\n  b\n")
++        write("ok.txt", "2026-01-01 Café ☕\n  a  1 EUR\n  b\n")
++        write("bytes.txt", b"2026-01-01 A \xff\xfe\n  a  1 EUR\n  b\n")
++
++        out, errs, code = run(["check", "big.txt"], tmp)
++        expect("huge number", (out, code, errs.startswith(b"error: line 2: ")), (b"", 1, True))
++
++        out, errs, code = run(["balance", "ok.txt", "--depth", big], tmp)
++        expect("huge depth", (out, code), (b"a  1.00 EUR\nb  -1.00 EUR\nTOTAL  0.00 EUR\n", 0))
++
++        env = dict(os.environ, LANG="C", LC_ALL="C", PYTHONIOENCODING="ascii")
++        out, errs, code = run(["register", "ok.txt", "a"], tmp, env)
++        expect("utf-8 whatever the locale", (out, code),
++               ("2026-01-01 Café ☕ | a | 1.00 EUR | 1.00 EUR\n".encode("utf-8"), 0))
++
++        out, errs, code = run(["register", "bytes.txt", "a"], tmp)
++        expect("undecodable bytes pass through", (out, code),
++               (b"2026-01-01 A \xff\xfe | a | 1.00 EUR | 1.00 EUR\n", 0))
++
++        out, errs, code = run(["check", "nö.txt"], tmp, env)
++        expect("missing non-ascii file",
++               (out, code, errs.startswith("error: cannot read ".encode())), (b"", 2, True))
++
++        out, errs, code = run([], tmp)
++        expect("no arguments", (out, code, errs.startswith(b"usage:")), (b"", 2, True))
++
++        for args in (["check", "big.txt"], ["nope"], ["check", "missing.txt"]):
++            _, errs, _ = run(args, tmp)
++            if b"Traceback" in errs:
++                failures.append(f"traceback for {args}")
++
++    for failure in failures:
++        print("FAIL", failure)
++    print("adhoc:", "ok" if not failures else f"{len(failures)} failed")
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/harness.py b/tests/harness.py
+new file mode 100644
+index 0000000..21c6e47
+--- /dev/null
++++ b/tests/harness.py
+@@ -0,0 +1,46 @@
++"""Run tally cases: each case is a dict like the JSON files in examples/."""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run_case(case):
++    """Return (stdout, stderr, exit code) for one case, run in a fresh directory."""
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, content in case.get("files", {}).items():
++            path = os.path.join(tmp, name)
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            data = content if isinstance(content, bytes) else content.encode("utf-8")
++            with open(path, "wb") as handle:
++                handle.write(data)
++        stdin = case.get("stdin")
++        proc = subprocess.run(
++            [sys.executable, MAIN, *case["args"]],
++            cwd=tmp,
++            input=(stdin or "").encode("utf-8"),
++            capture_output=True,
++        )
++    return proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8"), proc.returncode
++
++
++def check_case(case):
++    """Return a list of mismatch descriptions (empty when the case passes)."""
++    stdout, stderr, code = run_case(case)
++    problems = []
++    if stdout != case["stdout"]:
++        problems.append(f"stdout: expected {case['stdout']!r}, got {stdout!r}")
++    if code != case["exit"]:
++        problems.append(f"exit: expected {case['exit']}, got {code}")
++    prefix = case.get("stderr_prefix")
++    if prefix is not None and not stderr.startswith(prefix):
++        problems.append(f"stderr: expected prefix {prefix!r}, got {stderr!r}")
++    if prefix is None and code == 0 and stderr:
++        problems.append(f"stderr: expected nothing, got {stderr!r}")
++    if "Traceback" in stderr:
++        problems.append(f"traceback: {stderr}")
++    return problems
+diff --git a/tests/run_examples.py b/tests/run_examples.py
+new file mode 100644
+index 0000000..297b0c3
+--- /dev/null
++++ b/tests/run_examples.py
+@@ -0,0 +1,29 @@
++"""Run every case in examples/ against main.py.  Usage: python3 tests/run_examples.py"""
++
++import glob
++import json
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from harness import ROOT, check_case  # noqa: E402
++
++
++def main():
++    failed = 0
++    paths = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
++    for path in paths:
++        with open(path, encoding="utf-8") as handle:
++            case = json.load(handle)
++        problems = check_case(case)
++        if problems:
++            failed += 1
++            print(f"FAIL {case['name']}")
++            for problem in problems:
++                print(f"     {problem}")
++    print(f"{len(paths) - failed}/{len(paths)} examples pass")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+new file mode 100644
+index 0000000..24e8395
+--- /dev/null
++++ b/tests/test_rules.py
+@@ -0,0 +1,668 @@
++"""Cases derived by hand from README.md.  Usage: python3 tests/test_rules.py [NAME...]"""
++
++import os
++import sys
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from harness import check_case  # noqa: E402
++
++CASES = []
++J = "j.txt"
++MAXS = "92,233,720,368,547,758.07"
++
++
++def ok(name, args, files, stdout):
++    if isinstance(files, str):
++        files = {J: files}
++    CASES.append(
++        {"name": name, "args": args, "files": files, "stdout": stdout, "exit": 0,
++         "stderr_prefix": None}
++    )
++
++
++def err(name, args, files, prefix, code=1):
++    if isinstance(files, str):
++        files = {J: files}
++    CASES.append(
++        {"name": name, "args": args, "files": files, "stdout": "", "exit": code,
++         "stderr_prefix": prefix}
++    )
++
++
++def line(n):
++    return f"error: line {n}: "
++
++
++SIMPLE = "2026-01-01 A\n  a  1.00 EUR\n  b\n"
++
++# ---------------------------------------------------------------- text
++ok("crlf", ["register", J, "b"], "2026-01-01 A\r\n  a  1.00 EUR\r\n  b\r\n",
++   "2026-01-01 A | b | -1.00 EUR | -1.00 EUR\n")
++ok("no-final-newline", ["check", J], "2026-01-01 A\n  a  1.00 EUR\n  b", "ok: 1 transaction\n")
++err("final-cr-without-lf", ["check", J], "2026-01-01 A\n  a  1.00 EUR\n  b\r", line(3))
++ok("lone-cr-kept", ["register", J, "a"], "2026-01-01 A\rB\n  a  1 EUR\n  b\n",
++   "2026-01-01 A\rB | a | 1.00 EUR | 1.00 EUR\n")
++ok("other-separators-do-not-end-lines", ["register", J, "a"],
++   "2026-01-01 A\u2028B\x0cC\x85D\n  a  1 EUR\n  b\n",
++   "2026-01-01 A\u2028B\x0cC\x85D | a | 1.00 EUR | 1.00 EUR\n")
++err("tab-line-is-a-header", ["check", J], SIMPLE + "\t\n", line(4))
++err("tab-is-not-a-separator", ["check", J], "2026-01-01 A\n  a\t1 EUR\n  b\n", line(2))
++ok("empty-file", ["check", J], "", "ok: 0 transactions\n")
++ok("empty-file-balance", ["balance", J], "", "")
++ok("comments-and-blanks", ["check", J],
++   "# c\n; c\n2026-01-01 A\n  ; inner\n  a  1 EUR\n\n# col0\n   \n  b\n \n",
++   "ok: 1 transaction\n")
++err("one-space-posting", ["check", J], "2026-01-01 A\n a  1 EUR\n  b\n", line(2))
++err("orphan-posting", ["check", J], "  a  1 EUR\n", line(1))
++err("posting-after-directive", ["check", J], SIMPLE + "currency JPY 0\n  c  1 EUR\n", line(5))
++err("no-trailing-comments", ["check", J], "2026-01-01 A\n  a  1 EUR ; note\n  b\n", line(2))
++ok("description-spaces", ["register", J, "a"], "2026-01-01    A   B  \n  a  1 EUR\n  b\n",
++   "2026-01-01 A   B | a | 1.00 EUR | 1.00 EUR\n")
++
++# ---------------------------------------------------------------- currencies
++err("currency-twice", ["check", J], "currency JPY 0\ncurrency JPY 0\n", line(2))
++err("currency-twice-default", ["check", J], "currency EUR 2\ncurrency EUR 2\n", line(2))
++err("currency-after-use", ["check", J], SIMPLE + "currency EUR 2\n", line(4))
++err("currency-after-price-use", ["check", J],
++    "2026-01-01 A\n  a  1.00 EUR @ 2 USD\n  b\ncurrency USD 2\n", line(4))
++err("currency-after-balance-use", ["check", J],
++    "2026-01-01 A\n  a  1.00 EUR = 0 USD\n  b\ncurrency USD 2\n", line(4))
++err("currency-7", ["check", J], "currency EUR 7\n", line(1))
++err("currency-two-digits", ["check", J], "currency EUR 02\n", line(1))
++err("currency-lowercase", ["check", J], "currency eur 2\n", line(1))
++err("currency-four-letters", ["check", J], "currency EURO 2\n", line(1))
++err("currency-missing-word", ["check", J], "currency EUR\n", line(1))
++err("currency-alone", ["check", J], "currency\n", line(1))
++err("currency-extra-word", ["check", J], "currency EUR 2 x\n", line(1))
++err("currencyx-is-a-header", ["check", J], "\ncurrencyX JPY 0\n", line(2))
++ok("currency-spaces", ["check", J], "currency   JPY    0   \n", "ok: 0 transactions\n")
++err("transaction-checked-before-directive", ["check", J],
++    "2026-01-01 X\n  a  1 JPY\ncurrency JPY 0\n", line(1))
++ok("six-decimals", ["balance", J], "currency BTC 6\n2026-01-01 A\n  a  0.000001 BTC\n  b\n",
++   "a  0.000001 BTC\nb  -0.000001 BTC\nTOTAL  0.000000 BTC\n")
++err("too-many-decimals-declared", ["check", J],
++    "currency BHD 3\n2026-01-01 A\n  a  0.0001 BHD\n  b\n", line(3))
++
++# ---------------------------------------------------------------- headers
++for bad in ("2026-02-29", "1900-02-29", "0000-01-01", "2026-13-01", "2026-00-10",
++            "2026-04-31", "2026-01-00", "2026-1-01", "26-01-01", "2026/01/01"):
++    err(f"bad-date-{bad}", ["check", J], f"{bad} X\n  a  1 EUR\n  b\n", line(1))
++for good in ("2024-02-29", "2000-02-29", "0001-01-01", "9999-12-31"):
++    ok(f"good-date-{good}", ["check", J], f"{good} X\n  a  1 EUR\n  b\n", "ok: 1 transaction\n")
++err("header-no-description", ["check", J], "2026-01-01\n  a  1 EUR\n  b\n", line(1))
++err("header-blank-description", ["check", J], "2026-01-01   \n  a  1 EUR\n  b\n", line(1))
++err("header-tab", ["check", J], "2026-01-01\tX\n  a  1 EUR\n  b\n", line(1))
++err("header-glued", ["check", J], "2026-01-01X\n  a  1 EUR\n  b\n", line(1))
++err("previous-transaction-first", ["check", J], "2026-01-01 A\n  a  1 EUR\ngarbage\n", line(1))
++ok("year-one-register", ["register", J, "a", "--period", "year"],
++   "0001-01-01 X\n  a  1 EUR\n  b\n", "0001 | 1.00 EUR | 1.00 EUR\n")
++
++# ---------------------------------------------------------------- numbers
++for good, shown in (("1,250.00", "1,250.00"), ("12,345,678", "12,345,678.00"), ("-0", "0.00"),
++                    ("0.5", "0.50"), ("5.5", "5.50"), ("1234567", "1,234,567.00"),
++                    ("-0.00", "0.00"), ("-12.5", "-12.50"), ("999", "999.00"),
++                    ("1,000", "1,000.00")):
++    ok(f"number-{good}", ["register", J, "a"], f"2026-01-01 A\n  a  {good} EUR\n  b\n",
++       f"2026-01-01 A | a | {shown} EUR | {shown} EUR\n")
++for bad in ("12,50.00", "1,2345", "0,500", "01", ".5", "5.", "+5", "5.505", "1234,567",
++            "1,,000", "1e3", "--5", "1,000,", "٥", "5.-1"):
++    err(f"bad-number-{bad}", ["check", J], f"2026-01-01 A\n  a  {bad} EUR\n  b\n", line(2))
++err("zero-decimals-fraction", ["check", J],
++    "currency JPY 0\n2026-01-01 A\n  a  500.0 JPY\n  b\n", line(3))
++for bad in ("Assets", "a::b", ":a", "-a", "a:-b", "a_b", "a b", "a:b:", "A"):
++    err(f"bad-account-{bad}", ["check", J], f"2026-01-01 A\n  {bad}  1 EUR\n  b\n", line(2))
++ok("odd-accounts", ["balance", J], "2026-01-01 A\n  0a:b-c-:9  1 EUR\n  b\n",
++   "0a:b-c-:9  1.00 EUR\nb  -1.00 EUR\nTOTAL  0.00 EUR\n")
++err("single-space-amount", ["check", J], "2026-01-01 A\n  assets:cash 5.00 EUR\n  b\n", line(2))
++for bad in ("5.00", "5.00 eur", "5.00 EURO", "5.00 EUR x", "5.00 EUR @", "5.00 EUR @ 2",
++            "5.00 EUR @ 2 USD x", "5.00 EUR =", "5.00 EUR = 1", "= 5.00", "=", "= 5.00 EUR x",
++            "EUR 5.00", "5.00 EUR = 1 EUR @ 2 USD", "5.00 EUR @@ 2 USD", "5.00EUR"):
++    err(f"bad-shape-{bad}", ["check", J], f"2026-01-01 A\n  a  {bad}\n  b\n", line(2))
++ok("amount-words-many-spaces", ["register", J, "a"],
++   "2026-01-01 A\n  a     5   EUR   @   2   USD   =   5   EUR  \n  b\n",
++   "2026-01-01 A | a | 5.00 EUR | 5.00 EUR\n")
++
++# ---------------------------------------------------------------- prices
++for bad in ("-1 USD", "1.0000001 USD", "1 EUR", "01 USD", "1 usd"):
++    err(f"bad-price-{bad}", ["check", J], f"2026-01-01 A\n  a  1 EUR @ {bad}\n  b\n", line(2))
++
++
++def rounding(name, number, price, code2, expect):
++    ok(f"round-{name}", ["register", J, "b"],
++       f"currency XAA 0\ncurrency JPY 0\n2026-01-01 A\n  a  {number} XAA @ {price} {code2}\n  b\n",
++       f"2026-01-01 A | b | {expect} {code2} | {expect} {code2}\n")
++
++
++rounding("0.125", "1", "0.125", "EUR", "-0.12")
++rounding("0.375", "1", "0.375", "EUR", "-0.38")
++rounding("-0.125", "-1", "0.125", "EUR", "0.12")
++rounding("-0.375", "-1", "0.375", "EUR", "0.38")
++rounding("4.5", "1", "4.5", "JPY", "-4")
++rounding("5.5", "1", "5.5", "JPY", "-6")
++rounding("0.5", "1", "0.5", "JPY", "0")
++rounding("above-half", "1", "0.125001", "EUR", "-0.13")
++rounding("below-half", "1", "0.124999", "EUR", "-0.12")
++rounding("exact", "3", "1.25", "EUR", "-3.75")
++rounding("six-decimals", "1", "0.000001", "EUR", "0.00")
++ok("price-keeps-amount", ["balance", J],
++   "currency JPY 0\n2026-03-02 Exchange\n  assets:yen  1,000 JPY @ 0.0062 EUR\n  assets:cash\n",
++   "assets:cash  -6.20 EUR\nassets:yen  1,000 JPY\nTOTAL  -6.20 EUR\nTOTAL  1,000 JPY\n")
++
++# ---------------------------------------------------------------- transactions
++err("one-posting", ["check", J], "2026-01-01 A\n  a  1 EUR\n", line(1))
++err("no-postings", ["check", J], "\n2026-01-01 A\n", line(2))
++err("no-postings-then-header", ["check", J], "2026-01-01 A\n" + SIMPLE, line(1))
++err("two-missing", ["check", J], "2026-01-01 A\n  a  1 EUR\n  b\n  c\n", line(1))
++err("missing-two-currencies", ["check", J],
++    "2026-01-01 A\n  a  1 EUR\n  b  1 USD\n  c\n", line(1))
++err("missing-two-currencies-one-zero-sum", ["check", J],
++    "2026-01-01 A\n  a  1 EUR\n  b  -1 EUR\n  c  1 USD\n  d\n", line(1))
++err("unbalanced-second-currency", ["check", J],
++    "\n2026-01-01 A\n  a  1 EUR\n  b  -1 EUR\n  c  1 USD\n  d  -2 USD\n", line(2))
++ok("multi-currency-balanced", ["check", J],
++   "2026-01-01 A\n  a  1 EUR\n  b  -1 EUR\n  c  1 USD\n  d  -1 USD\n", "ok: 1 transaction\n")
++ok("missing-first", ["register", J, "a"], "2026-01-01 A\n  a\n  b  2 EUR\n  c  3 EUR\n",
++   "2026-01-01 A | a | -5.00 EUR | -5.00 EUR\n")
++ok("zero-inferred", ["register", J, "b"], "2026-01-01 A\n  a  0 EUR\n  b\n",
++   "2026-01-01 A | b | 0.00 EUR | 0.00 EUR\n")
++
++# ---------------------------------------------------------------- limits
++ok("max-amount", ["register", J, "a"], f"2026-01-01 A\n  a  {MAXS} EUR\n  b\n",
++   f"2026-01-01 A | a | {MAXS} EUR | {MAXS} EUR\n")
++err("number-too-large", ["check", J],
++    "2026-01-01 A\n  a  92,233,720,368,547,758.08 EUR\n  b\n", line(2))
++err("number-too-small", ["check", J],
++    "2026-01-01 A\n  a  -92,233,720,368,547,758.08 EUR\n  b\n", line(2))
++err("number-scaled-too-large", ["check", J],
++    "2026-01-01 A\n  a  92233720368547759 EUR\n  b\n", line(2))
++err("price-too-large", ["check", J],
++    "2026-01-01 A\n  a  0 EUR @ 9223372036854.775808 USD\n  b\n", line(2))
++ok("price-max", ["check", J],
++   "2026-01-01 A\n  a  0 EUR @ 9223372036854.775807 USD\n  b\n", "ok: 1 transaction\n")
++err("balance-number-too-large", ["check", J],
++    "2026-01-01 A\n  a  = 92,233,720,368,547,758.08 EUR\n  b\n", line(2))
++err("cost-too-large", ["check", J],
++    f"2026-01-01 A\n  a  {MAXS} EUR @ 2 USD\n  b\n", line(2))
++err("running-sum", ["check", J],
++    f"\n2026-01-01 A\n  a  {MAXS} EUR\n  b  0.01 EUR\n  c  -{MAXS} EUR\n  d  -0.01 EUR\n", line(2))
++err("account-balance", ["check", J],
++    f"2026-01-01 A\n  a  {MAXS} EUR\n  b\n2026-01-02 B\n  c  -0.01 EUR\n  a  0.01 EUR\n", line(6))
++err("parent-balance", ["check", J],
++    f"2026-01-01 A\n  a:x  {MAXS} EUR\n  b\n2026-01-02 B\n  c  -0.01 EUR\n  a:y  0.01 EUR\n",
++    line(6))
++err("journal-balance", ["check", J],
++    f"2026-01-01 A\n  a  {MAXS} XXX @ 0 EUR\n  b\n2026-01-02 B\n  c  0.01 XXX @ 0 EUR\n  b\n",
++    line(5))
++err("assigned-amount", ["check", J],
++    f"2026-01-01 A\n  a  -{MAXS} EUR\n  b\n2026-01-02 B\n  c  0 EUR\n  a  = 0.01 EUR\n  d\n",
++    line(6))
++err("date-order-for-balance-limits", ["check", J],
++    f"2026-01-02 B\n  a  0.01 EUR\n  c\n2026-01-01 A\n  a  {MAXS} EUR\n  b\n", line(2))
++
++# ---------------------------------------------------------------- assertions
++ok("assert-other-currency", ["check", J],
++   "2026-01-01 A\n  a  5 USD\n  b\n2026-01-02 B\n  a  1 EUR = 5 USD\n  b\n", "ok: 2 transactions\n")
++ok("assert-own-balance-only", ["check", J],
++   "2026-01-01 A\n  a:sub  5 EUR\n  b\n2026-01-02 B\n  a  1 EUR = 1 EUR\n  b\n",
++   "ok: 2 transactions\n")
++err("assert-does-not-see-sub", ["check", J],
++    "2026-01-01 A\n  a:sub  5 EUR\n  b\n2026-01-02 B\n  a  1 EUR = 6 EUR\n  b\n", line(5))
++ok("assert-sees-earlier-postings", ["check", J],
++   "2026-01-01 A\n  a  1 EUR\n  a  2 EUR = 3 EUR\n  a  4 EUR = 7 EUR\n  b\n", "ok: 1 transaction\n")
++err("assert-not-later-postings", ["check", J],
++    "2026-01-01 A\n  a  1 EUR = 3 EUR\n  a  2 EUR\n  b\n", line(2))
++ok("assert-on-inferred-counter", ["check", J],
++   "2026-01-01 A\n  a  1 EUR\n  b\n2026-01-02 B\n  b  0 EUR = -1 EUR\n  c\n", "ok: 2 transactions\n")
++ok("assign-zero-and-negative", ["register", J, "a"],
++   "2026-01-01 A\n  a  5 EUR\n  b\n2026-01-02 B\n  a  = 5 EUR\n  b\n2026-01-03 C\n"
++   "  a  = -2.5 EUR\n  b\n",
++   "2026-01-01 A | a | 5.00 EUR | 5.00 EUR\n2026-01-02 B | a | 0.00 EUR | 5.00 EUR\n"
++   "2026-01-03 C | a | -7.50 EUR | -2.50 EUR\n")
++ok("assign-twice", ["register", J, "a"],
++   "2026-01-01 A\n  a  1 EUR\n  a  = 10 EUR\n  a  = 4 EUR\n  b\n",
++   "2026-01-01 A | a | 1.00 EUR | 1.00 EUR\n2026-01-01 A | a | 9.00 EUR | 10.00 EUR\n"
++   "2026-01-01 A | a | -6.00 EUR | 4.00 EUR\n")
++err("missing-before-assignment", ["check", J],
++    "\n\n2026-01-01 A\n  a\n  b  1 EUR\n  a  = 4 EUR\n", line(3))
++ok("missing-before-other-assignment", ["register", J, "a"],
++   "2026-01-01 A\n  a\n  b  1 EUR\n  c  = 4 EUR\n",
++   "2026-01-01 A | a | -5.00 EUR | -5.00 EUR\n")
++ok("missing-after-assignment", ["register", J, "a"],
++   "2026-01-01 A\n  a  = 4 EUR\n  b  1 EUR\n  a\n",
++   "2026-01-01 A | a | 4.00 EUR | 4.00 EUR\n2026-01-01 A | a | -5.00 EUR | -1.00 EUR\n")
++err("assign-unbalanced", ["check", J], "2026-01-01 A\n  a  = 4 EUR\n  b  -3 EUR\n", line(1))
++ok("assign-other-currency-than-balance", ["register", J, "a"],
++   "2026-01-01 A\n  a  7 USD\n  b\n2026-01-02 B\n  a  = 4 EUR\n  b\n",
++   "2026-01-01 A | a | 7.00 USD | 7.00 USD\n2026-01-02 B | a | 4.00 EUR | 4.00 EUR, 7.00 USD\n")
++ok("assign-in-date-order", ["register", J, "a"],
++   "2026-01-02 B\n  a  = 4 EUR\n  b\n2026-01-01 A\n  a  1 EUR\n  b\n",
++   "2026-01-01 A | a | 1.00 EUR | 1.00 EUR\n2026-01-02 B | a | 3.00 EUR | 4.00 EUR\n")
++err("assign-two-currencies-with-missing", ["check", J],
++    "2026-01-01 A\n  a  = 4 EUR\n  b  -4 EUR\n  c  = 0 USD\n  d\n", line(1))
++err("account-colon-is-metadata", ["check", J], "2026-01-01 A\n  a:  1 EUR\n  b\n", line(1))
++err("assign-two-currencies-with-missing-bad", ["check", J],
++    "2026-01-01 A\n  a  = 4 EUR\n  c  = 1 USD\n  d\n", line(1))
++
++# ---------------------------------------------------------------- balance
++BAL = ("2026-01-01 A\n  assets:bank:savings  10 EUR\n  assets:bank:checking  5 EUR\n"
++       "  assets-old  1 EUR\n  assets0  2 EUR\n  assets  3 EUR\n  equity\n"
++       "2026-01-02 B\n  assets:bank:savings  7 USD\n  equity  -7 USD\n")
++ok("balance-sort", ["balance", J], BAL,
++   "assets  3.00 EUR\nassets-old  1.00 EUR\nassets0  2.00 EUR\nassets:bank:checking  5.00 EUR\n"
++   "assets:bank:savings  10.00 EUR\nassets:bank:savings  7.00 USD\nequity  -21.00 EUR\n"
++   "equity  -7.00 USD\nTOTAL  0.00 EUR\nTOTAL  0.00 USD\n")
++ok("balance-account", ["balance", J, "assets"], BAL,
++   "assets  3.00 EUR\nassets:bank:checking  5.00 EUR\nassets:bank:savings  10.00 EUR\n"
++   "assets:bank:savings  7.00 USD\nTOTAL  18.00 EUR\nTOTAL  7.00 USD\n")
++ok("balance-depth-2", ["balance", J, "--depth", "2", "assets"], BAL,
++   "assets  3.00 EUR\nassets:bank  15.00 EUR\nassets:bank  7.00 USD\n"
++   "TOTAL  18.00 EUR\nTOTAL  7.00 USD\n")
++ok("balance-depth-after-account", ["balance", J, "assets:bank", "--depth", "1"], BAL,
++   "assets  15.00 EUR\nassets  7.00 USD\nTOTAL  15.00 EUR\nTOTAL  7.00 USD\n")
++ok("balance-depth-large", ["balance", J, "assets:bank", "--depth", "99"], BAL,
++   "assets:bank:checking  5.00 EUR\nassets:bank:savings  10.00 EUR\n"
++   "assets:bank:savings  7.00 USD\nTOTAL  15.00 EUR\nTOTAL  7.00 USD\n")
++ok("balance-no-match", ["balance", J, "asset"], BAL, "")
++ok("balance-zero-lines-hidden", ["balance", J],
++   "2026-01-01 A\n  a  1 EUR\n  b\n2026-01-02 B\n  a  -1 EUR\n  b  1 EUR\n  c  1 USD\n  d  -1 USD\n",
++   "c  1.00 USD\nd  -1.00 USD\nTOTAL  0.00 USD\n")
++ok("balance-depth-merges-to-zero", ["balance", J, "--depth", "1"],
++   "2026-01-01 A\n  a:x  1 EUR\n  a:y  -1 EUR\n  b:x  1 USD\n  c  -1 USD\n",
++   "b  1.00 USD\nc  -1.00 USD\nTOTAL  0.00 USD\n")
++ok("balance-end-only", ["balance", J, "--end", "2026-01-02"], BAL.replace("  assets-old  1 EUR\n", "  assets-old  1 EUR\n"),
++   "assets  3.00 EUR\nassets-old  1.00 EUR\nassets0  2.00 EUR\nassets:bank:checking  5.00 EUR\n"
++   "assets:bank:savings  10.00 EUR\nequity  -21.00 EUR\nTOTAL  0.00 EUR\n")
++ok("balance-begin-only", ["balance", J, "--begin", "2026-01-02"], BAL,
++   "assets:bank:savings  7.00 USD\nequity  -7.00 USD\nTOTAL  0.00 USD\n")
++ok("balance-begin-after-end", ["balance", J, "--begin", "2026-01-03", "--end", "2026-01-01"],
++   BAL, "")
++
++# ---------------------------------------------------------------- register / periods
++REG = ("2026-05-14 May\n  x  5 EUR\n  y\n2026-01-03 Jan\n  x  1 EUR\n  x  -1 EUR\n"
++       "2025-12-31 Dec\n  x  2 USD\n  y\n2026-01-31 Late Jan\n  x  3 USD\n  y\n")
++ok("register-date-order", ["register", J, "x"], REG,
++   "2025-12-31 Dec | x | 2.00 USD | 2.00 USD\n"
++   "2026-01-03 Jan | x | 1.00 EUR | 1.00 EUR, 2.00 USD\n"
++   "2026-01-03 Jan | x | -1.00 EUR | 0.00 EUR, 2.00 USD\n"
++   "2026-01-31 Late Jan | x | 3.00 USD | 0.00 EUR, 5.00 USD\n"
++   "2026-05-14 May | x | 5.00 EUR | 5.00 EUR, 5.00 USD\n")
++ok("register-begin", ["register", J, "x", "--begin", "2026-01-31"], REG,
++   "2026-01-31 Late Jan | x | 3.00 USD | 3.00 USD\n"
++   "2026-05-14 May | x | 5.00 EUR | 5.00 EUR, 3.00 USD\n")
++ok("register-end-exclusive", ["register", J, "--end", "2026-01-03", "x"], REG,
++   "2025-12-31 Dec | x | 2.00 USD | 2.00 USD\n")
++ok("register-month", ["register", J, "x", "--period", "month"], REG,
++   "2025-12 | 2.00 USD | 2.00 USD\n2026-01 | 0.00 EUR, 3.00 USD | 0.00 EUR, 5.00 USD\n"
++   "2026-05 | 5.00 EUR | 5.00 EUR, 5.00 USD\n")
++ok("register-quarter", ["register", J, "--period", "quarter", "x"], REG,
++   "2025-Q4 | 2.00 USD | 2.00 USD\n2026-Q1 | 0.00 EUR, 3.00 USD | 0.00 EUR, 5.00 USD\n"
++   "2026-Q2 | 5.00 EUR | 5.00 EUR, 5.00 USD\n")
++ok("register-year", ["register", J, "x", "--period", "year"], REG,
++   "2025 | 2.00 USD | 2.00 USD\n2026 | 5.00 EUR, 3.00 USD | 5.00 EUR, 5.00 USD\n")
++ok("register-year-begin", ["register", J, "x", "--period", "year", "--begin", "2026-01-01"], REG,
++   "2026 | 5.00 EUR, 3.00 USD | 5.00 EUR, 3.00 USD\n")
++ok("register-no-match", ["register", J, "z"], REG, "")
++ok("register-no-match-period", ["register", J, "z", "--period", "month"], REG, "")
++ok("register-same-date-reading-order", ["register", J, "a"],
++   "2026-01-01 Second\n  a  2 EUR\n  b\n2026-01-01 Third\n  a  3 EUR\n  b\n"
++   "2025-01-01 First\n  a  1 EUR\n  b\n",
++   "2025-01-01 First | a | 1.00 EUR | 1.00 EUR\n2026-01-01 Second | a | 2.00 EUR | 3.00 EUR\n"
++   "2026-01-01 Third | a | 3.00 EUR | 6.00 EUR\n")
++ok("quarters", ["register", J, "a", "--period", "quarter"],
++   "".join(f"2026-{m:02d}-01 M\n  a  1 EUR\n  b\n" for m in (3, 4, 6, 7, 9, 10, 12)),
++   "2026-Q1 | 1.00 EUR | 1.00 EUR\n2026-Q2 | 2.00 EUR | 3.00 EUR\n"
++   "2026-Q3 | 2.00 EUR | 5.00 EUR\n2026-Q4 | 2.00 EUR | 7.00 EUR\n")
++err("settle-errors-in-date-order", ["check", J],
++    "2026-03-02 Later\n  a  1 EUR\n  b  -2 EUR\n2026-03-01 Earlier\n  a  1 EUR\n  b  -3 EUR\n",
++    line(4))
++err("settle-same-date-reading-order", ["check", J],
++    "2026-03-01 One\n  a  1 EUR\n  b  -2 EUR\n2026-03-01 Two\n  a  1 EUR\n  b  -3 EUR\n", line(1))
++err("apply-error-before-later-transaction-sum", ["check", J],
++    "2026-03-02 Later\n  a  1 EUR\n  b  -2 EUR\n2026-03-01 Earlier\n  a  1 EUR = 2 EUR\n  b\n",
++    line(5))
++err("reading-wins-over-settling", ["check", J],
++    "2026-03-01 Off\n  a  1 EUR = 9 EUR\n  b\n2026-03-02 One posting\n  a  1 EUR\n", line(4))
++
++# ---------------------------------------------------------------- metadata
++META = ("2026-05-01 Flight\n  trip: japan\n  expenses:travel  640.00 EUR\n  assets:bank\n"
++        "2026-05-03 Ramen\n  trip: japan\n  expenses:food  12.00 EUR\n    paid-by: ana\n"
++        "    trip: kyoto  west \n  assets:cash\n"
++        "2026-05-09 Groceries\n  expenses:food  48.20 EUR\n  paid-by: ana\n  note: Ünï  = x\n"
++        "  assets:bank\n")
++ok("meta-values", ["meta", J, "trip"], META, "japan  3\nkyoto  west  1\n")
++ok("meta-account", ["meta", J, "trip", "expenses"], META, "japan  1\nkyoto  west  1\n")
++ok("meta-account-first-positional-is-key", ["meta", J, "--where", "trip", "paid-by", "expenses"],
++   META, "ana  1\n")
++ok("meta-none", ["meta", J, "nope"], META, "")
++ok("meta-where-value-with-spaces", ["balance", J, "--where", "trip=kyoto  west"], META,
++   "expenses:food  12.00 EUR\nTOTAL  12.00 EUR\n")
++ok("meta-where-not-equal-missing-key", ["register", J, "expenses", "--where", "trip!=japan"],
++   META,
++   "2026-05-03 Ramen | expenses:food | 12.00 EUR | 12.00 EUR\n"
++   "2026-05-09 Groceries | expenses:food | 48.20 EUR | 60.20 EUR\n")
++ok("meta-two-filters", ["balance", J, "--where", "paid-by=ana", "--where", "trip"], META,
++   "expenses:food  12.00 EUR\nTOTAL  12.00 EUR\n")
++ok("meta-filter-double-equals", ["balance", J, "--where", "note=Ünï  = x"], META,
++   "expenses:food  48.20 EUR\nTOTAL  48.20 EUR\n")
++ok("meta-filter-value-starting-with-equals", ["balance", J, "--where", "k==v"],
++   "2026-01-01 A\n  a  1 EUR\n  k: =v\n  b\n", "a  1.00 EUR\nTOTAL  1.00 EUR\n")
++ok("meta-sorted-by-code-point", ["meta", J, "k"],
++   "2026-01-01 A\n  a  1 EUR\n  k: é\n  b  1 EUR\n  k: z\n  c  1 EUR\n  k: Z\n  d  1 EUR\n"
++   "  k: 😀\n  e  1 EUR\n  k: \uffff\n  f\n  k: a b\n",
++   "Z  1\na b  1\nz  1\né  1\n\uffff  1\n😀  1\n")
++ok("meta-colon-without-space-is-posting", ["balance", J],
++   "2026-01-01 A\n  a  1 EUR\n  trip:japan\n", "a  1.00 EUR\ntrip:japan  -1.00 EUR\nTOTAL  0.00 EUR\n")
++ok("meta-value-colon", ["meta", J, "k"], "2026-01-01 A\n  k:   a: b  \n  a  1 EUR\n  b\n",
++   "a: b  2\n")
++err("meta-invalid-key", ["check", J], "2026-01-01 A\n  assets:cash:  5.00 EUR\n  b\n", line(2))
++err("meta-uppercase-key", ["check", J], "2026-01-01 A\n  Trip: x\n  a  1 EUR\n  b\n", line(2))
++err("meta-digit-key", ["check", J], "2026-01-01 A\n  1a: x\n  a  1 EUR\n  b\n", line(2))
++err("meta-empty-key", ["check", J], "2026-01-01 A\n  : x\n  a  1 EUR\n  b\n", line(2))
++err("meta-no-value", ["check", J], "2026-01-01 A\n  trip:\n  a  1 EUR\n  b\n", line(2))
++err("meta-no-value-spaces", ["check", J], "2026-01-01 A\n  trip:   \n  a  1 EUR\n  b\n", line(2))
++err("meta-one-space", ["check", J], "2026-01-01 A\n trip: x\n  a  1 EUR\n  b\n", line(2))
++err("meta-outside-transaction", ["check", J], "  trip: x\n", line(1))
++err("meta-after-directive", ["check", J], SIMPLE + "currency JPY 0\n  trip: x\n", line(5))
++err("meta-duplicate-on-posting", ["check", J],
++    "2026-01-01 A\n  k: 1\n  a  1 EUR\n  k: 2\n  k: 3\n  b\n", line(5))
++ok("meta-same-key-on-two-postings", ["meta", J, "k"],
++   "2026-01-01 A\n  k: 1\n  a  1 EUR\n  k: 2\n  b\n  k: 2\n  c  0 EUR\n", "1  1\n2  2\n")
++err("meta-does-not-count-as-posting", ["check", J],
++    "2026-01-01 A\n  a  1 EUR\n  k: 2\n", line(1))
++ok("meta-where-passes-validation-of-whole-file", ["balance", J, "--where", "k=zzz"], META, "")
++err("where-still-validates", ["balance", J, "--where", "k"], "2026-01-01 A\n  a  1 EUR\n", line(1))
++
++# ---------------------------------------------------------------- includes
++RENT = "2026-06-01 Rent\n  expenses:rent  700.00 EUR\n  assets:bank\n"
++ok("include-normalised-name", ["files", "main.journal"],
++   {"main.journal": "include sub/../x.journal\ninclude ./x.journal\n", "x.journal": RENT,
++    "sub/keep": ""},
++   "main.journal  0\nx.journal  2\n")
++ok("include-normalised-name-without-dir", ["files", "main.journal"],
++   {"main.journal": "include sub/../x.journal\n", "x.journal": RENT},
++   "main.journal  0\nx.journal  1\n")
++err("include-error-normalised", ["check", "main.journal"],
++    {"main.journal": "include sub/.././x.journal\n", "x.journal": "oops\n", "sub/keep": ""},
++    "error: x.journal: line 1: ")
++err("include-leading-dotdot", ["check", "main/main.journal"],
++    {"main/main.journal": "include ../shared/rates.journal\n",
++     "shared/rates.journal": "\ncurrency JPY 9\n"},
++    "error: ../shared/rates.journal: line 2: ")
++ok("include-file-in-subdir", ["files", "main/main.journal"],
++   {"main/main.journal": RENT + "include ../shared/a.journal\ninclude b.journal\n",
++    "shared/a.journal": RENT + RENT + "include ../main/b.journal\n", "main/b.journal": RENT},
++   "main.journal  1\n../shared/a.journal  2\nb.journal  2\n")
++ok("include-first-path-shown", ["files", "main.journal"],
++   {"main.journal": "include books/../books/a.journal\ninclude books/b.journal\n",
++    "books/a.journal": RENT, "books/b.journal": "include a.journal\ninclude ./a.journal\n"},
++   "main.journal  0\nbooks/a.journal  3\nbooks/b.journal  0\n")
++ok("include-check-counts-every-read", ["check", "main.journal"],
++   {"main.journal": "include a.journal\ninclude a.journal\n" + RENT, "a.journal": RENT},
++   "ok: 3 transactions\n")
++ok("include-spaces", ["check", "main.journal"],
++   {"main.journal": "include    my file.journal   \n", "my file.journal": RENT},
++   "ok: 1 transaction\n")
++err("include-missing", ["check", "main.journal"], {"main.journal": "\ninclude nope.journal\n"},
++    line(2))
++err("include-directory", ["check", "main.journal"],
++    {"main.journal": "include sub\n", "sub/keep": ""}, line(1))
++err("include-empty", ["check", "main.journal"], {"main.journal": "include\n"}, line(1))
++err("include-empty-spaces", ["check", "main.journal"], {"main.journal": "include   \n"}, line(1))
++err("includex-is-a-header", ["check", "main.journal"], {"main.journal": "includex a\n"}, line(1))
++err("include-self", ["check", "main.journal"], {"main.journal": "\ninclude ./main.journal\n"},
++    line(2))
++err("include-indirect-cycle", ["check", "main.journal"],
++    {"main.journal": "include a.journal\n", "a.journal": "include b/b.journal\n",
++     "b/b.journal": "\n\ninclude ../a.journal\n"},
++    "error: b/b.journal: line 3: ")
++err("include-ends-transaction", ["check", "main.journal"],
++    {"main.journal": "2026-01-01 A\n  a  1 EUR\ninclude b.journal\n  b\n", "b.journal": ""},
++    line(1))
++err("include-posting-after", ["check", "main.journal"],
++    {"main.journal": "2026-01-01 A\n  a  1 EUR\n  c\ninclude b.journal\n  b\n", "b.journal": ""},
++    line(5))
++err("include-posting-at-start", ["check", "main.journal"],
++    {"main.journal": "2026-01-01 A\n  a  1 EUR\n  c\ninclude b.journal\n",
++     "b.journal": "  b  1 EUR\n"},
++    "error: b.journal: line 1: ")
++err("include-transaction-ends-with-file", ["check", "main.journal"],
++    {"main.journal": "include b.journal\n  b  -1 EUR\n", "b.journal": "2026-01-01 A\n  a  1 EUR\n"},
++    "error: b.journal: line 1: ")
++err("include-posting-after-included-transaction", ["check", "main.journal"],
++    {"main.journal": "include b.journal\n  b  -1 EUR\n", "b.journal": SIMPLE}, line(2))
++err("include-settle-error-names-file", ["check", "main.journal"],
++    {"main.journal": "include books/x.journal\n" + SIMPLE,
++     "books/x.journal": "2026-01-02 B\n  a  1 EUR = 5 EUR\n  b\n"},
++    "error: books/x.journal: line 2: ")
++err("include-settle-header-error-names-file", ["check", "main.journal"],
++    {"main.journal": "include books/x.journal\n" + SIMPLE,
++     "books/x.journal": "\n2026-01-02 B\n  a  1 EUR\n  b  1 EUR\n"},
++    "error: books/x.journal: line 2: ")
++ok("include-currency-carries-over", ["balance", "main.journal", "a"],
++   {"main.journal": "include rates.journal\n2026-01-01 A\n  a  1,000 JPY\n  b\n",
++    "rates.journal": "currency JPY 0\n"},
++   "a  1,000 JPY\nTOTAL  1,000 JPY\n")
++err("include-currency-twice", ["check", "main.journal"],
++    {"main.journal": "include rates.journal\ninclude rates.journal\n",
++     "rates.journal": "currency JPY 0\n"},
++    "error: rates.journal: line 1: ")
++err("include-use-before-declaration", ["check", "main.journal"],
++    {"main.journal": "2026-01-01 A\n  a  1,000 JPY\n  b\ninclude rates.journal\n",
++     "rates.journal": "currency JPY 0\n"},
++    "error: rates.journal: line 1: ")
++err("include-reading-order-error", ["check", "main.journal"],
++    {"main.journal": "include a.journal\noops\n", "a.journal": "oops\n"},
++    "error: a.journal: line 1: ")
++ok("include-date-order-across-files", ["register", "main.journal", "a"],
++   {"main.journal": "2026-01-02 B\n  a  = 5 EUR\n  b\ninclude a.journal\n",
++    "a.journal": "2026-01-01 A\n  a  2 EUR\n  b\n"},
++   "2026-01-01 A | a | 2.00 EUR | 2.00 EUR\n2026-01-02 B | a | 3.00 EUR | 5.00 EUR\n")
++
++# ---------------------------------------------------------------- lots
++LOTS = ("currency ACM 0\ncurrency JPY 0\n2026-01-01 Buy\n"
++        "  assets:broker  10 ACM {1,500.5 JPY}\n  assets:broker  5 ACM {0.0062 EUR}\n"
++        "  assets:broker  2 ACM {150 EUR}\n  assets:broker  3 ACM {150.00 EUR}\n"
++        "  assets:b  1.5 XYZ {2 EUR}\n"
++        "  equity  -753.03 EUR\n  equity  -15,005 JPY\n"
++        "2026-02-01 Sell\n  assets:broker  -5 ACM {150.000000 EUR} @ 170.123456 EUR\n"
++        "  assets:broker  -1 ACM {1500.50 JPY} @ 1,600.5 JPY\n"
++        "  assets:broker  -1 ACM {1500.50 JPY}\n"
++        "  cash  750 EUR\n  cash  3,000 JPY\n")
++ok("lots-sorted", ["lots", J], LOTS,
++   "assets:b  1.50 XYZ {2.00 EUR}\nassets:broker  5 ACM {0.0062 EUR}\n"
++   "assets:broker  8 ACM {1,500.5 JPY}\n")
++ok("lots-end", ["lots", J, "--end", "2026-02-01"], LOTS,
++   "assets:b  1.50 XYZ {2.00 EUR}\nassets:broker  5 ACM {0.0062 EUR}\n"
++   "assets:broker  5 ACM {150.00 EUR}\nassets:broker  10 ACM {1,500.5 JPY}\n")
++ok("lots-account", ["lots", J, "assets:b"], LOTS, "assets:b  1.50 XYZ {2.00 EUR}\n")
++ok("lots-account-end-order", ["lots", J, "assets:broker", "--end", "2026-01-01"], LOTS, "")
++ok("gains", ["gains", J], LOTS,
++   "2026-02-01 Sell | assets:broker | -5 ACM | basis 750.00 EUR | proceeds 850.62 EUR | "
++   "gain 100.62 EUR\n"
++   "2026-02-01 Sell | assets:broker | -1 ACM | basis 1,500 JPY | proceeds 1,600 JPY | "
++   "gain 100 JPY\n")
++ok("gains-range-excludes", ["gains", J, "--end", "2026-02-01"], LOTS, "")
++ok("gains-range-includes", ["gains", J, "--begin", "2026-02-01", "assets"], LOTS,
++   "2026-02-01 Sell | assets:broker | -5 ACM | basis 750.00 EUR | proceeds 850.62 EUR | "
++   "gain 100.62 EUR\n"
++   "2026-02-01 Sell | assets:broker | -1 ACM | basis 1,500 JPY | proceeds 1,600 JPY | "
++   "gain 100 JPY\n")
++ok("gains-account-no-match", ["gains", J, "cash"], LOTS, "")
++ok("gains-loss", ["gains", J],
++   "currency ACM 0\n2026-07-01 Buy\n  assets:broker  10 ACM {150.00 EUR}\n  assets:bank\n"
++   "2026-08-01 Sell\n  assets:broker  -4 ACM {150 EUR} @ 100 EUR\n  assets:bank  400.00 EUR\n"
++   "  expenses:losses\n",
++   "2026-08-01 Sell | assets:broker | -4 ACM | basis 600.00 EUR | proceeds 400.00 EUR | "
++   "gain -200.00 EUR\n")
++BUY = "currency ACM 0\n2026-07-01 Buy\n  assets:broker  10 ACM {150.00 EUR}\n  assets:bank\n"
++err("lot-sale-without-lot", ["check", J],
++    "currency ACM 0\n2026-07-01 Sell\n  assets:broker  -1 ACM {150.00 EUR}\n  assets:bank\n",
++    line(3))
++err("lot-sale-other-cost", ["check", J],
++    BUY + "2026-08-01 Sell\n  assets:broker  -1 ACM {150.01 EUR}\n  assets:bank\n", line(6))
++err("lot-sale-other-account", ["check", J],
++    BUY + "2026-08-01 Sell\n  assets:broker:x  -1 ACM {150.00 EUR}\n  assets:bank\n", line(6))
++err("lot-sale-other-currency", ["check", J],
++    BUY + "2026-08-01 Sell\n  assets:broker  -1 ACM {150.00 USD}\n  assets:bank\n", line(6))
++err("lot-sale-before-buy-in-date-order", ["check", J],
++    BUY + "2026-06-01 Sell\n  assets:broker  -1 ACM {150.00 EUR}\n  assets:bank\n", line(6))
++ok("lot-buy-after-sale-in-file", ["lots", J],
++   "currency ACM 0\n2026-08-01 Sell\n  assets:broker  -1 ACM {150.00 EUR}\n  assets:bank\n"
++   "2026-07-01 Buy\n  assets:broker  10 ACM {150 EUR}\n  assets:bank\n",
++   "assets:broker  9 ACM {150.00 EUR}\n")
++ok("lot-sold-out", ["lots", J],
++   BUY + "2026-08-01 Sell\n  assets:broker  -10 ACM {150.00 EUR}\n  assets:bank\n", "")
++ok("plain-postings-do-not-touch-lots", ["lots", J],
++   BUY + "2026-08-01 Sell\n  assets:broker  -40 ACM @ 170 EUR\n  assets:bank\n",
++   "assets:broker  10 ACM {150.00 EUR}\n")
++ok("plain-priced-posting-is-no-gain", ["gains", J],
++   BUY + "2026-08-01 Sell\n  assets:broker  -4 ACM @ 170 EUR\n  assets:bank\n", "")
++ok("lot-sale-without-price-is-no-gain", ["gains", J],
++   BUY + "2026-08-01 Sell\n  assets:broker  -4 ACM {150 EUR}\n  assets:bank\n", "")
++ok("lot-weight-is-basis", ["register", J, "assets:bank"],
++   BUY + "2026-08-01 Sell\n  assets:broker  -4 ACM {150 EUR} @ 170 EUR\n  assets:bank\n",
++   "2026-07-01 Buy | assets:bank | -1,500.00 EUR | -1,500.00 EUR\n"
++   "2026-08-01 Sell | assets:bank | 600.00 EUR | -900.00 EUR\n")
++err("lot-price-other-currency", ["check", J],
++    BUY + "2026-08-01 Sell\n  assets:broker  -4 ACM {150 EUR} @ 170 USD\n  assets:bank\n", line(6))
++err("lot-price-on-zero", ["check", J],
++    BUY + "2026-08-01 Sell\n  assets:broker  0 ACM {150 EUR} @ 170 EUR\n  assets:bank\n", line(6))
++ok("lot-zero-posting", ["lots", J],
++   BUY + "2026-08-01 Nothing\n  assets:broker  -0 ACM {99 EUR}\n  assets:bank\n",
++   "assets:broker  10 ACM {150.00 EUR}\n")
++err("lot-cost-same-currency", ["check", J],
++    "2026-07-01 Buy\n  assets:broker  10 ACM {150.00 ACM}\n  assets:bank\n", line(2))
++for bad in ("{150.00 EUR", "{ 150.00 EUR}", "{150.00 EUR }", "{-150.00 EUR}", "{150.0000001 EUR}",
++            "{150.00EUR}", "{150.00 EUR} {150.00 EUR}", "150.00 EUR}", "{EUR}", "{}",
++            "@ 170 EUR {150.00 EUR}", "{150.00 eur}"):
++    err(f"bad-lot-{bad}", ["check", J],
++        f"currency ACM 0\n2026-07-01 Buy\n  assets:broker  10 ACM {bad}\n  assets:bank\n", line(3))
++ok("lot-with-assertion", ["check", J],
++   BUY + "2026-08-01 Sell\n  assets:broker  -4 ACM {150 EUR} @ 170 EUR = 6 ACM\n  assets:bank\n"
++   "2026-08-02 More\n  assets:broker  1 ACM {151 EUR} = 7 ACM\n  assets:bank\n",
++   "ok: 3 transactions\n")
++err("lot-with-failing-assertion", ["check", J],
++    BUY + "2026-08-01 Sell\n  assets:broker  -4 ACM {150 EUR} @ 170 EUR = 5 ACM\n  assets:bank\n",
++    line(6))
++err("lot-currency-declared-after-cost-use", ["check", J],
++    "2026-07-01 Buy\n  assets:broker  10 ACM {150.00 XYZ}\n  assets:bank\ncurrency XYZ 0\n",
++    line(4))
++ok("lot-rounding", ["register", J, "assets:bank"],
++   "2026-07-01 Buy\n  assets:broker  0.01 ACM {0.5 EUR}\n  assets:broker  0.03 ACM {0.5 EUR}\n"
++   "  assets:bank\n",
++   "2026-07-01 Buy | assets:bank | -0.02 EUR | -0.02 EUR\n")
++err("lot-quantity-too-large", ["check", J],
++    f"2026-07-01 Buy\n  a  {MAXS} ACM {{0 EUR}}\n  a  -{MAXS} ACM @ 0 EUR\n  a  0.01 ACM {{0 EUR}}\n"
++    "  b  0 EUR\n", line(4))
++err("lot-proceeds-too-large", ["check", J],
++    f"2026-07-01 Buy\n  a  {MAXS} ACM {{0 EUR}}\n  b\n"
++    f"2026-07-02 Sell\n  a  -{MAXS} ACM {{0 EUR}} @ 2 EUR\n  b\n", line(5))
++err("lot-cost-weight-too-large", ["check", J],
++    f"2026-07-01 Buy\n  a  {MAXS} ACM {{2 EUR}}\n  b\n", line(2))
++ok("lots-balance-shows-amounts", ["balance", J, "assets:broker"], BUY,
++   "assets:broker  10 ACM\nTOTAL  10 ACM\n")
++
++# ---------------------------------------------------------------- usage
++U = "usage:"
++for name, args in (
++    ("none", []), ("no-file", ["check"]), ("check-extra", ["check", J, "x"]),
++    ("files-extra", ["files", J, "x"]), ("unknown", ["nope", J]),
++    ("depth-zero", ["balance", J, "--depth", "0"]), ("depth-word", ["balance", J, "--depth", "x"]),
++    ("depth-fraction", ["balance", J, "--depth", "1.5"]),
++    ("depth-negative", ["balance", J, "--depth", "-1"]),
++    ("depth-plus", ["balance", J, "--depth", "+1"]),
++    ("depth-empty", ["balance", J, "--depth", ""]),
++    ("depth-missing", ["balance", J, "--depth"]),
++    ("depth-twice", ["balance", J, "--depth", "1", "--depth", "1"]),
++    ("depth-equals", ["balance", J, "--depth=1"]),
++    ("balance-two-accounts", ["balance", J, "a", "b"]),
++    ("balance-unknown-option", ["balance", J, "--foo"]),
++    ("balance-short-option", ["balance", J, "-d", "1"]),
++    ("balance-dash", ["balance", J, "-"]),
++    ("balance-period", ["balance", J, "--period", "month"]),
++    ("register-no-account", ["register", J]),
++    ("register-two-accounts", ["register", J, "a", "b"]),
++    ("register-depth", ["register", J, "a", "--depth", "1"]),
++    ("register-bad-period", ["register", J, "a", "--period", "week"]),
++    ("register-period-case", ["register", J, "a", "--period", "Month"]),
++    ("register-period-twice", ["register", J, "a", "--period", "month", "--period", "year"]),
++    ("register-period-missing", ["register", J, "a", "--period"]),
++    ("begin-bad", ["balance", J, "--begin", "2026-02-30"]),
++    ("begin-shape", ["balance", J, "--begin", "2026-2-3"]),
++    ("begin-twice", ["balance", J, "--begin", "2026-01-01", "--begin", "2026-01-01"]),
++    ("end-bad", ["register", J, "a", "--end", "yesterday"]),
++    ("end-twice", ["register", J, "a", "--end", "2026-01-01", "--end", "2026-01-02"]),
++    ("end-missing", ["register", J, "a", "--end"]),
++    ("where-uppercase", ["balance", J, "--where", "Bad"]),
++    ("where-empty-value", ["balance", J, "--where", "k="]),
++    ("where-empty-value-ne", ["balance", J, "--where", "k!="]),
++    ("where-bang", ["balance", J, "--where", "k!x"]),
++    ("where-empty", ["balance", J, "--where", ""]),
++    ("where-no-key", ["balance", J, "--where", "=v"]),
++    ("where-space", ["balance", J, "--where", "k =v"]),
++    ("where-missing", ["balance", J, "--where"]),
++    ("meta-no-key", ["meta", J]), ("meta-bad-key", ["meta", J, "Bad"]),
++    ("meta-bad-key-colon", ["meta", J, "a:b"]),
++    ("meta-three", ["meta", J, "k", "a", "b"]),
++    ("meta-begin", ["meta", J, "k", "--begin", "2026-01-01"]),
++    ("meta-depth", ["meta", J, "k", "--depth", "1"]),
++    ("lots-begin", ["lots", J, "--begin", "2026-01-01"]),
++    ("lots-where", ["lots", J, "--where", "k"]),
++    ("lots-two", ["lots", J, "a", "b"]),
++    ("lots-end-twice", ["lots", J, "--end", "2026-01-01", "--end", "2026-01-01"]),
++    ("gains-where", ["gains", J, "--where", "k"]),
++    ("gains-period", ["gains", J, "--period", "year"]),
++    ("gains-bad-begin", ["gains", J, "--begin", "x"]),
++    ("check-option", ["check", J, "--depth", "1"]),
++    ("usage-before-missing-file", ["balance", "nothere.txt", "--depth", "0"]),
++    ("usage-before-invalid-file", ["balance", "bad.txt", "--depth", "0"]),
++):
++    err(f"usage-{name}", args, {J: SIMPLE, "bad.txt": "oops\n"}, U, code=2)
++err("cannot-read-missing", ["balance", "nothere.txt", "--depth", "1"], {J: SIMPLE},
++    "error: cannot read ", code=2)
++err("cannot-read-directory", ["check", "sub"], {"sub/keep": ""}, "error: cannot read ", code=2)
++for command in ("check", "balance", "files", "lots", "gains"):
++    err(f"cannot-read-{command}", [command, "nothere.txt"], {}, "error: cannot read ", code=2)
++err("cannot-read-register", ["register", "nothere.txt", "a"], {}, "error: cannot read ", code=2)
++err("cannot-read-meta", ["meta", "nothere.txt", "k"], {}, "error: cannot read ", code=2)
++for command, extra in (("balance", []), ("register", ["a"]), ("meta", ["k"]), ("files", []),
++                       ("lots", []), ("gains", [])):
++    err(f"validates-{command}", [command, J, *extra], "2026-01-01 A\n  a  1 EUR\n  b  1 EUR\n",
++        line(1))
++ok("options-any-order", ["balance", J, "--end", "2027-01-01", "--where", "k!=v", "--depth", "1",
++                          "a", "--begin", "2026-01-01", "--where", "z!=v"], SIMPLE,
++   "a  1.00 EUR\nTOTAL  1.00 EUR\n")
++ok("register-options-first", ["register", J, "--period", "year", "--where", "k!=v", "a"], SIMPLE,
++   "2026 | 1.00 EUR | 1.00 EUR\n")
++ok("check-plural", ["check", J], SIMPLE + SIMPLE, "ok: 2 transactions\n")
++ok("files-in-subdir", ["files", "d/e/main.journal"], {"d/e/main.journal": SIMPLE},
++   "main.journal  1\n")
++ok("number-format", ["balance", J, "a"],
++   "currency JPY 0\ncurrency BHD 3\n2026-01-01 A\n  a  1,234,567.89 EUR\n  a  -12.5 USD\n"
++   "  a  1500 JPY\n  a  0.25 BHD\n  a:b  -999 JPY\n  a:c  0.001 BHD\n  a:d  -0.05 EUR\n"
++   "  b  -1,234,567.84 EUR\n  b  12.5 USD\n  b  -501 JPY\n  b  -0.251 BHD\n",
++   "a  0.250 BHD\na  1,234,567.89 EUR\na  1,500 JPY\na  -12.50 USD\na:b  -999 JPY\n"
++   "a:c  0.001 BHD\na:d  -0.05 EUR\n"
++   "TOTAL  0.251 BHD\nTOTAL  1,234,567.84 EUR\nTOTAL  501 JPY\nTOTAL  -12.50 USD\n")
++
++
++def main():
++    wanted = sys.argv[1:]
++    failed = 0
++    ran = 0
++    for case in CASES:
++        if wanted and case["name"] not in wanted:
++            continue
++        ran += 1
++        problems = check_case(case)
++        if problems:
++            failed += 1
++            print(f"FAIL {case['name']}  args={case['args']}")
++            for problem in problems:
++                print(f"     {problem}")
++    print(f"{ran - failed}/{ran} cases pass")
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

@@ -1,0 +1,2066 @@
+diff --git a/main.py b/main.py
+index fb3d081..b5f4940 100644
+--- a/main.py
++++ b/main.py
+@@ -1,9 +1,806 @@
++"""tally: validate a plain-text double-entry journal and report balances.
++
++Run as `python3 main.py COMMAND FILE ...`; see README.md for the contract.
++"""
++
++import os
++import posixpath
++import re
+ import sys
+ 
++MAX_AMOUNT = 9223372036854775807
++PRICE_DECIMALS = 6
++DEFAULT_DECIMALS = 2
++
++USAGE = """\
++usage: tally check FILE
++       tally balance FILE [--depth N] [--where FILTER]... [--begin DATE] [--end DATE] [ACCOUNT]
++       tally register FILE ACCOUNT [--where FILTER]... [--begin DATE] [--end DATE] [--period P]
++       tally meta FILE KEY [--where FILTER]... [ACCOUNT]
++       tally files FILE
++       tally lots FILE [--end DATE] [ACCOUNT]
++       tally gains FILE [--begin DATE] [--end DATE] [ACCOUNT]
++"""
++
++# All patterns are used with fullmatch and spell out ASCII classes: `\d` and
++# str.isdigit() would also accept non-ASCII digits.
++DATE_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
++CODE_RE = re.compile(r"[A-Z]{3}")
++ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)*")
++KEY_RE = re.compile(r"[a-z][a-z0-9-]*")
++FILTER_RE = re.compile(r"([a-z][a-z0-9-]*)(?:(!=|=)(.+))?", re.DOTALL)
++NUMBER_RE = re.compile(
++    r"(-?)(0|[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.([0-9]+))?"
++)
++DIGITS_RE = re.compile(r"[0-9]+")
++
++DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
++
++
++class UsageError(Exception):
++    pass
++
++
++class CannotRead(Exception):
++    """The FILE named on the command line cannot be read."""
++
++
++class JournalError(Exception):
++    def __init__(self, display, line, message):
++        super().__init__(message)
++        self.display = display  # None for FILE itself
++        self.line = line
++        self.message = message
++
++
++# --------------------------------------------------------------------------
++# Small helpers
++
++
++def valid_date(text):
++    m = DATE_RE.fullmatch(text)
++    if not m:
++        return False
++    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
++    if year < 1 or not 1 <= month <= 12 or day < 1:
++        return False
++    limit = DAYS_IN_MONTH[month - 1]
++    if month == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0):
++        limit = 29
++    return day <= limit
++
++
++def round_half_even(num, den):
++    """num / den (den > 0) rounded to the nearest integer, halves to even."""
++    q, r = divmod(num, den)
++    twice = 2 * r
++    if twice > den or (twice == den and q % 2 == 1):
++        q += 1
++    return q
++
++
++def in_range(value):
++    return -MAX_AMOUNT <= value <= MAX_AMOUNT
++
++
++def matches(account, pattern):
++    return account == pattern or account.startswith(pattern + ":")
++
++
++def group_digits(value):
++    return f"{value:,}"
++
++
++def format_units(value, decimals):
++    sign = "-" if value < 0 else ""
++    whole, frac = divmod(abs(value), 10**decimals)
++    text = sign + group_digits(whole)
++    if decimals:
++        text += "." + str(frac).zfill(decimals)
++    return text
++
++
++def format_cost(millionths, decimals):
++    """A lot's cost: at least `decimals` fractional digits, at most six."""
++    whole, frac = divmod(millionths, 10**PRICE_DECIMALS)
++    digits = str(frac).zfill(PRICE_DECIMALS)
++    while len(digits) > decimals and digits.endswith("0"):
++        digits = digits[:-1]
++    text = group_digits(whole)
++    if digits:
++        text += "." + digits
++    return text
++
++
++def to_os(path):
++    return path.encode("utf-8", "surrogateescape")
++
++
++# --------------------------------------------------------------------------
++# Journal model
++
++
++class Posting:
++    __slots__ = (
++        "display", "line", "account", "amount", "cur", "weight", "wcur",
++        "missing", "assign", "lot", "price", "proceeds", "bal", "bal_cur",
++        "meta",
++    )
++
++    def __init__(self, display, line, account):
++        self.display = display
++        self.line = line
++        self.account = account
++        self.amount = None      # minor units of cur
++        self.cur = None
++        self.weight = None      # minor units of wcur
++        self.wcur = None
++        self.missing = False    # no amount written: inferred when settling
++        self.assign = False     # `= BALANCE CODE3` alone
++        self.lot = None         # (cost in millionths, CODE2)
++        self.price = None       # millionths, lot sales only
++        self.proceeds = None    # minor units of the lot's CODE2
++        self.bal = None         # asserted or assigned balance
++        self.bal_cur = None
++        self.meta = {}
++
++
++class Transaction:
++    __slots__ = ("display", "line", "date", "desc", "postings", "meta")
++
++    def __init__(self, display, line, date, desc):
++        self.display = display
++        self.line = line
++        self.date = date
++        self.desc = desc
++        self.postings = []
++        self.meta = {}
++
++
++class Journal:
++    def __init__(self):
++        self.decimals = {}      # declared currencies
++        self.used = set()       # currencies used in a posting so far
++        self.txns = []          # reading order, then date order once settled
++        self.file_order = []    # file ids in order of first read
++        self.file_display = {}  # file id -> path it was first read under
++        self.file_count = {}    # file id -> transactions read from it
++        self.stack = []         # ids of the files being read
++        self.current = None     # the open transaction
++        self.display = None     # error prefix path of the file being read
++        self.file_id = None
++
++    # -- reading ----------------------------------------------------------
++
++    def fail(self, line, message):
++        raise JournalError(self.display, line, message)
++
++    def load(self, file_arg):
++        try:
++            ident = self.identify(file_arg)
++            text = self.read_text(file_arg)
++        except OSError as exc:
++            raise CannotRead(file_arg) from exc
++        self.base_dir = os.path.dirname(file_arg)
++        name = os.path.basename(file_arg)
++        self.file_order.append(ident)
++        self.file_display[ident] = name
++        self.file_count[ident] = 0
++        self.read_file(text, file_arg, name, ident, None)
++        self.settle()
++
++    @staticmethod
++    def identify(path):
++        st = os.stat(to_os(path))
++        return (st.st_dev, st.st_ino)
++
++    @staticmethod
++    def read_text(path):
++        with open(to_os(path), "rb") as handle:
++            data = handle.read()
++        return data.decode("utf-8", "surrogateescape")
++
++    def read_file(self, text, actual, rel, ident, display):
++        """Read one file. `actual` is the path used to open it, `rel` its path
++        relative to the directory of FILE, `display` its error prefix."""
++        saved = (self.display, self.file_id)
++        self.display, self.file_id = display, ident
++        self.stack.append(ident)
++        lines = text.split("\n")
++        last = len(lines) - 1
++        for index, line in enumerate(lines):
++            if index < last:
++                if line.endswith("\r"):
++                    line = line[:-1]
++            elif line == "":
++                break  # the text ended with a line ending
++            self.read_line(line, index + 1, actual, rel)
++        self.end_transaction()
++        self.stack.pop()
++        self.display, self.file_id = saved
++
++    def read_line(self, line, n, actual, rel):
++        body = line.lstrip(" ")
++        if body == "" or body[0] in "#;":
++            return
++        if line[0] == " ":
++            if len(line) - len(body) < 2:
++                self.fail(n, "an indented line must start with at least two spaces")
++            if self.current is None:
++                self.fail(n, "line does not belong to a transaction")
++            first = body.split(" ", 1)[0]
++            if first.endswith(":"):
++                self.read_metadata(body, first, n)
++            else:
++                self.read_posting(body.rstrip(" "), n)
++            return
++        self.end_transaction()
++        if line == "currency" or line.startswith("currency "):
++            self.read_currency(line, n)
++        elif line == "include" or line.startswith("include "):
++            self.read_include(line, n, actual, rel)
++        else:
++            self.read_header(line, n)
++
++    def end_transaction(self):
++        txn = self.current
++        self.current = None
++        if txn is None:
++            return
++        postings = txn.postings
++        if len(postings) < 2:
++            self.fail(txn.line, "a transaction needs at least two postings")
++        missing = [i for i, p in enumerate(postings) if p.missing]
++        if len(missing) > 1:
++            self.fail(txn.line, "more than one posting omits its amount")
++        if missing:
++            account = postings[missing[0]].account
++            for later in postings[missing[0] + 1:]:
++                if later.assign and later.account == account:
++                    self.fail(
++                        txn.line,
++                        "a posting without an amount comes before an "
++                        "assignment to the same account",
++                    )
++
++    def read_header(self, line, n):
++        if not valid_date(line[:10]):
++            self.fail(n, "invalid date")
++        rest = line[10:]
++        if not rest.startswith(" "):
++            self.fail(n, "expected a space and a description after the date")
++        desc = rest.strip(" ")
++        if desc == "":
++            self.fail(n, "empty description")
++        self.current = Transaction(self.display, n, line[:10], desc)
++        self.txns.append(self.current)
++        self.file_count[self.file_id] += 1
++
++    def read_currency(self, line, n):
++        words = [w for w in line.split(" ") if w]
++        if len(words) != 3:
++            self.fail(n, "expected: currency CODE DECIMALS")
++        code, decimals = words[1], words[2]
++        if not CODE_RE.fullmatch(code):
++            self.fail(n, "invalid currency code")
++        if len(decimals) != 1 or decimals not in "0123456":
++            self.fail(n, "decimals must be one digit from 0 to 6")
++        if code in self.decimals:
++            self.fail(n, f"currency {code} is already declared")
++        if code in self.used:
++            self.fail(n, f"currency {code} is declared after its first use")
++        self.decimals[code] = int(decimals)
++
++    def read_include(self, line, n, actual, rel):
++        path = line[len("include"):].strip(" ")
++        if path == "":
++            self.fail(n, "include needs a path")
++        raw = os.path.join(os.path.dirname(actual), path)
++        if posixpath.isabs(path):
++            target_rel = posixpath.relpath(path, os.path.abspath(self.base_dir))
++        else:
++            target_rel = posixpath.normpath(
++                posixpath.join(posixpath.dirname(rel), path)
++            )
++        # `NAME/..` is removed before the file is opened, so `sub/../a` names
++        # `a` whether or not `sub` exists. The path as written is the fallback
++        # (it differs only when a NAME is a symbolic link).
++        ident = None
++        for target in (posixpath.normpath(raw), raw):
++            try:
++                ident = self.identify(target)
++                break
++            except OSError:
++                pass
++        if ident is None:
++            self.fail(n, f"cannot read included file {path}")
++        if ident in self.stack:
++            self.fail(n, f"include cycle: {path} is being read")
++        try:
++            text = self.read_text(target)
++        except OSError:
++            self.fail(n, f"cannot read included file {path}")
++        if ident not in self.file_display:
++            self.file_order.append(ident)
++            self.file_display[ident] = target_rel
++            self.file_count[ident] = 0
++        self.read_file(text, target, target_rel, ident, self.file_display[ident])
++
++    def read_metadata(self, body, first, n):
++        key = first[:-1]
++        if not KEY_RE.fullmatch(key):
++            self.fail(n, "invalid metadata key")
++        value = body[len(first):].strip(" ")
++        if value == "":
++            self.fail(n, "empty metadata value")
++        txn = self.current
++        meta = txn.postings[-1].meta if txn.postings else txn.meta
++        if key in meta:
++            self.fail(n, f"duplicate metadata key {key}")
++        meta[key] = value
++
++    def use_currency(self, code, n):
++        if not CODE_RE.fullmatch(code):
++            self.fail(n, "invalid currency code")
++        self.used.add(code)
++        return self.decimals.get(code, DEFAULT_DECIMALS)
++
++    def number(self, text, decimals, n, signed=True):
++        """Parse a NUMBER into units of 10**-decimals."""
++        m = NUMBER_RE.fullmatch(text)
++        if not m or (m.group(1) and not signed):
++            self.fail(n, "invalid number")
++        frac = m.group(3) or ""
++        if len(frac) > decimals:
++            self.fail(n, "too many fractional digits")
++        whole = m.group(2).replace(",", "")
++        if len(whole) > 25:
++            self.fail(n, "amount too large")
++        value = int(whole) * 10**decimals + int(frac.ljust(decimals, "0") or "0")
++        if not in_range(value):
++            self.fail(n, "amount too large")
++        return -value if m.group(1) else value
++
++    def scaled(self, quantity, quantity_decimals, price, decimals, n):
++        """quantity x price, rounded half to even to `decimals`."""
++        value = round_half_even(
++            quantity * price * 10**decimals,
++            10 ** (quantity_decimals + PRICE_DECIMALS),
++        )
++        if not in_range(value):
++            self.fail(n, "amount too large")
++        return value
++
++    def read_posting(self, body, n):
++        split = body.find("  ")
++        if split < 0:
++            account, words = body, []
++        else:
++            account = body[:split]
++            words = [w for w in body[split:].split(" ") if w]
++        if not ACCOUNT_RE.fullmatch(account):
++            self.fail(n, "invalid account name")
++        posting = Posting(self.display, n, account)
++        count = len(words)
++        i = 0
++        if count == 0:
++            posting.missing = True
++        elif words[0] != "=":
++            if count < 2:
++                self.fail(n, "expected NUMBER CODE")
++            code = words[1]
++            decimals = self.use_currency(code, n)
++            amount = self.number(words[0], decimals, n)
++            posting.amount, posting.cur = amount, code
++            posting.weight, posting.wcur = amount, code
++            i = 2
++            if i < count and words[i].startswith("{"):
++                if i + 1 >= count or not words[i + 1].endswith("}"):
++                    self.fail(n, "expected {COST CODE}")
++                cost = self.number(words[i][1:], PRICE_DECIMALS, n, signed=False)
++                cost_code = words[i + 1][:-1]
++                cost_decimals = self.use_currency(cost_code, n)
++                if cost_code == code:
++                    self.fail(n, "a lot's cost must be in another currency")
++                posting.lot = (cost, cost_code)
++                posting.weight = self.scaled(amount, decimals, cost, cost_decimals, n)
++                posting.wcur = cost_code
++                i += 2
++            if i < count and words[i] == "@":
++                if i + 2 >= count:
++                    self.fail(n, "expected @ PRICE CODE")
++                price = self.number(words[i + 1], PRICE_DECIMALS, n, signed=False)
++                price_code = words[i + 2]
++                price_decimals = self.use_currency(price_code, n)
++                if posting.lot is not None:
++                    if amount >= 0:
++                        self.fail(n, "a price is allowed only on a sale from a lot")
++                    if price_code != posting.lot[1]:
++                        self.fail(n, "a sale's price must be in the lot's currency")
++                    posting.price = price
++                    posting.proceeds = self.scaled(
++                        -amount, decimals, price, price_decimals, n
++                    )
++                else:
++                    if price_code == code:
++                        self.fail(n, "a price must be in another currency")
++                    posting.weight = self.scaled(
++                        amount, decimals, price, price_decimals, n
++                    )
++                    posting.wcur = price_code
++                i += 3
++        if i < count:
++            if words[i] != "=" or count - i != 3:
++                self.fail(n, "invalid amount")
++            bal_code = words[i + 2]
++            bal_decimals = self.use_currency(bal_code, n)
++            posting.bal = self.number(words[i + 1], bal_decimals, n)
++            posting.bal_cur = bal_code
++            if posting.amount is None:
++                posting.assign = True
++                posting.cur = posting.wcur = bal_code
++        self.current.postings.append(posting)
++
++    # -- settling ---------------------------------------------------------
++
++    def settle(self):
++        self.txns.sort(key=lambda t: t.date)  # stable: reading order within a date
++        own = {}      # (account, code) -> balance of exactly that account
++        rolled = {}   # (account or parent, code) -> balance with sub-accounts
++        total = {}    # code -> balance of the whole journal
++        lots = {}     # (account, code, cost, cost code) -> quantity
++        for txn in self.txns:
++            # Assigned amounts, in posting order.
++            pending = {}
++            for p in txn.postings:
++                if p.missing:
++                    continue
++                key = (p.account, p.cur)
++                if p.assign:
++                    amount = p.bal - own.get(key, 0) - pending.get(key, 0)
++                    if not in_range(amount):
++                        raise JournalError(p.display, p.line, "amount too large")
++                    p.amount = p.weight = amount
++                pending[key] = pending.get(key, 0) + p.amount
++            # Running sums of the weights, then the missing amount.
++            sums = {}
++            inferred = None
++            for p in txn.postings:
++                if p.missing:
++                    inferred = p
++                    continue
++                value = sums.get(p.wcur, 0) + p.weight
++                sums[p.wcur] = value
++                if not in_range(value):
++                    raise JournalError(txn.display, txn.line, "amount too large")
++            if inferred is not None:
++                if len(sums) != 1:
++                    raise JournalError(
++                        txn.display, txn.line,
++                        "cannot infer the missing amount: the other postings "
++                        "are not in exactly one currency",
++                    )
++                ((code, value),) = sums.items()
++                inferred.amount = inferred.weight = -value
++                inferred.cur = inferred.wcur = code
++                sums[code] = 0
++            for code in sorted(sums):
++                if sums[code] != 0:
++                    raise JournalError(
++                        txn.display, txn.line,
++                        f"transaction does not balance in {code}",
++                    )
++            # Apply the postings one by one.
++            for p in txn.postings:
++                code, amount = p.cur, p.amount
++                key = (p.account, code)
++                own[key] = own.get(key, 0) + amount
++                ok = True
++                name = p.account
++                while True:
++                    rkey = (name, code)
++                    value = rolled.get(rkey, 0) + amount
++                    rolled[rkey] = value
++                    ok = ok and in_range(value)
++                    cut = name.rfind(":")
++                    if cut < 0:
++                        break
++                    name = name[:cut]
++                value = total.get(code, 0) + amount
++                total[code] = value
++                if not (ok and in_range(value)):
++                    raise JournalError(p.display, p.line, "amount too large")
++                if p.lot is not None:
++                    lkey = (p.account, code, p.lot[0], p.lot[1])
++                    quantity = lots.get(lkey, 0) + amount
++                    lots[lkey] = quantity
++                    if quantity < 0:
++                        raise JournalError(
++                            p.display, p.line, "sale exceeds the lot's quantity"
++                        )
++                    if not in_range(quantity):
++                        raise JournalError(p.display, p.line, "amount too large")
++                if p.bal is not None and not p.assign:
++                    actual = own.get((p.account, p.bal_cur), 0)
++                    if actual != p.bal:
++                        raise JournalError(
++                            p.display, p.line,
++                            "balance assertion failed: expected "
++                            f"{self.money(p.bal, p.bal_cur)}, "
++                            f"got {self.money(actual, p.bal_cur)}",
++                        )
++
++    # -- reporting --------------------------------------------------------
++
++    def money(self, value, code):
++        decimals = self.decimals.get(code, DEFAULT_DECIMALS)
++        return f"{format_units(value, decimals)} {code}"
++
++    def money_list(self, sums):
++        return ", ".join(self.money(sums[code], code) for code in sorted(sums))
++
++    def selected(self, opts):
++        """(transaction, posting) pairs in date order that pass the options."""
++        begin, end = opts.begin, opts.end
++        account = opts.account
++        for txn in self.txns:
++            if begin is not None and txn.date < begin:
++                continue
++            if end is not None and txn.date >= end:
++                continue
++            for p in txn.postings:
++                if account is not None and not matches(p.account, account):
++                    continue
++                if opts.filters and not passes(txn, p, opts.filters):
++                    continue
++                yield txn, p
++
++    def report_check(self, opts):
++        count = len(self.txns)
++        return [f"ok: {count} transaction{'' if count == 1 else 's'}"]
++
++    def report_files(self, opts):
++        return [
++            f"{self.file_display[ident]}  {self.file_count[ident]}"
++            for ident in self.file_order
++        ]
++
++    def report_balance(self, opts):
++        sums = {}
++        for _txn, p in self.selected(opts):
++            name = p.account
++            if opts.depth is not None:
++                name = ":".join(name.split(":")[: opts.depth])
++            key = (name, p.cur)
++            sums[key] = sums.get(key, 0) + p.amount
++        out = []
++        totals = {}
++        for name, code in sorted(sums):
++            value = sums[(name, code)]
++            if value == 0:
++                continue
++            out.append(f"{name}  {self.money(value, code)}")
++            totals[code] = totals.get(code, 0) + value
++        for code in sorted(totals):
++            out.append(f"TOTAL  {self.money(totals[code], code)}")
++        return out
++
++    def report_register(self, opts):
++        out = []
++        running = {}
++        if opts.period is None:
++            for txn, p in self.selected(opts):
++                running[p.cur] = running.get(p.cur, 0) + p.amount
++                out.append(
++                    f"{txn.date} {txn.desc} | {p.account} | "
++                    f"{self.money(p.amount, p.cur)} | {self.money_list(running)}"
++                )
++            return out
++        label = None
++        change = {}
++        for txn, p in self.selected(opts):
++            period = period_of(txn.date, opts.period)
++            if period != label:
++                if label is not None:
++                    out.append(self.period_line(label, change, running))
++                label, change = period, {}
++            change[p.cur] = change.get(p.cur, 0) + p.amount
++            running[p.cur] = running.get(p.cur, 0) + p.amount
++        if label is not None:
++            out.append(self.period_line(label, change, running))
++        return out
++
++    def period_line(self, label, change, running):
++        return f"{label} | {self.money_list(change)} | {self.money_list(running)}"
++
++    def report_meta(self, opts):
++        counts = {}
++        for txn, p in self.selected(opts):
++            value = p.meta.get(opts.key, txn.meta.get(opts.key))
++            if value is not None:
++                counts[value] = counts.get(value, 0) + 1
++        return [f"{value}  {counts[value]}" for value in sorted(counts)]
++
++    def report_lots(self, opts):
++        lots = {}
++        for txn, p in self.selected(opts):
++            if p.lot is None:
++                continue
++            key = (p.account, p.cur, p.lot[1], p.lot[0])
++            lots[key] = lots.get(key, 0) + p.amount
++        out = []
++        for key in sorted(lots):
++            quantity = lots[key]
++            if quantity == 0:
++                continue
++            account, code, cost_code, cost = key
++            shown = format_cost(cost, self.decimals.get(cost_code, DEFAULT_DECIMALS))
++            out.append(
++                f"{account}  {self.money(quantity, code)} {{{shown} {cost_code}}}"
++            )
++        return out
++
++    def report_gains(self, opts):
++        out = []
++        for txn, p in self.selected(opts):
++            if p.lot is None or p.price is None:
++                continue
++            code = p.lot[1]
++            basis = -p.weight
++            out.append(
++                f"{txn.date} {txn.desc} | {p.account} | "
++                f"{self.money(p.amount, p.cur)} | "
++                f"basis {self.money(basis, code)} | "
++                f"proceeds {self.money(p.proceeds, code)} | "
++                f"gain {self.money(p.proceeds - basis, code)}"
++            )
++        return out
++
++
++def passes(txn, posting, filters):
++    for key, op, value in filters:
++        actual = posting.meta.get(key, txn.meta.get(key))
++        if op is None:
++            if actual is None:
++                return False
++        elif op == "=":
++            if actual != value:
++                return False
++        elif actual == value:
++            return False
++    return True
++
++
++def period_of(date, period):
++    if period == "month":
++        return date[:7]
++    if period == "quarter":
++        return f"{date[:4]}-Q{(int(date[5:7]) - 1) // 3 + 1}"
++    return date[:4]
++
++
++# --------------------------------------------------------------------------
++# Command line
++
++
++class Options:
++    def __init__(self):
++        self.command = None
++        self.file = None
++        self.account = None
++        self.key = None
++        self.depth = None
++        self.filters = []
++        self.begin = None
++        self.end = None
++        self.period = None
++
++
++# command -> (options it takes, fewest and most arguments after FILE that
++# are not options)
++COMMANDS = {
++    "check": ((), 0, 0),
++    "balance": (("--depth", "--where", "--begin", "--end"), 0, 1),
++    "register": (("--where", "--begin", "--end", "--period"), 1, 1),
++    "meta": (("--where",), 1, 2),
++    "files": ((), 0, 0),
++    "lots": (("--end",), 0, 1),
++    "gains": (("--begin", "--end"), 0, 1),
++}
++
++
++def parse_args(argv):
++    if not argv:
++        raise UsageError("no command")
++    opts = Options()
++    opts.command = argv[0]
++    if opts.command not in COMMANDS:
++        raise UsageError(f"unknown command {opts.command}")
++    allowed, fewest, most = COMMANDS[opts.command]
++    if len(argv) < 2:
++        raise UsageError("missing FILE")
++    opts.file = argv[1]
++    positional = []
++    seen = set()
++    i = 2
++    while i < len(argv):
++        arg = argv[i]
++        i += 1
++        if not arg.startswith("-"):
++            positional.append(arg)
++            continue
++        if arg not in allowed:
++            raise UsageError(f"unknown option {arg}")
++        if i >= len(argv):
++            raise UsageError(f"{arg} needs a value")
++        value = argv[i]
++        i += 1
++        if arg == "--where":
++            m = FILTER_RE.fullmatch(value)
++            if not m:
++                raise UsageError(f"bad --where filter {value}")
++            opts.filters.append(m.groups())
++            continue
++        if arg in seen:
++            raise UsageError(f"{arg} given more than once")
++        seen.add(arg)
++        if arg == "--depth":
++            if not DIGITS_RE.fullmatch(value) or value.strip("0") == "":
++                raise UsageError(f"bad --depth {value}")
++            digits = value.lstrip("0")
++            opts.depth = int(digits) if len(digits) < 19 else 10**18
++        elif arg == "--period":
++            if value not in ("month", "quarter", "year"):
++                raise UsageError(f"bad --period {value}")
++            opts.period = value
++        else:
++            if not valid_date(value):
++                raise UsageError(f"bad {arg} date {value}")
++            if arg == "--begin":
++                opts.begin = value
++            else:
++                opts.end = value
++    if not fewest <= len(positional) <= most:
++        raise UsageError("wrong number of arguments")
++    if opts.command == "meta":
++        opts.key = positional.pop(0)
++        if not KEY_RE.fullmatch(opts.key):
++            raise UsageError(f"bad KEY {opts.key}")
++    if positional:
++        opts.account = positional[0]
++    return opts
++
++
++def emit(stream, text):
++    stream.flush()
++    stream.buffer.write(text.encode("utf-8", "surrogateescape"))
++    stream.buffer.flush()
++
+ 
+-def main() -> None:
+-    sys.exit("not implemented yet")
++def main(argv):
++    # Arguments and file contents are both handled as UTF-8, whatever the
++    # locale, so that filter values compare equal to the journal's text.
++    argv = [os.fsencode(a).decode("utf-8", "surrogateescape") for a in argv]
++    try:
++        opts = parse_args(argv)
++    except UsageError as exc:
++        emit(sys.stderr, f"usage: {exc}\n{USAGE}")
++        return 2
++    journal = Journal()
++    try:
++        journal.load(opts.file)
++    except CannotRead:
++        emit(sys.stderr, f"error: cannot read {opts.file}\n")
++        return 2
++    except JournalError as exc:
++        where = f"{exc.display}: " if exc.display is not None else ""
++        emit(sys.stderr, f"error: {where}line {exc.line}: {exc.message}\n")
++        return 1
++    lines = getattr(journal, "report_" + opts.command)(opts)
++    emit(sys.stdout, "".join(line + "\n" for line in lines))
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.setrecursionlimit(20000)
++    sys.exit(main(sys.argv[1:]))
+diff --git a/tests/harness.py b/tests/harness.py
+new file mode 100644
+index 0000000..8684c60
+--- /dev/null
++++ b/tests/harness.py
+@@ -0,0 +1,29 @@
++"""Run one case (arguments, files, expected output) against main.py."""
++
++import os
++import subprocess
++import sys
++import tempfile
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++MAIN = os.path.join(ROOT, "main.py")
++
++
++def run(args, files=None, stdin=None):
++    """Return (stdout, stderr, exit code) of `main.py ARGS` in a directory
++    holding `files` (name -> text or bytes)."""
++    with tempfile.TemporaryDirectory() as tmp:
++        for name, content in (files or {}).items():
++            path = os.path.join(tmp, name)
++            os.makedirs(os.path.dirname(path), exist_ok=True)
++            if isinstance(content, str):
++                content = content.encode("utf-8")
++            with open(path, "wb") as handle:
++                handle.write(content)
++        proc = subprocess.run(
++            [sys.executable, MAIN, *args],
++            cwd=tmp,
++            input=(stdin or "").encode("utf-8"),
++            capture_output=True,
++        )
++    return proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8"), proc.returncode
+diff --git a/tests/test_cases.py b/tests/test_cases.py
+new file mode 100644
+index 0000000..e504f6b
+--- /dev/null
++++ b/tests/test_cases.py
+@@ -0,0 +1,1178 @@
++"""Cases that follow from README.md beyond the ones in examples/."""
++
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++
++from harness import MAIN, run
++
++J = "j.txt"
++BIG = "9,223,372,036,854,775,807"   # the largest amount, in minor units
++
++
++def journal(*lines):
++    return "".join(line + "\n" for line in lines)
++
++
++OPENING = journal(
++    "2026-01-01 Opening",
++    "  assets:bank  1,000.00 EUR",
++    "  equity:opening",
++)
++
++
++class Base(unittest.TestCase):
++    def ok(self, args, files, stdout):
++        if isinstance(files, str):
++            files = {J: files}
++        out, err, code = run(args, files)
++        self.assertEqual((out, err, code), (stdout, "", 0))
++
++    def fails(self, args, files, prefix, code=1):
++        if isinstance(files, str):
++            files = {J: files}
++        out, err, got = run(args, files)
++        self.assertEqual(out, "")
++        self.assertEqual(got, code, err)
++        self.assertTrue(err.startswith(prefix), err)
++        if code == 1:   # a journal error is exactly one line
++            self.assertEqual(err.count("\n"), 1)
++            self.assertTrue(err.endswith("\n"))
++
++    def error_line(self, text, line, args=("check", J)):
++        self.fails(list(args), text, f"error: line {line}: ")
++
++    def valid(self, text, count=None):
++        out, err, code = run(["check", J], {J: text})
++        self.assertEqual((err, code), ("", 0))
++        if count is not None:
++            noun = "transaction" if count == 1 else "transactions"
++            self.assertEqual(out, f"ok: {count} {noun}\n")
++
++
++class LinesTest(Base):
++    def test_empty_file(self):
++        self.valid("", 0)
++        self.valid("\n\n   \n# c\n  ; indented comment\n;x\n", 0)
++
++    def test_crlf_and_missing_final_newline(self):
++        text = "2026-01-01 A\r\n  a  1.00 EUR\r\n  b\r\n"
++        self.ok(["register", J, "a"], text, "2026-01-01 A | a | 1.00 EUR | 1.00 EUR\n")
++        self.valid("2026-01-01 A\n  a  1.00 EUR\n  b", 1)
++
++    def test_lone_cr_is_not_a_line_ending(self):
++        # a CR at the very end, with no LF after it, stays in the line
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\r", 3)
++        self.ok(
++            ["register", J, "a"],
++            "2026-01-01 A\rB\n  a  1.00 EUR\n  b\n",
++            "2026-01-01 A\rB | a | 1.00 EUR | 1.00 EUR\n",
++        )
++
++    def test_other_separators_do_not_end_lines(self):
++        self.ok(
++            ["register", J, "a"],
++            "2026-01-01 A\u2028B\x0cC\n  a  1.00 EUR\n  b\n",
++            "2026-01-01 A\u2028B\x0cC | a | 1.00 EUR | 1.00 EUR\n",
++        )
++
++    def test_tab_is_not_a_space(self):
++        self.error_line("\t\n", 1)                       # a header, not blank
++        self.error_line("\t# no comment\n", 1)
++        self.error_line("2026-01-01\tA\n  a  1.00 EUR\n  b\n", 1)
++        # a line starting with a tab is a header: it ends the transaction first
++        self.error_line("2026-01-01 A\n\ta  1.00 EUR\n  b\n", 1)
++        self.error_line(OPENING + "\ta  1.00 EUR\n  b\n", 4)
++        self.error_line("2026-01-01 A\n  a\t\t1.00 EUR\n  b\n", 2)
++        self.error_line("2026-01-01 A\n  a  1.00\tEUR\n  b\n", 2)
++        self.error_line("currency\tJPY 0\n", 1)
++
++    def test_posting_indentation(self):
++        self.error_line("2026-01-01 A\n a  1.00 EUR\n  b\n", 2)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n b\n", 3)
++        self.valid("2026-01-01 A\n      a  1.00 EUR\n  b\n", 1)
++
++    def test_posting_outside_transaction(self):
++        self.error_line("  a  1.00 EUR\n", 1)
++        self.error_line("# c\n\n  a\n", 3)
++        self.error_line(OPENING + "currency JPY 0\n  a  1.00 EUR\n", 5)
++        self.error_line("  trip: japan\n", 1)
++
++    def test_blank_and_comment_lines_do_not_end_a_transaction(self):
++        self.valid("2026-01-01 A\n\n  a  1.00 EUR\n# c\n   \n  ; c\n  b\n", 1)
++
++    def test_directive_words(self):
++        self.error_line("currency\n", 1)
++        self.error_line("include\n", 1)
++        self.error_line("include   \n", 1)
++        self.error_line("currencyJPY 0\n", 1)     # a header with a bad date
++        self.error_line("includes x\n", 1)
++
++    def test_line_numbers_count_every_line(self):
++        self.error_line("\n# c\n\n2026-01-01 A\n\n  a  1.00 EUR\n\n  b  x\n", 8)
++
++
++class HeaderTest(Base):
++    def test_dates(self):
++        for date in ("2024-02-29", "2000-02-29", "0001-01-01", "9999-12-31",
++                     "2026-01-31", "2026-04-30"):
++            self.valid(f"{date} A\n  a  1.00 EUR\n  b\n", 1)
++        for date in ("2026-02-29", "1900-02-29", "2100-02-29", "0000-01-01",
++                     "2026-00-10", "2026-13-01", "2026-01-00", "2026-01-32",
++                     "2026-04-31", "2026-1-01", "26-01-01", "2026/01/01",
++                     "2026-01-1", "20260101", "+026-01-01",
++                     "\u0662\u0660\u0662\u0666-01-01"):
++            self.error_line(f"{date} A\n  a  1.00 EUR\n  b\n", 1)
++
++    def test_description(self):
++        self.error_line("2026-01-01\n  a  1.00 EUR\n  b\n", 1)
++        self.error_line("2026-01-01    \n  a  1.00 EUR\n  b\n", 1)
++        self.error_line("2026-01-01x A\n  a  1.00 EUR\n  b\n", 1)
++        self.error_line("2026-01-011 A\n  a  1.00 EUR\n  b\n", 1)
++        self.ok(
++            ["register", J, "a"],
++            "2026-01-01     two  spaces # not a comment | x   \n  a  1.00 EUR\n  b\n",
++            "2026-01-01 two  spaces # not a comment | x | a | 1.00 EUR | 1.00 EUR\n",
++        )
++
++    def test_date_order_is_stable(self):
++        text = journal(
++            "2026-01-02 C", "  a  1.00 EUR", "  b",
++            "2026-01-01 A", "  a  2.00 EUR", "  b",
++            "2026-01-02 D", "  a  4.00 EUR", "  b",
++            "2026-01-01 B", "  a  8.00 EUR", "  b",
++        )
++        self.ok(["register", J, "a"], text, journal(
++            "2026-01-01 A | a | 2.00 EUR | 2.00 EUR",
++            "2026-01-01 B | a | 8.00 EUR | 10.00 EUR",
++            "2026-01-02 C | a | 1.00 EUR | 11.00 EUR",
++            "2026-01-02 D | a | 4.00 EUR | 15.00 EUR",
++        ))
++
++
++class PostingSyntaxTest(Base):
++    def posting(self, text, extra=""):
++        return extra + f"2026-01-01 A\n  {text}\n  b\n"
++
++    def test_account_names(self):
++        for name in ("a", "0", "a-b:c-", "9x:0", "a:b:c:d"):
++            self.valid(self.posting(f"{name}  1.00 EUR"), 1)
++        for name in ("A", ":a", "a::b", "-a", "a:-b", "a_b", "a.b",
++                     "a b", "\u00e9"):
++            self.error_line(self.posting(f"{name}  1.00 EUR"), 2)
++        self.error_line(self.posting("assets:cash 5.00 EUR"), 2)
++
++    def test_numbers(self):
++        good = {
++            "0": "0.00", "-0": "0.00", "-0.00": "0.00", "5": "5.00",
++            "5.5": "5.50", "0.05": "0.05", "-12.5": "-12.50",
++            "1234567": "1,234,567.00", "1,250.00": "1,250.00",
++            "12,345,678": "12,345,678.00", "-1,000": "-1,000.00",
++            "100,000.5": "100,000.50",
++        }
++        for text, shown in good.items():
++            self.ok(["register", J, "a"], self.posting(f"a  {text} EUR"),
++                    f"2026-01-01 A | a | {shown} EUR | {shown} EUR\n")
++        for text in ("12,50.00", "1,2345", "0,500", "00", "01", "007.5", ".5",
++                     "5.", "+5", "--5", "1,000,00", ",500", "1,", "1,,000",
++                     "1.2.3", "1e3", "5.505", "1,0000", "1234,567", "-", "",
++                     "0x10", "1 000", "\u0661"):
++            self.error_line(self.posting(f"a  {text} EUR"), 2)
++
++    def test_decimals(self):
++        self.ok(["balance", J, "a"], self.posting("a  500 JPY", "currency JPY 0\n"),
++                "a  500 JPY\nTOTAL  500 JPY\n")
++        self.error_line(self.posting("a  500.0 JPY", "currency JPY 0\n"), 3)
++        self.ok(["balance", J, "a"],
++                self.posting("a  0.000001 XAU", "currency XAU 6\n"),
++                "a  0.000001 XAU\nTOTAL  0.000001 XAU\n")
++        self.error_line(self.posting("a  0.0000001 XAU", "currency XAU 6\n"), 3)
++        self.ok(["balance", J, "a"], self.posting("a  0.25 BHD", "currency BHD 3\n"),
++                "a  0.250 BHD\nTOTAL  0.250 BHD\n")
++
++    def test_currency_codes(self):
++        for code in ("EURO", "eur", "EU", "E1R", "\u00c9UR", ""):
++            self.error_line(self.posting(f"a  1.00 {code}"), 2)
++
++    def test_shapes(self):
++        for amount in ("1.00", "EUR", "EUR 1.00", "1.00 EUR EUR", "1.00 EUR @",
++                       "1.00 EUR @ 2", "1.00 EUR @ 2 USD x", "1.00 EUR =",
++                       "1.00 EUR = 2", "1.00 EUR = 2 EUR x", "=", "= 5",
++                       "= 5 EUR x", "@ 2 USD", "1.00 EUR @ 2 USD @ 3 GBP",
++                       "1.00 EUR = 1.00 EUR = 1.00 EUR", "= 1.00 EUR @ 2 USD",
++                       "1.00 EUR = 1.00 EUR @ 2 USD", "1.00EUR", "1.00 EUR@2 USD"):
++            self.error_line(self.posting(f"a  {amount}"), 2)
++
++    def test_words_may_be_far_apart(self):
++        text = "2026-01-01 A\n  a     1,000   JPY    @   0.0062   EUR   \n  b\n"
++        self.ok(["balance", J], text,
++                "a  1,000.00 JPY\nb  -6.20 EUR\nTOTAL  -6.20 EUR\nTOTAL  1,000.00 JPY\n")
++
++
++class CurrencyTest(Base):
++    def test_declaration_syntax(self):
++        self.valid("currency  JPY   0   \n", 0)
++        for line in ("currency JPY", "currency JPY 0 0", "currency jpy 0",
++                     "currency JPYX 0", "currency JPY 7", "currency JPY 00",
++                     "currency JPY -1", "currency JPY x", "currency JPY 2.0"):
++            self.error_line(line + "\n", 1)
++        for digit in "0123456":
++            self.valid(f"currency ABC {digit}\n", 0)
++
++    def test_declared_once_and_before_use(self):
++        self.error_line("currency JPY 0\ncurrency JPY 0\n", 2)
++        self.error_line("currency EUR 2\n" + OPENING + "currency EUR 2\n", 5)
++        self.error_line(OPENING + "currency EUR 2\n", 4)
++        self.error_line("2026-01-01 A\n  a  1 USD @ 2 JPY\n  b\ncurrency JPY 0\n", 4)
++        self.error_line(
++            "2026-01-01 A\n  a  1.00 EUR = 0 JPY\n  b\ncurrency JPY 0\n", 4)
++        self.error_line("2026-01-01 A\n  a  = 0 JPY\n  b\ncurrency JPY 0\n", 4)
++        self.error_line(
++            "2026-01-01 A\n  a  1 ACM {2 JPY}\n  b\ncurrency JPY 0\n", 4)
++
++    def test_declaration_ends_the_transaction(self):
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\ncurrency JPY 0\n  b\n", 1)
++
++    def test_use_follows_reading_order_not_date_order(self):
++        text = journal(
++            "2026-02-01 Late", "  a  1.00 USD", "  b",
++            "currency JPY 0",
++            "2026-01-01 Early", "  a  100 JPY", "  b",
++        )
++        self.valid(text, 2)
++
++
++class PriceTest(Base):
++    def cost(self, amount, expected, extra=""):
++        text = extra + f"2026-01-01 A\n  a  {amount}\n  b\n"
++        out, err, code = run(["register", J, "b"], {J: text})
++        self.assertEqual((err, code), ("", 0))
++        self.assertEqual(out.split(" | ")[2], expected)
++
++    def test_half_to_even(self):
++        self.cost("1.00 USD @ 0.125 EUR", "-0.12 EUR")
++        self.cost("1.00 USD @ 0.375 EUR", "-0.38 EUR")
++        self.cost("-1.00 USD @ 0.125 EUR", "0.12 EUR")
++        self.cost("-1.00 USD @ 0.375 EUR", "0.38 EUR")
++        self.cost("1.00 USD @ 0.135 EUR", "-0.14 EUR")
++        self.cost("1.00 USD @ 0.1251 EUR", "-0.13 EUR")
++        self.cost("1.00 USD @ 0.1249 EUR", "-0.12 EUR")
++        self.cost("-1.00 USD @ 0.1251 EUR", "0.13 EUR")
++        self.cost("1.00 USD @ 4.5 JPY", "-4 JPY", "currency JPY 0\n")
++        self.cost("1.00 USD @ 5.5 JPY", "-6 JPY", "currency JPY 0\n")
++        self.cost("0.01 USD @ 0.5 EUR", "0.00 EUR")
++        self.cost("0.03 USD @ 0.5 EUR", "-0.02 EUR")
++        self.cost("1,000 JPY @ 0.0062 EUR", "-6.20 EUR", "currency JPY 0\n")
++        self.cost("3 JPY @ 0.000001 XAU", "-0.000003 XAU",
++                  "currency JPY 0\ncurrency XAU 6\n")
++        self.cost("1.00 USD @ 1,000 EUR", "-1,000.00 EUR")
++        self.cost("2.00 USD @ 0 EUR", "0.00 EUR")
++
++    def test_price_syntax(self):
++        for amount in ("1.00 USD @ -1 EUR", "1.00 USD @ 1.0000001 EUR",
++                       "1.00 USD @ 1 USD", "1.00 USD @ 01 EUR", "1.00 USD @ x EUR",
++                       "1.00 USD @ 1 eur"):
++            self.error_line(f"2026-01-01 A\n  a  {amount}\n  b\n", 2)
++
++    def test_account_receives_the_amount(self):
++        text = "2026-01-01 A\n  a  100.00 USD @ 0.92 EUR\n  b  -92.00 EUR\n"
++        self.ok(["balance", J], text,
++                "a  100.00 USD\nb  -92.00 EUR\nTOTAL  -92.00 EUR\nTOTAL  100.00 USD\n")
++
++
++class TransactionTest(Base):
++    def test_posting_count(self):
++        self.error_line("2026-01-01 A\n", 1)
++        self.error_line("2026-01-01 A\n  a  0.00 EUR\n", 1)
++        self.error_line("2026-01-01 A\n  a  0.00 EUR\n  k: v\n", 1)
++        self.error_line("# c\n2026-01-01 A\n  a\n2026-01-02 B\n  a\n  b\n", 2)
++
++    def test_missing_amounts(self):
++        self.error_line("2026-01-01 A\n  a\n  b\n", 1)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n  c\n", 1)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b  1.00 USD\n  c\n", 1)
++        # two currencies among the others, even when one sums to zero
++        self.error_line(
++            "2026-01-01 A\n  a  1.00 EUR\n  b  1.00 USD\n  b  -1.00 USD\n  c\n", 1)
++        self.ok(["register", J, "b"], "2026-01-01 A\n  a  0.00 EUR\n  b\n",
++                "2026-01-01 A | b | 0.00 EUR | 0.00 EUR\n")
++        self.ok(["register", J, "b"],
++                "2026-01-01 A\n  b\n  a  1.00 EUR\n  a  2.50 EUR\n",
++                "2026-01-01 A | b | -3.50 EUR | -3.50 EUR\n")
++
++    def test_zero_sum(self):
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b  -1.00 USD\n", 1)
++        self.valid(
++            "2026-01-01 A\n  a  1.00 EUR\n  b  -1.00 EUR\n"
++            "  c  2 USD\n  d  -2 USD\n", 1)
++        self.error_line("\n2026-01-01 A\n  a  1.00 USD @ 0.50 EUR\n  b  -1.00 USD\n", 2)
++
++    def test_checked_when_it_ends_before_the_ending_line(self):
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n2026-13-01 B\n", 1)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\ncurrency x\n", 1)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\ninclude nope\n", 1)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b  x\n", 3)
++
++    def test_reading_errors_win_over_settling_errors(self):
++        self.error_line(
++            "2026-01-01 A\n  a  1.00 EUR\n  b  -2.00 EUR\n"
++            "2026-01-02 B\n  a  1.00 EUR\n", 4)
++        self.error_line(
++            "2026-01-01 A\n  a  1.00 EUR = 5.00 EUR\n  b\n"
++            "currency EUR 2\n", 4)
++
++    def test_settling_errors_follow_date_order(self):
++        text = journal(
++            "2026-01-02 B", "  a  1.00 EUR", "  b  -2.00 EUR",
++            "2026-01-01 A", "  a  1.00 EUR", "  b  -3.00 EUR",
++        )
++        self.error_line(text, 4)
++
++
++class LimitTest(Base):
++    def test_number_range(self):
++        self.valid(f"currency XXX 0\n2026-01-01 A\n  a  {BIG} XXX\n  b\n", 1)
++        self.valid(f"currency XXX 0\n2026-01-01 A\n  a  -{BIG} XXX\n  b\n", 1)
++        self.error_line(
++            "currency XXX 0\n2026-01-01 A\n"
++            "  a  9,223,372,036,854,775,808 XXX\n  b\n", 3)
++        self.error_line(
++            "currency XXX 0\n2026-01-01 A\n"
++            "  a  -9,223,372,036,854,775,808 XXX\n  b\n", 3)
++        self.valid("2026-01-01 A\n  a  92,233,720,368,547,758.07 EUR\n  b\n", 1)
++        self.error_line("2026-01-01 A\n  a  92,233,720,368,547,758.08 EUR\n  b\n", 2)
++        self.error_line("2026-01-01 A\n  a  " + "9" * 5000 + " EUR\n  b\n", 2)
++
++    def test_price_range(self):
++        self.valid("2026-01-01 A\n  a  0.00 USD @ 9,223,372,036,854.775807 EUR\n  b\n")
++        self.error_line(
++            "2026-01-01 A\n  a  0.00 USD @ 9,223,372,036,854.775808 EUR\n  b\n", 2)
++
++    def test_balance_range(self):
++        self.error_line(
++            "2026-01-01 A\n  a  = 92,233,720,368,547,758.08 EUR\n  b\n", 2)
++
++    def test_cost_range_is_a_reading_error(self):
++        text = journal(
++            "2026-01-02 Unbalanced", "  a  1.00 EUR", "  b  -2.00 EUR",
++            "2026-01-03 Huge", "  a  90,000,000,000,000,000.00 USD @ 2 EUR", "  b",
++        )
++        self.error_line(text, 5)
++
++    def test_running_sum_uses_the_header_line(self):
++        text = journal(
++            "currency XXX 0", "",
++            "2026-01-01 A",
++            f"  a  {BIG} XXX",
++            "  b  1 XXX",
++            f"  c  -{BIG} XXX",
++            "  d  -1 XXX",
++        )
++        self.error_line(text, 3)
++
++    def test_assigned_amount_range_uses_the_posting_line(self):
++        text = journal(
++            "currency XXX 0",
++            "2026-01-01 A", f"  a  -{BIG} XXX", "  b",
++            "2026-01-02 B", "  x  0 XXX", "  a  = 1 XXX", "  c",
++        )
++        self.error_line(text, 7)
++
++    def test_balance_ranges_use_the_posting_line(self):
++        head = "currency XXX 0\n2026-01-01 A\n" + f"  a:x  {BIG} XXX\n  b:x\n"
++        # the account itself
++        self.error_line(head + "2026-01-02 B\n  c  -1 XXX\n  a:x  1 XXX\n", 7)
++        # a parent account
++        self.error_line(head + "2026-01-02 B\n  c  -1 XXX\n  a:y  1 XXX\n", 7)
++        self.error_line(head + "2026-01-02 B\n  b:z:w  -1 XXX\n  c  1 XXX\n", 6)
++        # the whole journal: no account is out of range, their total is
++        text = journal(
++            "currency XXX 0", "currency YYY 0",
++            "2026-01-01 A", f"  a  {BIG} XXX @ 0 YYY", "  b  0 YYY",
++            "2026-01-02 B", "  c  1 XXX @ 0 YYY", "  b  0 YYY",
++        )
++        self.error_line(text, 7)
++
++    def test_range_is_checked_in_date_order(self):
++        text = journal(
++            "currency XXX 0",
++            "2026-01-03 C", "  a  -5 XXX", "  b",
++            "2026-01-02 B", "  a  1 XXX", "  b",
++            "2026-01-01 A", f"  a  {BIG} XXX", "  b",
++        )
++        self.error_line(text, 6)
++
++
++class AssertionTest(Base):
++    def test_assertion_sees_only_exact_account(self):
++        text = journal(
++            "2026-01-01 A", "  a:sub  5.00 EUR", "  a  1.00 EUR = 1.00 EUR", "  b",
++        )
++        self.valid(text, 1)
++        self.error_line(journal(
++            "2026-01-01 A", "  a:sub  5.00 EUR", "  a  1.00 EUR = 6.00 EUR", "  b",
++        ), 3)
++
++    def test_assertion_in_another_currency(self):
++        self.valid(journal(
++            "2026-01-01 A", "  a  5.00 USD", "  b",
++            "2026-01-02 B", "  a  1.00 EUR = 5.00 USD", "  b",
++            "2026-01-03 C", "  a  1.00 EUR = 0 GBP", "  b",
++        ), 3)
++        self.error_line(journal(
++            "2026-01-01 A", "  a  1.00 EUR = 1 USD", "  b",
++        ), 2)
++
++    def test_assertion_sees_earlier_postings_only(self):
++        self.valid(journal(
++            "2026-01-01 A", "  a  1.00 EUR = 1.00 EUR", "  a  2.00 EUR = 3.00 EUR",
++            "  b",
++        ), 1)
++        self.error_line(journal(
++            "2026-01-01 A", "  a  1.00 EUR = 3.00 EUR", "  a  2.00 EUR", "  b",
++        ), 2)
++
++    def test_assertion_follows_date_order(self):
++        self.error_line(journal(
++            "2026-01-02 B", "  a  1.00 EUR = 1.00 EUR", "  b",
++            "2026-01-01 A", "  a  1.00 EUR", "  b",
++        ), 2)
++
++    def test_assertion_decimals_follow_code3(self):
++        self.error_line(journal(
++            "currency JPY 0", "2026-01-01 A", "  a  1.00 EUR = 0.0 JPY", "  b",
++        ), 3)
++        self.valid(journal(
++            "currency BHD 3", "2026-01-01 A", "  a  1.00 EUR = 0.000 BHD", "  b",
++        ), 1)
++
++    def test_assertion_after_the_range_check(self):
++        text = journal(
++            "currency XXX 0",
++            "2026-01-01 A", f"  a  {BIG} XXX", "  b",
++            "2026-01-02 B", "  a  1 XXX = 5 XXX", "  c",
++        )
++        self.error_line(text, 6)
++
++    def test_assignment(self):
++        text = journal(
++            "2026-01-01 A", "  a  10.00 EUR", "  b",
++            "2026-01-02 B", "  a  = 10.00 EUR", "  a  = -2.50 EUR", "  c",
++        )
++        self.ok(["register", J, "a"], text, journal(
++            "2026-01-01 A | a | 10.00 EUR | 10.00 EUR",
++            "2026-01-02 B | a | 0.00 EUR | 10.00 EUR",
++            "2026-01-02 B | a | -12.50 EUR | -2.50 EUR",
++        ))
++        self.ok(["balance", J, "c"], text, "c  12.50 EUR\nTOTAL  12.50 EUR\n")
++
++    def test_assignment_counts_earlier_postings_of_its_transaction(self):
++        text = journal(
++            "2026-01-01 A", "  a  4.00 EUR", "  a  = 10.00 EUR", "  b",
++        )
++        self.ok(["register", J, "a"], text, journal(
++            "2026-01-01 A | a | 4.00 EUR | 4.00 EUR",
++            "2026-01-01 A | a | 6.00 EUR | 10.00 EUR",
++        ))
++
++    def test_assignment_ignores_sub_accounts_and_other_currencies(self):
++        text = journal(
++            "2026-01-01 A", "  a:sub  4.00 EUR", "  a  3.00 USD", "  a  = 10.00 EUR",
++            "  b  -14.00 EUR", "  b  -3.00 USD",
++        )
++        self.valid(text, 1)
++
++    def test_assignment_follows_date_order(self):
++        text = journal(
++            "2026-01-02 B", "  a  = 10.00 EUR", "  b",
++            "2026-01-01 A", "  a  4.00 EUR", "  b",
++        )
++        self.ok(["register", J, "b"], text, journal(
++            "2026-01-01 A | b | -4.00 EUR | -4.00 EUR",
++            "2026-01-02 B | b | -6.00 EUR | -10.00 EUR",
++        ))
++
++    def test_assignments_only(self):
++        self.valid("2026-01-01 A\n  a  = 0 EUR\n  b  = 0.00 EUR\n", 1)
++        self.error_line("2026-01-01 A\n  a  = 1 EUR\n  b  = 0.00 EUR\n", 1)
++
++    def test_missing_amount_before_assignment_to_same_account(self):
++        self.error_line(journal(
++            "", "2026-01-01 A", "  a", "  b  1.00 EUR", "  a  = 5.00 EUR",
++        ), 2)
++        # reading error: it wins over an earlier settling error
++        self.error_line(journal(
++            "2026-01-01 A", "  a  1.00 EUR", "  b  -2.00 EUR",
++            "2026-01-02 B", "  a", "  b  1.00 EUR", "  a  = 5.00 EUR",
++        ), 4)
++        self.ok(["register", J, "a"], journal(
++            "2026-01-01 A", "  a  = 5.00 EUR", "  b  1.00 EUR", "  a",
++        ), journal(
++            "2026-01-01 A | a | 5.00 EUR | 5.00 EUR",
++            "2026-01-01 A | a | -6.00 EUR | -1.00 EUR",
++        ))
++        self.valid(journal(
++            "2026-01-01 A", "  a", "  b  = 5.00 EUR", "  a:sub  = 1.00 EUR",
++        ), 1)
++
++    def test_inferred_amount_with_assertion_is_not_a_shape(self):
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b  = \n", 3)
++
++
++class MetadataTest(Base):
++    def test_first_word_decides(self):
++        # no space after the colon: a posting to the account trip:japan
++        self.ok(["balance", J, "trip"],
++                "2026-01-01 A\n  trip:japan\n  a  1.00 EUR\n",
++                "trip:japan  -1.00 EUR\nTOTAL  -1.00 EUR\n")
++        self.error_line("2026-01-01 A\n  assets:cash:  5.00 EUR\n  b\n", 2)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n  Key: v\n", 4)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n  1k: v\n", 4)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n  : v\n", 4)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n  k:\n", 4)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n  k:    \n", 4)
++        self.error_line("2026-01-01 A\n  a  1.00 EUR\n  b\n k: v\n", 4)
++
++    def test_values(self):
++        text = journal(
++            "2026-01-01 A",
++            "  note:    two  words: and # more   ",
++            "  a  1.00 EUR", "  b",
++        )
++        self.ok(["meta", J, "note"], text, "two  words: and # more  2\n")
++        self.ok(["balance", J, "a", "--where", "note=two  words: and # more"], text,
++                "a  1.00 EUR\nTOTAL  1.00 EUR\n")
++
++    def test_ownership_and_override(self):
++        text = journal(
++            "2026-01-01 A",
++            "  trip: japan",
++            "  k1: t",
++            "  a  1.00 EUR",
++            "          trip: korea",
++            "  who: ana",
++            "  b",
++            "  c  0.00 EUR",
++            "  who: ben",
++        )
++        self.ok(["meta", J, "trip"], text, "japan  2\nkorea  1\n")
++        self.ok(["meta", J, "who"], text, "ana  1\nben  1\n")
++        self.ok(["meta", J, "k1"], text, "t  3\n")
++        self.ok(["meta", J, "none"], text, "")
++        self.ok(["meta", J, "trip", "c"], text, "japan  1\n")
++        self.ok(["meta", J, "c", "trip"], text, "")
++        self.ok(["meta", J, "trip", "--where", "who"], text, "japan  1\nkorea  1\n")
++        self.ok(["meta", J, "--where", "who!=ana", "trip", "--where", "trip=japan"],
++                text, "japan  2\n")
++
++    def test_duplicates(self):
++        self.error_line(journal(
++            "2026-01-01 A", "  a  1.00 EUR", "  k: v", "  k: v", "  b",
++        ), 4)
++        self.valid(journal(
++            "2026-01-01 A", "  k: t", "  a  1.00 EUR", "  k: v", "  b", "  k: w",
++        ), 1)
++
++    def test_metadata_is_not_a_posting(self):
++        self.error_line("2026-01-01 A\n  k: v\n  a  0.00 EUR\n  j: w\n", 1)
++
++    def test_sorted_by_code_point(self):
++        text = journal(
++            "2026-01-01 A",
++            "  a  1.00 EUR", "  k: b",
++            "  a  1.00 EUR", "  k: B",
++            "  a  1.00 EUR", "  k: \u00e9",
++            "  a  1.00 EUR", "  k: 10",
++            "  a  1.00 EUR", "  k: 9",
++            "  a  1.00 EUR", "  k: \U0001f600",
++            "  a  1.00 EUR", "  k: \uff5e",
++            "  b",
++        )
++        self.ok(["meta", J, "k"], text,
++                "10  1\n9  1\nB  1\nb  1\n\u00e9  1\n\uff5e  1\n\U0001f600  1\n")
++
++    def test_filters(self):
++        text = journal(
++            "2026-01-01 A", "  a  1.00 EUR", "  k: x=y", "  a  2.00 EUR", "  k: !=z",
++            "  a  4.00 EUR", "  b",
++        )
++
++        def total(flt):
++            out, err, code = run(["balance", J, "a", "--where", flt], {J: text})
++            self.assertEqual((err, code), ("", 0))
++            return out.splitlines()[-1] if out else ""
++
++        self.assertEqual(total("k"), "TOTAL  3.00 EUR")
++        self.assertEqual(total("k=x=y"), "TOTAL  1.00 EUR")
++        self.assertEqual(total("k!=x=y"), "TOTAL  6.00 EUR")
++        self.assertEqual(total("k=!=z"), "TOTAL  2.00 EUR")
++        self.assertEqual(total("k=x"), "")
++        self.assertEqual(total("j"), "")
++        self.assertEqual(total("j!=1"), "TOTAL  7.00 EUR")
++
++
++class ReportTest(Base):
++    TEXT = journal(
++        "currency JPY 0",
++        "2026-01-01 A",
++        "  assets:bank:checking  100.00 EUR",
++        "  assets:bank:savings  -100.00 EUR",
++        "  assets-old  5.00 EUR",
++        "  assets0  7.00 EUR",
++        "  assets:cash  300 JPY",
++        "  assets  1.00 EUR",
++        "  equity  -13.00 EUR",
++        "  equity  -300 JPY",
++    )
++
++    def test_balance_sorting_and_matching(self):
++        self.ok(["balance", J], self.TEXT, journal(
++            "assets  1.00 EUR",
++            "assets-old  5.00 EUR",
++            "assets0  7.00 EUR",
++            "assets:bank:checking  100.00 EUR",
++            "assets:bank:savings  -100.00 EUR",
++            "assets:cash  300 JPY",
++            "equity  -13.00 EUR",
++            "equity  -300 JPY",
++            "TOTAL  0.00 EUR",
++            "TOTAL  0 JPY",
++        ))
++        self.ok(["balance", J, "assets"], self.TEXT, journal(
++            "assets  1.00 EUR",
++            "assets:bank:checking  100.00 EUR",
++            "assets:bank:savings  -100.00 EUR",
++            "assets:cash  300 JPY",
++            "TOTAL  1.00 EUR",
++            "TOTAL  300 JPY",
++        ))
++        self.ok(["balance", J, "assets:bank"], self.TEXT, journal(
++            "assets:bank:checking  100.00 EUR",
++            "assets:bank:savings  -100.00 EUR",
++            "TOTAL  0.00 EUR",
++        ))
++        for account in ("asset", "assets:", "nothing", "Assets", ""):
++            self.ok(["balance", J, account], self.TEXT, "")
++
++    def test_balance_depth(self):
++        self.ok(["balance", J, "--depth", "2", "assets"], self.TEXT, journal(
++            "assets  1.00 EUR",
++            "assets:cash  300 JPY",
++            "TOTAL  1.00 EUR",
++            "TOTAL  300 JPY",
++        ))
++        self.ok(["balance", J, "assets:bank", "--depth", "1"], self.TEXT, "")
++        self.ok(["balance", J, "--depth", "1", "assets:cash"], self.TEXT,
++                "assets  300 JPY\nTOTAL  300 JPY\n")
++        self.ok(["balance", J, "--depth", "007", "equity"], self.TEXT,
++                "equity  -13.00 EUR\nequity  -300 JPY\nTOTAL  -13.00 EUR\nTOTAL  -300 JPY\n")
++        self.ok(["balance", J, "equity", "--depth", "9" * 40], self.TEXT,
++                "equity  -13.00 EUR\nequity  -300 JPY\nTOTAL  -13.00 EUR\nTOTAL  -300 JPY\n")
++
++    def test_number_format(self):
++        text = journal(
++            "currency BHD 3", "currency JPY 0", "currency XAU 6",
++            "2026-01-01 A",
++            "  a  1234567.89 EUR", "  b  -0.5 EUR", "  c  1500 JPY", "  d  0.25 BHD",
++            "  e  -1234.5 XAU", "  f  999 JPY", "  g  1000 JPY", "  h  -0.07 EUR",
++            "  z  -1234567.32 EUR", "  z  -3499 JPY", "  z  -0.25 BHD",
++            "  z  1234.5 XAU",
++        )
++        self.ok(["balance", J, "--depth", "1"], text, journal(
++            "a  1,234,567.89 EUR", "b  -0.50 EUR", "c  1,500 JPY", "d  0.250 BHD",
++            "e  -1,234.500000 XAU", "f  999 JPY", "g  1,000 JPY", "h  -0.07 EUR",
++            "z  -0.250 BHD", "z  -1,234,567.32 EUR", "z  -3,499 JPY",
++            "z  1,234.500000 XAU",
++            "TOTAL  0.000 BHD", "TOTAL  0.00 EUR", "TOTAL  0 JPY",
++            "TOTAL  0.000000 XAU",
++        ))
++
++    def test_register(self):
++        text = journal(
++            "currency JPY 0",
++            "2026-02-01 B", "  a:x  -5.00 EUR", "  a:y  100 JPY @ 0.05 EUR",
++            "2026-01-01 A", "  a:x  5.00 EUR", "  b",
++        )
++        self.ok(["register", J, "a"], text, journal(
++            "2026-01-01 A | a:x | 5.00 EUR | 5.00 EUR",
++            "2026-02-01 B | a:x | -5.00 EUR | 0.00 EUR",
++            "2026-02-01 B | a:y | 100 JPY | 0.00 EUR, 100 JPY",
++        ))
++        self.ok(["register", J, "zzz"], text, "")
++        self.ok(["register", J, "a", "--begin", "2026-02-01"], text, journal(
++            "2026-02-01 B | a:x | -5.00 EUR | -5.00 EUR",
++            "2026-02-01 B | a:y | 100 JPY | -5.00 EUR, 100 JPY",
++        ))
++        self.ok(["register", J, "--end", "2026-02-01", "a"], text,
++                "2026-01-01 A | a:x | 5.00 EUR | 5.00 EUR\n")
++        self.ok(["register", J, "a", "--begin", "2026-03-01", "--end", "2026-01-01"],
++                text, "")
++
++    def test_periods(self):
++        text = journal(
++            "currency JPY 0",
++            "2026-12-31 D", "  a  1.00 EUR", "  b",
++            "2025-12-31 A", "  a  2.00 EUR", "  b",
++            "2026-01-01 B", "  a  -2.00 EUR", "  a  7 JPY", "  b  2.00 EUR",
++            "  b  -7 JPY",
++            "2026-03-31 C", "  a  -7 JPY", "  a  7 JPY", "  b  0 JPY",
++            "2026-04-01 C", "  a  4.00 USD", "  b",
++            "0001-07-09 Old", "  a  0.00 EUR", "  b",
++        )
++        self.ok(["register", J, "a", "--period", "month"], text, journal(
++            "0001-07 | 0.00 EUR | 0.00 EUR",
++            "2025-12 | 2.00 EUR | 2.00 EUR",
++            "2026-01 | -2.00 EUR, 7 JPY | 0.00 EUR, 7 JPY",
++            "2026-03 | 0 JPY | 0.00 EUR, 7 JPY",
++            "2026-04 | 4.00 USD | 0.00 EUR, 7 JPY, 4.00 USD",
++            "2026-12 | 1.00 EUR | 1.00 EUR, 7 JPY, 4.00 USD",
++        ))
++        self.ok(["register", J, "--period", "quarter", "a"], text, journal(
++            "0001-Q3 | 0.00 EUR | 0.00 EUR",
++            "2025-Q4 | 2.00 EUR | 2.00 EUR",
++            "2026-Q1 | -2.00 EUR, 7 JPY | 0.00 EUR, 7 JPY",
++            "2026-Q2 | 4.00 USD | 0.00 EUR, 7 JPY, 4.00 USD",
++            "2026-Q4 | 1.00 EUR | 1.00 EUR, 7 JPY, 4.00 USD",
++        ))
++        self.ok(["register", J, "a", "--period", "year", "--begin", "2025-01-01"],
++                text, journal(
++            "2025 | 2.00 EUR | 2.00 EUR",
++            "2026 | -1.00 EUR, 7 JPY, 4.00 USD | 1.00 EUR, 7 JPY, 4.00 USD",
++        ))
++        self.ok(["register", J, "nope", "--period", "year"], text, "")
++
++    def test_balance_date_range(self):
++        text = journal(
++            "2026-01-02 B", "  a  = 10.00 EUR", "  b",
++            "2026-01-01 A", "  a  4.00 EUR", "  b",
++        )
++        # the assigned amount comes from the whole file, not from the range
++        self.ok(["balance", J, "--begin", "2026-01-02"], text,
++                "a  6.00 EUR\nb  -6.00 EUR\nTOTAL  0.00 EUR\n")
++        self.ok(["balance", J, "--end", "2026-01-02", "--begin", "2026-01-01"], text,
++                "a  4.00 EUR\nb  -4.00 EUR\nTOTAL  0.00 EUR\n")
++        self.ok(["balance", J, "--end", "2026-01-01"], text, "")
++
++    def test_reports_need_a_valid_file(self):
++        bad = "2026-01-01 A\n  a  1.00 EUR\n  b  -2.00 EUR\n"
++        for args in (["balance", J], ["register", J, "a"], ["meta", J, "k"],
++                     ["files", J], ["lots", J], ["gains", J],
++                     ["balance", J, "zzz"], ["balance", J, "--end", "2000-01-01"]):
++            self.error_line(bad, 1, args)
++
++
++class LotTest(Base):
++    HEAD = "currency ACM 0\n"
++
++    def test_lot_identity(self):
++        text = self.HEAD + journal(
++            "2026-01-01 Buy",
++            "  x:b  10 ACM {150 EUR}",
++            "  x:b  5 ACM {150.000000 EUR}",
++            "  x:b  1 ACM {150.5 EUR}",
++            "  x:b  2 ACM {1,500.123456 EUR}",
++            "  x:b  3 ACM {150 USD}",
++            "  x:a  4 ACM {0.0062 EUR}",
++            "  x:b  7 ACM",
++            "  x:b  5 ABC {150 EUR}",
++            "  x:b  -7 ACM",
++            "  cash  -6,150.77 EUR",
++            "  cash  -450.00 USD",
++        )
++        self.ok(["lots", J], text, journal(
++            "x:a  4 ACM {0.0062 EUR}",
++            "x:b  5.00 ABC {150.00 EUR}",
++            "x:b  15 ACM {150.00 EUR}",
++            "x:b  1 ACM {150.50 EUR}",
++            "x:b  2 ACM {1,500.123456 EUR}",
++            "x:b  3 ACM {150.00 USD}",
++        ))
++        self.ok(["lots", J, "x:a"], text, "x:a  4 ACM {0.0062 EUR}\n")
++        self.ok(["lots", J, "x:b", "--end", "2026-01-01"], text, "")
++        self.ok(["lots", J, "nope"], text, "")
++
++    def test_cost_format_follows_the_cost_currency(self):
++        text = journal(
++            "currency ACM 0", "currency JPY 0", "currency XAU 6",
++            "2026-01-01 Buy",
++            "  b  1 ACM {1,500.5 JPY}",
++            "  b  1 ACM {1500 JPY}",
++            "  b  1 ACM {2 XAU}",
++            "  c  0 JPY", "  c  -3,000 JPY", "  c  -2 XAU",
++        )
++        self.ok(["lots", J], text, journal(
++            "b  1 ACM {1,500 JPY}",
++            "b  1 ACM {1,500.5 JPY}",
++            "b  1 ACM {2.000000 XAU}",
++        ))
++
++    def test_lot_syntax(self):
++        for amount in ("1 ACM {150 EUR", "1 ACM {150 EUR }", "1 ACM { 150 EUR}",
++                       "1 ACM {150EUR}", "1 ACM {150} EUR", "1 ACM {-150 EUR}",
++                       "1 ACM {150.0000001 EUR}", "1 ACM {150 ACM}", "1 ACM {150 eur}",
++                       "{150 EUR}", "1 ACM @ 170 EUR {150 EUR}", "1 ACM {}",
++                       "1 ACM {150 EUR} {150 EUR}", "1 ACM {150 EUR}}"):
++            self.error_line(self.HEAD + f"2026-01-01 A\n  a  {amount}\n  b\n", 3)
++
++    def test_price_only_on_sales_in_the_lot_currency(self):
++        buy = self.HEAD + "2026-01-01 Buy\n  a  10 ACM {150 EUR}\n  b\n"
++        self.error_line(buy + "2026-01-02 S\n  a  1 ACM {150 EUR} @ 170 EUR\n  b\n", 6)
++        self.error_line(buy + "2026-01-02 S\n  a  0 ACM {150 EUR} @ 170 EUR\n  b\n", 6)
++        self.error_line(buy + "2026-01-02 S\n  a  -0 ACM {150 EUR} @ 170 EUR\n  b\n", 6)
++        self.error_line(buy + "2026-01-02 S\n  a  -1 ACM {150 EUR} @ 170 USD\n  b\n", 6)
++        self.error_line(buy + "2026-01-02 S\n  a  -1 ACM {150 EUR} @ 170 ACM\n  b\n", 6)
++        self.valid(buy + "2026-01-02 S\n  a  -1 ACM {150 EUR} @ 170 EUR\n  b\n", 2)
++        # a line rule, so a reading error: it wins over the earlier oversale
++        self.error_line(
++            self.HEAD + "2026-01-01 S\n  a  -1 ACM {150 EUR}\n  b\n"
++            "2026-01-02 S\n  a  1 ACM {150 EUR} @ 170 EUR\n  b\n", 6)
++
++    def test_weight_is_the_basis(self):
++        text = self.HEAD + journal(
++            "2026-01-01 Buy", "  a  3 ACM {0.125 EUR}", "  b",
++            "2026-01-02 Sell", "  a  -1 ACM {0.125 EUR} @ 0.375 EUR", "  b",
++            "2026-01-03 Sell", "  a  -1 ACM {0.125 EUR} @ 0.005 EUR", "  b",
++        )
++        self.ok(["register", J, "b"], text, journal(
++            "2026-01-01 Buy | b | -0.38 EUR | -0.38 EUR",
++            "2026-01-02 Sell | b | 0.12 EUR | -0.26 EUR",
++            "2026-01-03 Sell | b | 0.12 EUR | -0.14 EUR",
++        ))
++        self.ok(["gains", J], text, journal(
++            "2026-01-02 Sell | a | -1 ACM | basis 0.12 EUR | proceeds 0.38 EUR | "
++            "gain 0.26 EUR",
++            "2026-01-03 Sell | a | -1 ACM | basis 0.12 EUR | proceeds 0.00 EUR | "
++            "gain -0.12 EUR",
++        ))
++        self.ok(["lots", J], text, "a  1 ACM {0.125 EUR}\n")
++
++    def test_oversale_follows_date_order(self):
++        text = self.HEAD + journal(
++            "2026-02-01 Sell", "  a  -4 ACM {150 EUR}", "  b",
++            "2026-01-01 Buy", "  a  4 ACM {150.00 EUR}", "  b",
++        )
++        self.ok(["lots", J], text, "")
++        self.ok(["lots", J, "--end", "2026-02-01"], text, "a  4 ACM {150.00 EUR}\n")
++        self.error_line(self.HEAD + journal(
++            "2026-01-01 Sell", "  a  -4 ACM {150 EUR}", "  b",
++            "2026-02-01 Buy", "  a  4 ACM {150.00 EUR}", "  b",
++        ), 3)
++
++    def test_lots_are_separate(self):
++        buy = self.HEAD + "2026-01-01 Buy\n  a  4 ACM {150 EUR}\n  a  9 ACM\n  b  -600.00 EUR\n  c  -9 ACM\n"
++        self.error_line(buy + "2026-01-02 S\n  a  -1 ACM {151 EUR}\n  b\n", 8)
++        self.error_line(buy + "2026-01-02 S\n  a  -1 ACM {150 USD}\n  b\n", 8)
++        self.error_line(buy + "2026-01-02 S\n  a:x  -1 ACM {150 EUR}\n  b\n", 8)
++        self.error_line(buy + "2026-01-02 S\n  a  -5 ACM {150 EUR}\n  b\n", 8)
++        self.valid(buy + "2026-01-02 S\n  a  -4 ACM {150.0 EUR}\n  b\n", 2)
++        # plain postings and plain prices never touch lots
++        self.valid(buy + "2026-01-02 S\n  a  -50 ACM\n  c  50 ACM\n", 2)
++        self.valid(buy + "2026-01-02 S\n  a  -50 ACM @ 1 EUR\n  b\n", 2)
++
++    def test_lot_before_assertion(self):
++        text = self.HEAD + journal(
++            "2026-01-01 Sell", "  a  -1 ACM {150 EUR} = 5 ACM", "  b",
++        )
++        self.error_line(text, 3)
++        self.valid(self.HEAD + journal(
++            "2026-01-01 Buy", "  a  2 ACM {150 EUR} = 2 ACM", "  b",
++            "2026-01-02 Sell", "  a  -1 ACM {150 EUR} @ 170 EUR = 1 ACM",
++            "  b  = 0 EUR", "  c",
++        ), 2)
++
++    def test_gains(self):
++        text = self.HEAD + journal(
++            "2026-03-01 Sell B", "  x:b  -2 ACM {150.00 EUR} @ 1,170.5 EUR",
++            "  x:c  -1 ACM {100 EUR}", "  bank",
++            "2026-01-01 Buy", "  x:b  10 ACM {150.00 EUR}", "  x:c  10 ACM {100 EUR}",
++            "  bank",
++            "2026-02-01 Sell A", "  x:c  -3 ACM {100 EUR} @ 90 EUR", "  bank",
++        )
++        a = "2026-02-01 Sell A | x:c | -3 ACM | basis 300.00 EUR | proceeds 270.00 EUR | gain -30.00 EUR\n"
++        b = "2026-03-01 Sell B | x:b | -2 ACM | basis 300.00 EUR | proceeds 2,341.00 EUR | gain 2,041.00 EUR\n"
++        self.ok(["gains", J], text, a + b)
++        self.ok(["gains", J, "x:b"], text, b)
++        self.ok(["gains", J, "--begin", "2026-02-02"], text, b)
++        self.ok(["gains", J, "--end", "2026-03-01", "x"], text, a)
++        self.ok(["gains", J, "--end", "2026-02-01"], text, "")
++        self.ok(["gains", J, "bank"], text, "")
++
++    def test_lot_quantity_range(self):
++        text = journal(
++            "currency XXX 0",
++            "2026-01-01 A", f"  a  {BIG} XXX {{0 EUR}}", f"  a  -{BIG} XXX @ 0 EUR",
++            "  b  0.00 EUR",
++            "2026-01-02 B", "  a  1 XXX {0 EUR}", "  b  0.00 EUR",
++        )
++        self.error_line(text, 7)
++
++    def test_proceeds_range(self):
++        text = journal(
++            "2026-01-01 A", "  a  90,000,000,000,000,000.00 XXX {0 EUR}",
++            "  b  0.00 EUR",
++            "2026-01-02 B",
++            "  a  -90,000,000,000,000,000.00 XXX {0 EUR} @ 2 EUR", "  b  0.00 EUR",
++        )
++        self.error_line(text, 5)
++
++
++class IncludeTest(Base):
++    TX = "2026-01-01 A\n  a  1.00 EUR\n  b\n"
++
++    def test_paths(self):
++        files = {
++            "top/main.j": "include ./sub/../sub/one.j\ninclude ../shared/two.j\n" + self.TX,
++            "top/sub/one.j": self.TX + "include deeper/./three.j\n",
++            "top/sub/deeper/three.j": self.TX + self.TX + "include ../../sub/one2.j\n",
++            "top/sub/one2.j": "",
++            "shared/two.j": self.TX * 3 + "include   ../top/sub//one2.j   \n",
++        }
++        self.ok(["files", "top/main.j"], files, journal(
++            "main.j  1", "sub/one.j  1", "sub/deeper/three.j  2", "sub/one2.j  0",
++            "../shared/two.j  3",
++        ))
++        self.ok(["check", "top/main.j"], files, "ok: 7 transactions\n")
++        self.ok(["files", "./top/../top/main.j"], files, journal(
++            "main.j  1", "sub/one.j  1", "sub/deeper/three.j  2", "sub/one2.j  0",
++            "../shared/two.j  3",
++        ))
++
++    def test_error_paths(self):
++        files = {
++            "top/main.j": "include ../shared/two.j\n",
++            "shared/two.j": "include ./x/../three.j\n",
++            "shared/three.j": "\n\nbad\n",
++        }
++        self.fails(["check", "top/main.j"], files, "error: ../shared/three.j: line 3: ")
++        files["shared/three.j"] = "include ../shared/./four.j\n"
++        self.fails(["check", "top/main.j"], files, "error: ../shared/three.j: line 1: ")
++
++    def test_missing_include(self):
++        self.error_line("\ninclude nope.j\n", 2)
++        self.error_line("include .\n", 1)
++        self.fails(["check", "m.j"], {"m.j": "include a.j\n", "a.j": "# c\ninclude b.j\n"},
++                   "error: a.j: line 2: ")
++
++    def test_cycles(self):
++        self.fails(["check", "m.j"], {"m.j": "\ninclude ./m.j\n"}, "error: line 2: ")
++        self.fails(["check", "m.j"], {"m.j": "include a.j\n", "a.j": "include x/../a.j\n"},
++                   "error: a.j: line 1: ")
++        self.fails(
++            ["check", "m.j"],
++            {"m.j": "include a.j\n", "a.j": "include d/b.j\n", "d/b.j": "\ninclude ../a.j\n"},
++            "error: d/b.j: line 2: ")
++        self.fails(
++            ["check", "m.j"],
++            {"m.j": "include a.j\n", "a.j": "include d/b.j\n", "d/b.j": "include ../m.j\n"},
++            "error: d/b.j: line 1: ")
++
++    def test_repeated_include(self):
++        files = {
++            "m.j": "include a.j\ninclude ./a.j\ninclude d/../a.j\ninclude d/b.j\n",
++            "a.j": self.TX,
++            "d/b.j": "include ../a.j\n" + self.TX,
++        }
++        self.ok(["files", "m.j"], files, "m.j  0\na.j  4\nd/b.j  1\n")
++        self.ok(["balance", "m.j", "a"], files, "a  5.00 EUR\nTOTAL  5.00 EUR\n")
++
++    def test_first_path_names_the_file(self):
++        files = {
++            "m.j": "include d/../a.j\ninclude d/b.j\n",
++            "a.j": "currency JPY 0\n",
++            "d/b.j": "include ../a.j\n",
++        }
++        # the second read declares JPY again; a.j keeps its first name
++        self.fails(["check", "m.j"], files, "error: a.j: line 1: ")
++        files = {
++            "m.j": "include d/b.j\ninclude d/../d/b.j\n",
++            "d/b.j": "currency JPY 0\n",
++        }
++        self.fails(["check", "m.j"], files, "error: d/b.j: line 1: ")
++
++    def test_transactions_do_not_span_files(self):
++        self.fails(["check", "m.j"],
++                   {"m.j": "2026-01-01 A\n  a  1.00 EUR\ninclude a.j\n", "a.j": "  b\n"},
++                   "error: line 1: ")
++        self.fails(["check", "m.j"],
++                   {"m.j": "2026-01-01 A\n  a  1.00 EUR\n  b\ninclude a.j\n", "a.j": "  c\n"},
++                   "error: a.j: line 1: ")
++        self.fails(["check", "m.j"],
++                   {"m.j": "include a.j\n  b\n", "a.j": "2026-01-01 A\n  a  1.00 EUR\n  c\n"},
++                   "error: line 2: ")
++        self.fails(["check", "m.j"],
++                   {"m.j": "include a.j\n  b\n", "a.j": "\n2026-01-01 A\n  a  1.00 EUR"},
++                   "error: a.j: line 2: ")
++
++    def test_currencies_count_across_files(self):
++        self.fails(["check", "m.j"],
++                   {"m.j": self.TX + "include a.j\n", "a.j": "currency EUR 2\n"},
++                   "error: a.j: line 1: ")
++        self.fails(["check", "m.j"],
++                   {"m.j": "include a.j\ncurrency EUR 2\n", "a.j": self.TX},
++                   "error: line 2: ")
++        self.ok(["balance", "m.j", "a"],
++                {"m.j": "include a.j\n2026-01-01 A\n  a  5 JPY\n  b\n",
++                 "a.j": "currency JPY 0\n"},
++                "a  5 JPY\nTOTAL  5 JPY\n")
++
++    def test_settling_errors_name_the_file(self):
++        files = {
++            "m.j": "include a.j\n2026-01-01 A\n  a  1.00 EUR\n  b\n",
++            "a.j": "\n2026-01-02 B\n  a  1.00 EUR = 5.00 EUR\n  b\n",
++        }
++        self.fails(["check", "m.j"], files, "error: a.j: line 3: ")
++        files["a.j"] = "\n2026-01-02 B\n  a  1.00 EUR\n  b  -2.00 EUR\n"
++        self.fails(["check", "m.j"], files, "error: a.j: line 2: ")
++        # reading errors in the main file still win
++        files["m.j"] += "oops\n"
++        self.fails(["check", "m.j"], files, "error: line 5: ")
++
++    def test_date_order_across_files(self):
++        files = {
++            "m.j": "2026-01-02 B\n  a  = 10.00 EUR\n  b\ninclude a.j\n",
++            "a.j": "2026-01-01 A\n  a  4.00 EUR\n  b\n2026-01-02 C\n  a  1.00 EUR\n  b\n",
++        }
++        self.ok(["register", "m.j", "a"], files, journal(
++            "2026-01-01 A | a | 4.00 EUR | 4.00 EUR",
++            "2026-01-02 B | a | 6.00 EUR | 10.00 EUR",
++            "2026-01-02 C | a | 1.00 EUR | 11.00 EUR",
++        ))
++
++    def test_absolute_and_linked_paths(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            os.makedirs(os.path.join(tmp, "top"))
++            os.makedirs(os.path.join(tmp, "other"))
++            target = os.path.join(tmp, "other", "t.j")
++            with open(target, "w") as handle:
++                handle.write(self.TX)
++            os.symlink(target, os.path.join(tmp, "top", "link.j"))
++            with open(os.path.join(tmp, "top", "m.j"), "w") as handle:
++                handle.write(f"include link.j\ninclude {target}\ninclude ../other/t.j\n")
++            proc = subprocess.run([sys.executable, MAIN, "files", "top/m.j"],
++                                  cwd=tmp, capture_output=True, text=True)
++            self.assertEqual((proc.stdout, proc.stderr, proc.returncode),
++                             ("m.j  0\nlink.j  3\n", "", 0))
++            with open(target, "w") as handle:
++                handle.write("include ../top/link.j\n")
++            proc = subprocess.run([sys.executable, MAIN, "files", "top/m.j"],
++                                  cwd=tmp, capture_output=True, text=True)
++            self.assertEqual((proc.stdout, proc.returncode), ("", 1))
++            self.assertTrue(proc.stderr.startswith("error: link.j: line 1: "))
++
++
++class UsageTest(Base):
++    def usage(self, *args, files=None):
++        self.fails(list(args), files if files is not None else OPENING, "usage:", 2)
++
++    def test_commands_and_counts(self):
++        self.usage()
++        self.usage("report", J)
++        self.usage("Check", J)
++        self.usage("")
++        self.usage("check")
++        self.usage("check", J, "x")
++        self.usage("files")
++        self.usage("files", J, J)
++        self.usage("balance")
++        self.usage("balance", J, "a", "b")
++        self.usage("register")
++        self.usage("register", J)
++        self.usage("register", J, "a", "b")
++        self.usage("meta", J)
++        self.usage("meta", J, "k", "a", "b")
++        self.usage("lots")
++        self.usage("lots", J, "a", "b")
++        self.usage("gains", J, "a", "b")
++
++    def test_options_per_command(self):
++        self.usage("check", J, "--depth", "1")
++        self.usage("files", J, "-v")
++        self.usage("register", J, "a", "--depth", "1")
++        self.usage("balance", J, "--period", "month")
++        self.usage("meta", J, "k", "--begin", "2026-01-01")
++        self.usage("meta", J, "k", "--depth", "1")
++        self.usage("lots", J, "--begin", "2026-01-01")
++        self.usage("lots", J, "--where", "k")
++        self.usage("gains", J, "--where", "k")
++        self.usage("gains", J, "--depth", "1")
++        self.usage("balance", J, "--verbose")
++        self.usage("balance", J, "-")
++        self.usage("balance", J, "--")
++        self.usage("balance", J, "-assets")
++        self.usage("balance", J, "--depth=1")
++        self.usage("balance", J, "-d", "1")
++
++    def test_depth(self):
++        for value in ("0", "00", "-1", "+1", "1.0", "x", "", " 1", "1 ", "\u0661"):
++            self.usage("balance", J, "--depth", value)
++        self.usage("balance", J, "--depth")
++        self.usage("balance", J, "a", "--depth")
++        self.usage("balance", J, "--depth", "1", "--depth", "1")
++
++    def test_where(self):
++        for value in ("", "K", "1k", "-k", "k=", "k!=", "k!", "k!x", "k =v", "=v",
++                      "k~v", "k_x", "!=v", "k:v"):
++            self.usage("balance", J, "--where", value)
++        self.usage("balance", J, "--where")
++        self.usage("register", J, "a", "--where")
++        self.usage("meta", J, "k", "--where", "K=1")
++
++    def test_meta_key(self):
++        for key in ("K", "1k", "a:b", "k=v", "", "k "):
++            self.usage("meta", J, key)
++        self.usage("meta", J, "Bad", "account")
++
++    def test_dates_and_periods(self):
++        for value in ("2026-02-30", "2026-1-01", "today", "", "2026-01-01 ", "0000-01-01"):
++            self.usage("balance", J, "--begin", value)
++            self.usage("register", J, "a", "--end", value)
++            self.usage("lots", J, "--end", value)
++            self.usage("gains", J, "--begin", value)
++        self.usage("balance", J, "--begin")
++        self.usage("balance", J, "--begin", "2026-01-01", "--begin", "2026-01-01")
++        self.usage("balance", J, "--end", "2026-01-01", "--end", "2026-01-02")
++        self.usage("gains", J, "--end", "2026-01-01", "a", "--end", "2026-01-02")
++        for value in ("week", "Month", "", "day", "months"):
++            self.usage("register", J, "a", "--period", value)
++        self.usage("register", J, "a", "--period")
++        self.usage("register", J, "a", "--period", "month", "--period", "month")
++
++    def test_usage_before_file(self):
++        self.usage("balance", "nope.txt", "--depth", "0", files={})
++        self.usage("register", "nope.txt", files={})
++        self.usage("meta", "nope.txt", "K", files={})
++        bad = "nonsense\n"
++        self.usage("balance", J, "--bogus", files=bad)
++
++    def test_cannot_read(self):
++        self.fails(["check", "nope.txt"], {}, "error: cannot read ", 2)
++        self.fails(["balance", "nope.txt", "a", "--depth", "1"], {}, "error: cannot read ", 2)
++        self.fails(["files", "d"], {"d/x": ""}, "error: cannot read ", 2)
++        self.fails(["meta", "nope.txt", "k"], {}, "error: cannot read ", 2)
++
++    def test_arguments_in_any_order(self):
++        text = journal(
++            "2026-01-01 A", "  k: v", "  a:x:y  1.00 EUR", "  b",
++            "2026-02-01 B", "  a:x:z  2.00 EUR", "  b",
++        )
++        expected = "a:x  1.00 EUR\nTOTAL  1.00 EUR\n"
++        for args in (
++            ["a", "--depth", "2", "--where", "k", "--begin", "2026-01-01", "--end", "2026-03-01"],
++            ["--end", "2026-03-01", "--where", "k=v", "--begin", "2026-01-01", "--where", "k", "--depth", "2", "a"],
++            ["--where", "k", "a", "--depth", "2"],
++        ):
++            self.ok(["balance", J] + args, text, expected)
++        self.ok(["register", J, "--period", "year", "--where", "k!=v", "b"], text,
++                "2026 | -2.00 EUR | -2.00 EUR\n")
++
++    def test_unicode_in_arguments_and_output(self):
++        text = journal("2026-01-01 Caf\u00e9 \u2615", "  k: \u00e9t\u00e9", "  a  1.00 EUR", "  b")
++        self.ok(["meta", J, "k", "--where", "k=\u00e9t\u00e9"], text, "\u00e9t\u00e9  2\n")
++        self.ok(["register", J, "a", "--where", "k!=ete"], text,
++                "2026-01-01 Caf\u00e9 \u2615 | a | 1.00 EUR | 1.00 EUR\n")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_examples.py b/tests/test_examples.py
+new file mode 100644
+index 0000000..c9f707d
+--- /dev/null
++++ b/tests/test_examples.py
+@@ -0,0 +1,27 @@
++"""Every case in examples/ must pass exactly."""
++
++import glob
++import json
++import os
++import unittest
++
++from harness import ROOT, run
++
++
++class ExamplesTest(unittest.TestCase):
++    def test_examples(self):
++        paths = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
++        self.assertTrue(paths)
++        for path in paths:
++            with open(path, encoding="utf-8") as handle:
++                case = json.load(handle)
++            with self.subTest(case["name"]):
++                out, err, code = run(case["args"], case["files"], case["stdin"])
++                self.assertEqual(out, case["stdout"])
++                self.assertEqual(code, case["exit"], err)
++                if case["stderr_prefix"] is not None:
++                    self.assertTrue(err.startswith(case["stderr_prefix"]), err)
++
++
++if __name__ == "__main__":
++    unittest.main()

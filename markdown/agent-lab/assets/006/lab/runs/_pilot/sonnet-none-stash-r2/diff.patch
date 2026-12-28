@@ -1,0 +1,1557 @@
+diff --git a/main.py b/main.py
+index fb3d081..6a5a16b 100644
+--- a/main.py
++++ b/main.py
+@@ -1,9 +1,6 @@
+ import sys
+ 
+-
+-def main() -> None:
+-    sys.exit("not implemented yet")
+-
++from stash.cli import main
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main(sys.argv[1:]))
+diff --git a/stash/__init__.py b/stash/__init__.py
+new file mode 100644
+index 0000000..c77665c
+--- /dev/null
++++ b/stash/__init__.py
+@@ -0,0 +1 @@
++"""An in-memory key-value store driven by a line protocol. See README.md."""
+diff --git a/stash/cli.py b/stash/cli.py
+new file mode 100644
+index 0000000..3279697
+--- /dev/null
++++ b/stash/cli.py
+@@ -0,0 +1,30 @@
++"""Process-level behaviour: arguments, standard streams and exit codes."""
++
++import os
++import sys
++
++from .commands import Session
++
++USAGE = "error: usage: python3 main.py (no arguments; commands are read from standard input)"
++
++
++def main(args: list[str]) -> int:
++    if args:
++        print(USAGE, file=sys.stderr)
++        return 2
++    session = Session()
++    out = sys.stdout.buffer
++    try:
++        # A binary stream splits on "\n" only, so "\r" stays part of the line.
++        for raw in sys.stdin.buffer:
++            line = raw.removesuffix(b"\n").decode("utf-8", "surrogateescape")
++            response = session.execute(line)
++            if response:
++                text = "".join(f"{part}\n" for part in response)
++                out.write(text.encode("utf-8", "surrogateescape"))
++                out.flush()
++    except BrokenPipeError:
++        # The reader went away. Point stdout elsewhere so that the flush at
++        # interpreter exit does not complain on standard error.
++        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
++    return 0
+diff --git a/stash/commands.py b/stash/commands.py
+new file mode 100644
+index 0000000..92c7fe3
+--- /dev/null
++++ b/stash/commands.py
+@@ -0,0 +1,610 @@
++"""The commands.
++
++Each handler checks its arguments from left to right, then the stored data, and
++only then changes anything. It returns the lines of its response.
++"""
++
++from collections import deque
++from collections.abc import Callable
++from itertools import islice
++
++from . import snapshot
++from .errors import CommandError
++from .pattern import compile_pattern
++from .protocol import (
++    INT64_MAX,
++    INT64_MIN,
++    keyword,
++    parse_argument,
++    parse_stored,
++    quote,
++    tokenize,
++)
++from .store import DATABASE_COUNT, Entry, Store, Value
++
++Response = list[str]
++Handler = Callable[..., Response]
++Arity = Callable[[int], bool]
++
++OK = ["OK"]
++NIL = ["(nil)"]
++
++# Command name -> (accepts this many tokens?, handler)
++_COMMANDS: dict[str, tuple[Arity, Handler]] = {}
++
++
++def command(name: str, accepts: Arity) -> Callable[[Handler], Handler]:
++    def register(handler: Handler) -> Handler:
++        _COMMANDS[name] = (accepts, handler)
++        return handler
++
++    return register
++
++
++# Token counts include the command name.
++def exactly(*counts: int) -> Arity:
++    return lambda n: n in counts
++
++
++def at_least(minimum: int) -> Arity:
++    return lambda n: n >= minimum
++
++
++def integer(number: int) -> Response:
++    return [f"(integer) {number}"]
++
++
++def string(value: str | None) -> Response:
++    return NIL if value is None else [quote(value)]
++
++
++def listing(lines: list[str], label: str = "list") -> Response:
++    return [f"({label}) {len(lines)}", *lines]
++
++
++def database_index(token: str) -> int:
++    index = parse_argument(token)
++    if not 0 <= index < DATABASE_COUNT:
++        raise CommandError("invalid database")
++    return index
++
++
++def added(number: int, delta: int) -> int:
++    total = number + delta
++    if not INT64_MIN <= total <= INT64_MAX:
++        raise CommandError("overflow")
++    return total
++
++
++def resolve_range(start: int, stop: int, length: int) -> tuple[int, int]:
++    """Turn LRANGE positions into a half-open slice, (0, 0) if empty."""
++    if start < 0:
++        start = max(start + length, 0)
++    if stop < 0:
++        stop += length
++    stop = min(stop, length - 1)
++    return (start, stop + 1) if start <= stop else (0, 0)
++
++
++class Session:
++    def __init__(self) -> None:
++        self.store = Store()
++        self.selected = 0
++
++    def execute(self, line: str) -> Response:
++        """Run one input line. A blank line has an empty response."""
++        try:
++            tokens = tokenize(line)
++            if not tokens:
++                return []
++            found = _COMMANDS.get(keyword(tokens[0]))
++            if found is None:
++                raise CommandError("unknown command")
++            accepts, handler = found
++            if not accepts(len(tokens)):
++                raise CommandError("wrong number of arguments")
++            return handler(self, *tokens[1:])
++        except CommandError as error:
++            return [f"ERR {error}"]
++
++    # Helpers, all working on the selected database.
++
++    def _lookup(self, key: str) -> Entry | None:
++        return self.store.lookup(self.selected, key)
++
++    def _typed(self, key: str, kind: type) -> Entry | None:
++        entry = self._lookup(key)
++        if entry is not None and not isinstance(entry.value, kind):
++            raise CommandError("wrong type")
++        return entry
++
++    def _modify(self, key: str) -> Entry:
++        return self.store.modify(self.selected, key)
++
++    def _put(self, key: str, value: Value, expires: int | None = None) -> None:
++        self.store.put(self.selected, key, value, expires)
++
++    def _delete(self, key: str) -> None:
++        self.store.delete(self.selected, key)
++
++    def _expiry_after(self, token: str) -> int:
++        seconds = parse_argument(token)
++        if seconds < 1:
++            raise CommandError("invalid time")
++        return added(self.store.clock, seconds)
++
++    def _set_expiry(self, key: str, expires: int) -> None:
++        """Expire an existing key at a clock value, which may already be past."""
++        if expires <= self.store.clock:
++            self._delete(key)
++        else:
++            self._modify(key).expires = expires
++
++    # Strings and keys.
++
++    @command("SET", exactly(3, 5))
++    def set_value(self, key: str, value: str, *option: str) -> Response:
++        expires = None
++        if option:
++            word, seconds = option
++            if keyword(word) != "EX":
++                raise CommandError("syntax error")
++            expires = self._expiry_after(seconds)
++        entry = self._lookup(key)
++        if expires is None and entry is not None:
++            expires = entry.expires
++        self._put(key, value, expires)
++        return OK
++
++    @command("GET", exactly(2))
++    def get(self, key: str) -> Response:
++        entry = self._typed(key, str)
++        return string(None if entry is None else entry.value)
++
++    @command("DEL", at_least(2))
++    def delete(self, *keys: str) -> Response:
++        removed = 0
++        for key in keys:
++            if self._lookup(key) is not None:
++                self._delete(key)
++                removed += 1
++        return integer(removed)
++
++    @command("EXISTS", at_least(2))
++    def exists(self, *keys: str) -> Response:
++        return integer(sum(self._lookup(key) is not None for key in keys))
++
++    @command("INCR", exactly(2, 3))
++    def incr(self, key: str, delta: str = "1") -> Response:
++        step = parse_argument(delta)
++        entry = self._typed(key, str)
++        if entry is None:
++            self._put(key, str(step))
++            return integer(step)
++        total = added(parse_stored(entry.value), step)
++        self._modify(key).value = str(total)
++        return integer(total)
++
++    @command("GETDEL", exactly(2))
++    def getdel(self, key: str) -> Response:
++        entry = self._typed(key, str)
++        if entry is None:
++            return NIL
++        value = entry.value
++        self._delete(key)
++        return string(value)
++
++    @command("GETEX", exactly(2, 3, 4))
++    def getex(self, key: str, *option: str) -> Response:
++        expires = None
++        persist = False
++        if len(option) == 1:
++            if keyword(option[0]) != "PERSIST":
++                raise CommandError("syntax error")
++            persist = True
++        elif option:
++            if keyword(option[0]) != "EX":
++                raise CommandError("syntax error")
++            expires = self._expiry_after(option[1])
++        entry = self._typed(key, str)
++        if entry is None:
++            return NIL
++        value = entry.value
++        if expires is not None:
++            self._set_expiry(key, expires)
++        elif persist and entry.expires is not None:
++            self._modify(key).expires = None
++        return string(value)
++
++    @command("KEYS", exactly(2))
++    def keys(self, pattern: str) -> Response:
++        matches = compile_pattern(pattern).fullmatch
++        found = sorted(key for key, _ in self.store.items(self.selected) if matches(key))
++        return listing([quote(key) for key in found])
++
++    # The clock and expiry.
++
++    @command("TICK", exactly(2))
++    def tick(self, seconds: str) -> Response:
++        step = parse_argument(seconds)
++        if step < 0:
++            raise CommandError("invalid time")
++        self.store.clock = added(self.store.clock, step)
++        return integer(self.store.clock)
++
++    @command("EXPIRE", exactly(3))
++    def expire(self, key: str, seconds: str) -> Response:
++        expires = self._expiry_after(seconds)
++        if self._lookup(key) is None:
++            return integer(0)
++        self._set_expiry(key, expires)
++        return integer(1)
++
++    @command("EXPIREAT", exactly(3))
++    def expireat(self, key: str, time: str) -> Response:
++        expires = parse_argument(time)
++        if expires < 0:
++            raise CommandError("invalid time")
++        if self._lookup(key) is None:
++            return integer(0)
++        self._set_expiry(key, expires)
++        return integer(1)
++
++    @command("TTL", exactly(2))
++    def ttl(self, key: str) -> Response:
++        entry = self._lookup(key)
++        if entry is None:
++            return integer(-2)
++        if entry.expires is None:
++            return integer(-1)
++        return integer(entry.expires - self.store.clock)
++
++    @command("EXPIRETIME", exactly(2))
++    def expiretime(self, key: str) -> Response:
++        entry = self._lookup(key)
++        if entry is None:
++            return integer(-2)
++        return integer(-1 if entry.expires is None else entry.expires)
++
++    @command("PERSIST", exactly(2))
++    def persist(self, key: str) -> Response:
++        entry = self._lookup(key)
++        if entry is None or entry.expires is None:
++            return integer(0)
++        self._modify(key).expires = None
++        return integer(1)
++
++    # Hashes.
++
++    @command("HSET", lambda n: n >= 4 and n % 2 == 0)
++    def hset(self, key: str, *pairs: str) -> Response:
++        updates = dict(zip(pairs[::2], pairs[1::2]))
++        entry = self._typed(key, dict)
++        if entry is None:
++            self._put(key, updates)
++            return integer(len(updates))
++        new = sum(field not in entry.value for field in updates)
++        self._modify(key).value.update(updates)
++        return integer(new)
++
++    @command("HGET", exactly(3))
++    def hget(self, key: str, field: str) -> Response:
++        entry = self._typed(key, dict)
++        return string(None if entry is None else entry.value.get(field))
++
++    @command("HDEL", at_least(3))
++    def hdel(self, key: str, *fields: str) -> Response:
++        entry = self._typed(key, dict)
++        if entry is None:
++            return integer(0)
++        present = [field for field in dict.fromkeys(fields) if field in entry.value]
++        if present:
++            values = self._modify(key).value
++            for field in present:
++                del values[field]
++            if not values:
++                self._delete(key)
++        return integer(len(present))
++
++    @command("HLEN", exactly(2))
++    def hlen(self, key: str) -> Response:
++        entry = self._typed(key, dict)
++        return integer(0 if entry is None else len(entry.value))
++
++    @command("HGETALL", exactly(2))
++    def hgetall(self, key: str) -> Response:
++        entry = self._typed(key, dict)
++        pairs = [] if entry is None else sorted(entry.value.items())
++        return listing([f"{quote(f)} {quote(v)}" for f, v in pairs], "hash")
++
++    @command("HINCR", exactly(4))
++    def hincr(self, key: str, field: str, delta: str) -> Response:
++        step = parse_argument(delta)
++        entry = self._typed(key, dict)
++        if entry is None:
++            self._put(key, {field: str(step)})
++            return integer(step)
++        total = added(parse_stored(entry.value.get(field, "0")), step)
++        self._modify(key).value[field] = str(total)
++        return integer(total)
++
++    # Lists.
++
++    @command("LPUSH", at_least(3))
++    def lpush(self, key: str, *elements: str) -> Response:
++        return self._push(key, elements, deque.extendleft)
++
++    @command("RPUSH", at_least(3))
++    def rpush(self, key: str, *elements: str) -> Response:
++        return self._push(key, elements, deque.extend)
++
++    def _push(self, key: str, elements: tuple[str, ...], extend: Callable) -> Response:
++        if self._typed(key, deque) is None:
++            values: deque[str] = deque()
++            extend(values, elements)
++            self._put(key, values)
++        else:
++            values = self._modify(key).value
++            extend(values, elements)
++        return integer(len(values))
++
++    @command("LPOP", exactly(2, 3))
++    def lpop(self, key: str, count: str | None = None) -> Response:
++        return self._pop(key, count, deque.popleft)
++
++    @command("RPOP", exactly(2, 3))
++    def rpop(self, key: str, count: str | None = None) -> Response:
++        return self._pop(key, count, deque.pop)
++
++    def _pop(self, key: str, count: str | None, pop: Callable) -> Response:
++        wanted = 1
++        if count is not None:
++            wanted = parse_argument(count)
++            if wanted < 0:
++                raise CommandError("invalid count")
++        entry = self._typed(key, deque)
++        popped: list[str] = []
++        if entry is not None and wanted:
++            values = self._modify(key).value
++            popped = [pop(values) for _ in range(min(wanted, len(values)))]
++            if not values:
++                self._delete(key)
++        if count is None:
++            return string(popped[0] if popped else None)
++        return listing([quote(element) for element in popped])
++
++    @command("LLEN", exactly(2))
++    def llen(self, key: str) -> Response:
++        entry = self._typed(key, deque)
++        return integer(0 if entry is None else len(entry.value))
++
++    @command("LINDEX", exactly(3))
++    def lindex(self, key: str, index: str) -> Response:
++        position = parse_argument(index)
++        entry = self._typed(key, deque)
++        if entry is None or not -len(entry.value) <= position < len(entry.value):
++            return NIL
++        return string(entry.value[position])
++
++    @command("LRANGE", exactly(4))
++    def lrange(self, key: str, start: str, stop: str) -> Response:
++        first, last = parse_argument(start), parse_argument(stop)
++        entry = self._typed(key, deque)
++        if entry is None:
++            return listing([])
++        chosen = islice(entry.value, *resolve_range(first, last, len(entry.value)))
++        return listing([quote(element) for element in chosen])
++
++    @command("LSET", exactly(4))
++    def lset(self, key: str, index: str, element: str) -> Response:
++        position = parse_argument(index)
++        entry = self._typed(key, deque)
++        if entry is None:
++            raise CommandError("no such key")
++        if not -len(entry.value) <= position < len(entry.value):
++            raise CommandError("index out of range")
++        self._modify(key).value[position] = element
++        return OK
++
++    @command("LTRIM", exactly(4))
++    def ltrim(self, key: str, start: str, stop: str) -> Response:
++        first, last = parse_argument(start), parse_argument(stop)
++        entry = self._typed(key, deque)
++        if entry is None:
++            return OK
++        begin, end = resolve_range(first, last, len(entry.value))
++        if begin == end:
++            self._delete(key)
++        elif end - begin < len(entry.value):
++            values = self._modify(key).value
++            for _ in range(len(values) - end):
++                values.pop()
++            for _ in range(begin):
++                values.popleft()
++        return OK
++
++    @command("LREM", exactly(4))
++    def lrem(self, key: str, count: str, element: str) -> Response:
++        limit = parse_argument(count)
++        entry = self._typed(key, deque)
++        if entry is None:
++            return integer(0)
++        # Walk from the end that the count refers to.
++        ordered = reversed(entry.value) if limit < 0 else entry.value
++        remaining = abs(limit) or len(entry.value)
++        kept: deque[str] = deque()
++        keep = kept.appendleft if limit < 0 else kept.append
++        for item in ordered:
++            if remaining and item == element:
++                remaining -= 1
++            else:
++                keep(item)
++        removed = len(entry.value) - len(kept)
++        if not kept:
++            self._delete(key)
++        elif removed:
++            self._modify(key).value = kept
++        return integer(removed)
++
++    @command("LINSERT", exactly(5))
++    def linsert(self, key: str, where: str, pivot: str, element: str) -> Response:
++        side = keyword(where)
++        if side not in ("BEFORE", "AFTER"):
++            raise CommandError("syntax error")
++        entry = self._typed(key, deque)
++        if entry is None:
++            return integer(0)
++        if pivot not in entry.value:
++            return integer(-1)
++        position = entry.value.index(pivot)
++        values = self._modify(key).value
++        values.insert(position + (side == "AFTER"), element)
++        return integer(len(values))
++
++    # Databases.
++
++    @command("SELECT", exactly(2))
++    def select(self, index: str) -> Response:
++        self.selected = database_index(index)
++        return OK
++
++    @command("DBSIZE", exactly(1))
++    def dbsize(self) -> Response:
++        return integer(sum(1 for _ in self.store.items(self.selected)))
++
++    @command("FLUSHDB", exactly(1))
++    def flushdb(self) -> Response:
++        self.store.flush(self.selected)
++        return OK
++
++    @command("FLUSHALL", exactly(1))
++    def flushall(self) -> Response:
++        for index in range(DATABASE_COUNT):
++            self.store.flush(index)
++        return OK
++
++    @command("MOVE", exactly(3))
++    def move(self, key: str, db: str) -> Response:
++        target = database_index(db)
++        if target == self.selected:
++            raise CommandError("same database")
++        entry = self._lookup(key)
++        if entry is None or self.store.lookup(target, key) is not None:
++            return integer(0)
++        value, expires = entry.value, entry.expires
++        self._delete(key)
++        self.store.put(target, key, value, expires)
++        return integer(1)
++
++    @command("SWAPDB", exactly(3))
++    def swapdb(self, first: str, second: str) -> Response:
++        self.store.swap(database_index(first), database_index(second))
++        return OK
++
++    @command("KEYSPACE", exactly(1))
++    def keyspace(self) -> Response:
++        lines = []
++        for index in range(DATABASE_COUNT):
++            expiries = [entry.expires for _, entry in self.store.items(index)]
++            if expiries:
++                expiring = len(expiries) - expiries.count(None)
++                lines.append(f"db{index} keys={len(expiries)} expires={expiring}")
++        return listing(lines)
++
++    # Key management.
++
++    @command("TYPE", exactly(2))
++    def key_type(self, key: str) -> Response:
++        entry = self._lookup(key)
++        return ["none" if entry is None else snapshot.type_name(entry.value)]
++
++    @command("RENAME", exactly(3))
++    def rename(self, key: str, newkey: str) -> Response:
++        entry = self._lookup(key)
++        if entry is None:
++            raise CommandError("no such key")
++        if key != newkey:
++            self._rename(entry, key, newkey)
++        return OK
++
++    @command("RENAMENX", exactly(3))
++    def renamenx(self, key: str, newkey: str) -> Response:
++        entry = self._lookup(key)
++        if entry is None:
++            raise CommandError("no such key")
++        if self._lookup(newkey) is not None:
++            return integer(0)
++        self._rename(entry, key, newkey)
++        return integer(1)
++
++    def _rename(self, entry: Entry, key: str, newkey: str) -> None:
++        value, expires = entry.value, entry.expires
++        self._delete(key)
++        self._put(newkey, value, expires)
++
++    @command("COPY", lambda n: 3 <= n <= 6)
++    def copy(self, source: str, destination: str, *options: str) -> Response:
++        target = None
++        replace = False
++        words = iter(options)
++        for word in words:
++            option = keyword(word)
++            if option == "REPLACE" and not replace:
++                replace = True
++            elif option == "DB" and target is None:
++                index = next(words, None)
++                if index is None:
++                    raise CommandError("syntax error")
++                target = database_index(index)
++            else:
++                raise CommandError("syntax error")
++        if target is None:
++            target = self.selected
++        if source == destination and target == self.selected:
++            raise CommandError("same key")
++        entry = self._lookup(source)
++        if entry is None:
++            return integer(0)
++        if not replace and self.store.lookup(target, destination) is not None:
++            return integer(0)
++        self.store.put(target, destination, entry.copy_value(), entry.expires)
++        return integer(1)
++
++    # Transactions and snapshots.
++
++    @command("BEGIN", exactly(1))
++    def begin(self) -> Response:
++        self.store.begin()
++        return OK
++
++    @command("COMMIT", exactly(1))
++    def commit(self) -> Response:
++        self._require_transaction()
++        self.store.commit()
++        return OK
++
++    @command("ROLLBACK", exactly(1))
++    def rollback(self) -> Response:
++        self._require_transaction()
++        self.store.rollback()
++        return OK
++
++    def _require_transaction(self) -> None:
++        if not self.store.in_transaction:
++            raise CommandError("no transaction")
++
++    @command("SAVE", exactly(2))
++    def save(self, file: str) -> Response:
++        self._refuse_transaction()
++        snapshot.save(self.store, file)
++        return OK
++
++    @command("LOAD", exactly(2))
++    def load(self, file: str) -> Response:
++        self._refuse_transaction()
++        snapshot.load(self.store, file)
++        return OK
++
++    def _refuse_transaction(self) -> None:
++        if self.store.in_transaction:
++            raise CommandError("in transaction")
+diff --git a/stash/errors.py b/stash/errors.py
+new file mode 100644
+index 0000000..e4e87c0
+--- /dev/null
++++ b/stash/errors.py
+@@ -0,0 +1,5 @@
++class CommandError(Exception):
++    """A command failed; the message follows "ERR " in the response.
++
++    It must be raised before the command has changed anything.
++    """
+diff --git a/stash/pattern.py b/stash/pattern.py
+new file mode 100644
+index 0000000..d4ebe65
+--- /dev/null
++++ b/stash/pattern.py
+@@ -0,0 +1,29 @@
++"""KEYS patterns: "*", "?" and backslash quoting; all else is literal."""
++
++import re
++
++_PART = re.compile(
++    r"\\(?P<escaped>.)|(?P<star>\*)|(?P<any>\?)|(?P<literal>.)", re.DOTALL
++)
++
++
++def compile_pattern(pattern: str) -> re.Pattern[str]:
++    """Return a regex whose fullmatch() accepts exactly the matching keys."""
++    # The fixed-width pieces between the stars.
++    segments = [""]
++    for part in _PART.finditer(pattern):
++        if part["star"]:
++            segments.append("")
++        elif part["any"]:
++            segments[-1] += "."
++        else:
++            segments[-1] += re.escape(part["escaped"] or part["literal"])
++    if len(segments) == 1:
++        regex = segments[0]
++    else:
++        first, *middle, last = segments
++        # Taking the leftmost place for each middle segment is always enough,
++        # so atomic groups stop many stars from causing runaway backtracking.
++        floating = "".join(f"(?>.*?{segment})" for segment in middle)
++        regex = f"{first}{floating}.*{last}"
++    return re.compile(regex, re.DOTALL)
+diff --git a/stash/protocol.py b/stash/protocol.py
+new file mode 100644
+index 0000000..376470c
+--- /dev/null
++++ b/stash/protocol.py
+@@ -0,0 +1,83 @@
++"""The text formats: splitting lines, printing strings and reading integers."""
++
++import re
++import string
++
++from .errors import CommandError
++
++INT64_MIN = -(2**63)
++INT64_MAX = 2**63 - 1
++
++# One token, which must be followed by a space or the end of the line. The
++# possessive quantifiers keep matching linear on long unclosed strings.
++_TOKEN = re.compile(
++    r'(?:"(?P<quoted>(?:[^"\\]++|\\["\\ntr]|\\x[0-9a-fA-F]{2})*+)"'
++    r'|(?P<bare>[^ "]++))(?= |\Z)'
++)
++_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|.)")
++_UNESCAPED = {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "r": "\r"}
++
++_PRINTED = {code: f"\\x{code:02x}" for code in (*range(0x20), 0x7F)}
++_PRINTED.update(
++    str.maketrans({'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"})
++)
++
++_ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
++
++# No leading zeros and no "-0". Only arguments may carry a "+".
++_STORED_INTEGER = re.compile(r"0|-?[1-9][0-9]*")
++_ARGUMENT_INTEGER = re.compile(r"\+?0|[+-]?[1-9][0-9]*")
++_LONGEST_INTEGER = len(str(INT64_MIN))
++
++
++def tokenize(line: str) -> list[str]:
++    tokens = []
++    position = 0
++    end = len(line)
++    while position < end:
++        if line[position] == " ":
++            position += 1
++            continue
++        match = _TOKEN.match(line, position)
++        if match is None:
++            raise CommandError("syntax error")
++        quoted = match["quoted"]
++        if quoted is None:
++            tokens.append(match["bare"])
++        else:
++            tokens.append(_ESCAPE.sub(_unescape, quoted))
++        position = match.end()
++    return tokens
++
++
++def _unescape(match: re.Match[str]) -> str:
++    body = match[1]
++    if len(body) == 3:
++        return chr(int(body[1:], 16))
++    return _UNESCAPED[body]
++
++
++def quote(text: str) -> str:
++    return f'"{text.translate(_PRINTED)}"'
++
++
++def keyword(token: str) -> str:
++    """Upper-case ASCII letters only, for matching command names and options."""
++    return token.translate(_ASCII_UPPER)
++
++
++def parse_argument(token: str) -> int:
++    return _parse(token, _ARGUMENT_INTEGER)
++
++
++def parse_stored(value: str) -> int:
++    return _parse(value, _STORED_INTEGER)
++
++
++def _parse(text: str, syntax: re.Pattern[str]) -> int:
++    # The length test comes first: int() refuses extremely long digit strings.
++    if len(text) <= _LONGEST_INTEGER and syntax.fullmatch(text):
++        number = int(text)
++        if INT64_MIN <= number <= INT64_MAX:
++            return number
++    raise CommandError("not an integer")
+diff --git a/stash/snapshot.py b/stash/snapshot.py
+new file mode 100644
+index 0000000..def20e0
+--- /dev/null
++++ b/stash/snapshot.py
+@@ -0,0 +1,116 @@
++"""SAVE and LOAD.
++
++A snapshot is one JSON object:
++
++    {"format": "stash-snapshot-1", "clock": C,
++     "databases": [{key: [type, value, expiry or null], ...}, ... 16 of them]}
++"""
++
++import json
++import os
++import stat
++from collections import deque
++
++from .errors import CommandError
++from .protocol import INT64_MAX
++from .store import DATABASE_COUNT, Database, Entry, Store, Value
++
++FORMAT = "stash-snapshot-1"
++
++_TYPE_NAMES: dict[type, str] = {str: "string", dict: "hash", deque: "list"}
++
++
++def type_name(value: Value) -> str:
++    return _TYPE_NAMES[type(value)]
++
++
++def save(store: Store, path: str) -> None:
++    databases = [
++        {
++            key: [
++                type_name(entry.value),
++                list(entry.value) if isinstance(entry.value, deque) else entry.value,
++                entry.expires,
++            ]
++            for key, entry in store.items(index)
++        }
++        for index in range(DATABASE_COUNT)
++    ]
++    document = {"format": FORMAT, "clock": store.clock, "databases": databases}
++    data = json.dumps(document, separators=(",", ":")).encode("ascii")
++    try:
++        with open(_file_name(path), "wb") as file:
++            file.write(data)
++    except (OSError, ValueError):  # ValueError: a NUL character in the path
++        raise CommandError("cannot write file") from None
++
++
++def load(store: Store, path: str) -> None:
++    """Replace the store's contents, or leave them untouched and raise."""
++    data = _read(_file_name(path))
++    try:
++        clock, databases = _decode(json.loads(data.decode("ascii")))
++    except (ValueError, TypeError, KeyError, RecursionError):
++        raise CommandError("bad snapshot") from None
++    store.replace(clock, databases)
++
++
++def _file_name(path: str) -> bytes:
++    # The name is the token's UTF-8 bytes, whatever the locale says.
++    return path.encode("utf-8", "surrogateescape")
++
++
++def _read(name: bytes) -> bytes:
++    try:
++        # Reading a pipe or a device could block or never end.
++        if not stat.S_ISREG(os.stat(name).st_mode):
++            raise CommandError("bad snapshot")
++        with open(name, "rb") as file:
++            return file.read()
++    except (FileNotFoundError, NotADirectoryError, ValueError):
++        raise CommandError("no such file") from None
++    except OSError:
++        message = "bad snapshot" if os.path.exists(name) else "no such file"
++        raise CommandError(message) from None
++
++
++def _require(condition: bool) -> None:
++    if not condition:
++        raise ValueError("not a snapshot")
++
++
++def _decode(document: object) -> tuple[int, list[Database]]:
++    _require(isinstance(document, dict) and document.get("format") == FORMAT)
++    clock = document["clock"]
++    _require(type(clock) is int and 0 <= clock <= INT64_MAX)
++    databases = document["databases"]
++    _require(isinstance(databases, list) and len(databases) == DATABASE_COUNT)
++    decoded = []
++    for database in databases:
++        _require(isinstance(database, dict))
++        entries = {}
++        for key, (kind, value, expires) in database.items():
++            _require(
++                expires is None
++                or (type(expires) is int and clock < expires <= INT64_MAX)
++            )
++            entries[_string(key)] = Entry(_value(kind, value), expires)
++        decoded.append(entries)
++    return clock, decoded
++
++
++def _value(kind: object, value: object) -> Value:
++    if kind == "string":
++        return _string(value)
++    if kind == "hash":
++        _require(isinstance(value, dict) and bool(value))
++        return {_string(field): _string(item) for field, item in value.items()}
++    _require(kind == "list" and isinstance(value, list) and bool(value))
++    return deque(map(_string, value))
++
++
++def _string(value: object) -> str:
++    _require(isinstance(value, str))
++    # Rejects surrogates that could never be printed.
++    value.encode("utf-8", "surrogateescape")
++    return value
+diff --git a/stash/store.py b/stash/store.py
+new file mode 100644
+index 0000000..ece9cf9
+--- /dev/null
++++ b/stash/store.py
+@@ -0,0 +1,143 @@
++"""The databases, the logical clock, expiry and the transaction undo log.
++
++A value is a str (string), a dict (hash) or a deque (list). Every change to the
++databases goes through a Store method, so that it can be undone.
++"""
++
++from collections import deque
++from collections.abc import Callable, Iterator
++from functools import partial
++from itertools import count
++
++DATABASE_COUNT = 16
++
++Value = str | dict[str, str] | deque[str]
++
++
++class Entry:
++    __slots__ = ("value", "expires", "saved_in")
++
++    def __init__(self, value: Value, expires: int | None = None) -> None:
++        self.value = value
++        self.expires = expires
++        # The latest transaction that has already logged the slot holding this
++        # entry, so that a large value is copied only once per transaction.
++        self.saved_in = 0
++
++    def copy_value(self) -> Value:
++        return self.value if isinstance(self.value, str) else self.value.copy()
++
++    def clone(self) -> "Entry":
++        return Entry(self.copy_value(), self.expires)
++
++
++Database = dict[str, Entry]
++
++
++def _restore(database: Database, key: str, entry: Entry | None) -> None:
++    if entry is None:
++        database.pop(key, None)
++    else:
++        database[key] = entry
++
++
++class Store:
++    def __init__(self) -> None:
++        self.clock = 0
++        self.databases: list[Database] = [{} for _ in range(DATABASE_COUNT)]
++        self._undo: list[Callable[[], None]] = []
++        # One (undo log length at BEGIN, transaction id) per open transaction.
++        self._transactions: list[tuple[int, int]] = []
++        self._ids = count(1)
++
++    # Reading. An expired entry is dropped when met. That needs no undo record:
++    # the clock cannot go back while a transaction is open (LOAD is refused).
++
++    def lookup(self, index: int, key: str) -> Entry | None:
++        database = self.databases[index]
++        entry = database.get(key)
++        if entry is not None and self._expired(entry):
++            del database[key]
++            return None
++        return entry
++
++    def items(self, index: int) -> Iterator[tuple[str, Entry]]:
++        """The existing keys of one database."""
++        for key, entry in self.databases[index].items():
++            if not self._expired(entry):
++                yield key, entry
++
++    def _expired(self, entry: Entry) -> bool:
++        return entry.expires is not None and entry.expires <= self.clock
++
++    # Writing.
++
++    def put(self, index: int, key: str, value: Value, expires: int | None) -> None:
++        """Set a key. The store takes ownership of a mutable value."""
++        self._save(index, key)
++        entry = Entry(value, expires)
++        if self._transactions:
++            entry.saved_in = self._transactions[-1][1]
++        self.databases[index][key] = entry
++
++    def modify(self, index: int, key: str) -> Entry:
++        """Return an existing entry that the caller is about to change."""
++        self._save(index, key)
++        return self.databases[index][key]
++
++    def delete(self, index: int, key: str) -> None:
++        self._save(index, key)
++        del self.databases[index][key]
++
++    def swap(self, first: int, second: int) -> None:
++        self._swap(first, second)
++        if self._transactions:
++            self._undo.append(partial(self._swap, first, second))
++
++    def _swap(self, first: int, second: int) -> None:
++        databases = self.databases
++        databases[first], databases[second] = databases[second], databases[first]
++
++    def flush(self, index: int) -> None:
++        if self._transactions:
++            old = self.databases[index]
++            self._undo.append(partial(self.databases.__setitem__, index, old))
++        self.databases[index] = {}
++
++    def replace(self, clock: int, databases: list[Database]) -> None:
++        """Install a snapshot. Only valid outside transactions."""
++        assert not self._transactions
++        self.clock = clock
++        self.databases = databases
++
++    def _save(self, index: int, key: str) -> None:
++        """Log the current state of a key before it changes."""
++        if not self._transactions:
++            return
++        transaction = self._transactions[-1][1]
++        database = self.databases[index]
++        entry = database.get(key)
++        if entry is None:
++            self._undo.append(partial(_restore, database, key, None))
++        elif entry.saved_in != transaction:
++            self._undo.append(partial(_restore, database, key, entry.clone()))
++            entry.saved_in = transaction
++
++    # Transactions.
++
++    @property
++    def in_transaction(self) -> bool:
++        return bool(self._transactions)
++
++    def begin(self) -> None:
++        self._transactions.append((len(self._undo), next(self._ids)))
++
++    def commit(self) -> None:
++        self._transactions.pop()
++        if not self._transactions:
++            self._undo.clear()
++
++    def rollback(self) -> None:
++        start, _ = self._transactions.pop()
++        while len(self._undo) > start:
++            self._undo.pop()()
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/helpers.py b/tests/helpers.py
+new file mode 100644
+index 0000000..cbc7d3b
+--- /dev/null
++++ b/tests/helpers.py
+@@ -0,0 +1,23 @@
++import subprocess
++import sys
++from pathlib import Path
++
++from stash.commands import Session
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++def run(stdin: bytes, cwd: str | Path, *args: str) -> subprocess.CompletedProcess:
++    """Run the program as a user would."""
++    return subprocess.run(
++        [sys.executable, str(ROOT / "main.py"), *args],
++        input=stdin,
++        capture_output=True,
++        cwd=cwd,
++        timeout=60,
++    )
++
++
++def replies(session: Session, *lines: str) -> list[str]:
++    """Run lines in-process and return all response lines."""
++    return [part for line in lines for part in session.execute(line)]
+diff --git a/tests/test_examples.py b/tests/test_examples.py
+new file mode 100644
+index 0000000..d67ba57
+--- /dev/null
++++ b/tests/test_examples.py
+@@ -0,0 +1,29 @@
++"""Every sample case in examples/, run as a subprocess."""
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from .helpers import ROOT, run
++
++
++class ExampleTests(unittest.TestCase):
++    def test_examples(self):
++        paths = sorted((ROOT / "examples").glob("*.json"))
++        self.assertTrue(paths)
++        for path in paths:
++            case = json.loads(path.read_text("utf-8"))
++            with self.subTest(path.stem), tempfile.TemporaryDirectory() as directory:
++                for name, content in case.get("files", {}).items():
++                    Path(directory, name).write_text(content, "utf-8", newline="")
++                for step in case.get("steps", [case]):
++                    done = run(step["stdin"].encode(), directory, *step["args"])
++                    self.assertEqual(done.stdout.decode(), step["stdout"])
++                    self.assertEqual(done.returncode, step["exit"])
++                    if step["stderr_prefix"] is None:
++                        self.assertEqual(done.stderr, b"")
++                    else:
++                        self.assertTrue(
++                            done.stderr.decode().startswith(step["stderr_prefix"])
++                        )
+diff --git a/tests/test_rules.py b/tests/test_rules.py
+new file mode 100644
+index 0000000..e00d52a
+--- /dev/null
++++ b/tests/test_rules.py
+@@ -0,0 +1,312 @@
++"""Edge rules of the README that the samples do not reach."""
++
++import os
++import tempfile
++import unittest
++from pathlib import Path
++
++from stash.commands import Session
++
++from .helpers import replies, run
++
++MAX = 9223372036854775807
++MIN = -9223372036854775808
++
++
++class Base(unittest.TestCase):
++    def setUp(self):
++        self.session = Session()
++
++    def check(self, *steps):
++        """Each step is (line, expected response: one string or a list)."""
++        for line, expected in steps:
++            if isinstance(expected, str):
++                expected = [expected]
++            self.assertEqual(self.session.execute(line), expected, line)
++
++
++class ProtocolTests(Base):
++    def test_blank_and_odd_lines(self):
++        self.check(
++            ("", []),
++            ("    ", []),
++            ("\t", "ERR unknown command"),
++            ('""', "ERR unknown command"),
++            ('"set" k v', "OK"),
++            ("  get   k  ", '"v"'),
++            ("GET k\r", '(nil)'),
++            ("\ufeffGET k", "ERR unknown command"),
++        )
++
++    def test_syntax_errors(self):
++        for line in ('a"b', '"a"b', '"a""b"', '"a', '"a\\"', '"\\q"', '"\\x4"',
++                     '"\\x4g"', '"\\x+1"', 'NOPE "', 'GET a b c "x'):
++            self.check((line, "ERR syntax error"))
++
++    def test_escapes(self):
++        self.check(
++            (r'SET k "\x41\xE9\x00\x7f\x1F\t\r\n\\\""', "OK"),
++            ("GET k", '"Aé\\x00\\x7f\\x1f\\t\\r\\n\\\\\\""'),
++            (r"SET b a\nb", "OK"),
++            ("GET b", r'"a\\nb"'),
++            ('SET c "\x85\u2028"', "OK"),
++            ("GET c", '"\x85\u2028"'),
++        )
++
++    def test_only_ascii_is_case_folded(self):
++        self.check(
++            ("\u017fet a b", "ERR unknown command"),
++            ("LIN\u017fERT a BEFORE b c", "ERR unknown command"),
++            ("SET a b EX 1", "OK"),
++            ("COPY a b repla\u0441e", "ERR syntax error"),
++        )
++
++    def test_integers(self):
++        for bad in ("-0", "007", '" 5"', '"5 "', "1_000", '""', "+-5", "++5", "+007",
++                    "+", "-", "\u0665", '"5\\n"', str(MAX + 1), str(MIN - 1),
++                    "9" * 10000):
++            self.check((f"INCR n {bad}", "ERR not an integer"))
++        self.check(
++            ("INCR n +0", "(integer) 0"),
++            (f"INCR n +{MAX}", f"(integer) {MAX}"),
++            ("INCR n", "ERR overflow"),
++            (f"INCR m {MIN}", f"(integer) {MIN}"),
++            ("INCR m -1", "ERR overflow"),
++            ("SET p +5", "OK"),
++            ("INCR p", "ERR not an integer"),
++            ("HSET h f -0", "(integer) 1"),
++            ("HINCR h f 1", "ERR not an integer"),
++        )
++
++
++class PrecedenceTests(Base):
++    def test_arguments_before_data(self):
++        self.check(
++            ("HSET h f v", "(integer) 1"),
++            ("INCR h x", "ERR not an integer"),
++            ("LPOP h -1", "ERR invalid count"),
++            ("LPOP h 0", "ERR wrong type"),
++            ("LSET missing x y", "ERR not an integer"),
++            ("GETEX h FOO", "ERR syntax error"),
++            ("GETEX h EX 0", "ERR invalid time"),
++            ("GETEX h PERSIST 1", "ERR syntax error"),
++            ("SET h v XX y", "ERR syntax error"),
++            ("SET h v EX", "ERR wrong number of arguments"),
++            ("EXPIRE missing 0", "ERR invalid time"),
++            ("EXPIREAT missing -1", "ERR invalid time"),
++            ("EXPIREAT missing 0", "(integer) 0"),
++            ("SWAPDB 16 x", "ERR invalid database"),
++            ("SWAPDB x 16", "ERR not an integer"),
++            ("MOVE missing 0", "ERR same database"),
++            ("LINSERT h MIDDLE a b", "ERR syntax error"),
++            ("HSET h a", "ERR wrong number of arguments"),
++            ("HSET h a b c", "ERR wrong number of arguments"),
++        )
++
++    def test_copy_options(self):
++        self.check(
++            ("COPY a a", "ERR same key"),
++            ("COPY a a DB 0 REPLACE", "ERR same key"),
++            ("COPY a a FOO", "ERR syntax error"),
++            ("COPY a b DB", "ERR syntax error"),
++            ("COPY a b REPLACE replace", "ERR syntax error"),
++            ("COPY a b DB 1 db", "ERR syntax error"),
++            ("COPY a b DB 16 FOO", "ERR invalid database"),
++            ("COPY a b FOO DB 16", "ERR syntax error"),
++            ("COPY a b DB x", "ERR not an integer"),
++            ("COPY a b DB 1 REPLACE x", "ERR wrong number of arguments"),
++            ("COPY a a replace db 1", "(integer) 0"),
++        )
++
++    def test_errors_change_nothing(self):
++        self.check(
++            ("TICK 5", "(integer) 5"),
++            (f"TICK {MAX}", "ERR overflow"),
++            ("TICK -1", "ERR invalid time"),
++            (f"SET k v EX {MAX}", "ERR overflow"),
++            ("EXISTS k", "(integer) 0"),
++            ("TICK 0", "(integer) 5"),
++            ("COMMIT", "ERR no transaction"),
++            ("ROLLBACK", "ERR no transaction"),
++        )
++
++
++class DataTests(Base):
++    def test_set_keeps_expiry_and_expiry_is_inclusive(self):
++        self.check(
++            ("SET k v EX 3", "OK"),
++            ("SET k w", "OK"),
++            ("TTL k", "(integer) 3"),
++            ("TICK 3", "(integer) 3"),
++            ("TTL k", "(integer) -2"),
++            ("SET k x", "OK"),
++            ("TTL k", "(integer) -1"),
++            ("EXPIREAT k 3", "(integer) 1"),
++            ("EXISTS k", "(integer) 0"),
++        )
++
++    def test_keys_patterns(self):
++        self.check(
++            ("RPUSH abc 1", "(integer) 1"),
++            ('SET "a*c" 1', "OK"),
++            (r'SET "a\\" 1', "OK"),
++            ('SET "[a]" 1', "OK"),
++            ('SET "x\\ny" 1', "OK"),
++            ('SET "" 1', "OK"),
++            (r"KEYS a\*c", ["(list) 1", '"a*c"']),
++            ("KEYS a\\", ["(list) 1", '"a\\\\"']),
++            ("KEYS [a]", ["(list) 1", '"[a]"']),
++            ("KEYS x*y", ["(list) 1", '"x\\ny"']),
++            ("KEYS x?y", ["(list) 1", '"x\\ny"']),
++            ('KEYS ""', ["(list) 1", '""']),
++            ("KEYS a?c", ["(list) 2", '"a*c"', '"abc"']),
++            ("KEYS a**c", ["(list) 2", '"a*c"', '"abc"']),
++            ("KEYS *b*c", ["(list) 1", '"abc"']),
++            ("KEYS ab*bc", ["(list) 0"]),
++        )
++
++    def test_many_stars_finish_quickly(self):
++        self.check(
++            (f"SET {'a' * 5000} 1", "OK"),
++            (f"KEYS {'*a' * 30}*b", ["(list) 0"]),
++        )
++
++    def test_list_editing(self):
++        self.check(
++            ("RPUSH l a x a x a", "(integer) 5"),
++            ("LREM l -2 a", "(integer) 2"),
++            ("LRANGE l 0 -1", ["(list) 3", '"a"', '"x"', '"x"']),
++            (f"LREM l {MIN} x", "(integer) 2"),
++            ("LINSERT l after a b", "(integer) 2"),
++            ("LINSERT l before zz b", "(integer) -1"),
++            (f"LRANGE l {MIN} {MAX}", ["(list) 2", '"a"', '"b"']),
++            ("LRANGE l 0 -3", ["(list) 0"]),
++            ("LINDEX l -3", "(nil)"),
++            ("LSET l 2 z", "ERR index out of range"),
++            ("LTRIM l 1 100", "OK"),
++            ("LRANGE l 0 -1", ["(list) 1", '"b"']),
++            ("LTRIM l 1 0", "OK"),
++            ("TYPE l", "none"),
++        )
++
++    def test_rename(self):
++        self.check(
++            ("RENAME a a", "ERR no such key"),
++            ("SET a 1 EX 9", "OK"),
++            ("RENAME a a", "OK"),
++            ("RENAMENX a a", "(integer) 0"),
++            ("RPUSH b x", "(integer) 1"),
++            ("RENAME a b", "OK"),
++            ("TYPE b", "string"),
++            ("TTL b", "(integer) 9"),
++        )
++
++
++class TransactionTests(Base):
++    def test_nested_rollback_and_commit(self):
++        self.check(
++            ("RPUSH l a", "(integer) 1"),
++            ("BEGIN", "OK"),
++            ("RPUSH l b", "(integer) 2"),
++            ("BEGIN", "OK"),
++            ("RPUSH l c", "(integer) 3"),
++            ("COMMIT", "OK"),
++            ("BEGIN", "OK"),
++            ("RPUSH l d", "(integer) 4"),
++            ("ROLLBACK", "OK"),
++            ("LLEN l", "(integer) 3"),
++            ("ROLLBACK", "OK"),
++            ("LRANGE l 0 -1", ["(list) 1", '"a"']),
++        )
++
++    def test_clock_and_selection_are_not_rolled_back(self):
++        self.check(
++            ("SET k v EX 5", "OK"),
++            ("BEGIN", "OK"),
++            ("PERSIST k", "(integer) 1"),
++            ("TICK 5", "(integer) 5"),
++            ("SELECT 3", "OK"),
++            ("SAVE f", "ERR in transaction"),
++            ("LOAD missing", "ERR in transaction"),
++            ("ROLLBACK", "OK"),
++            ("EXISTS k", "(integer) 0"),
++            ("DBSIZE", "(integer) 0"),
++            ("SELECT 0", "OK"),
++            ("EXISTS k", "(integer) 0"),
++        )
++
++
++class SnapshotTests(Base):
++    def setUp(self):
++        super().setUp()
++        self.directory = tempfile.TemporaryDirectory()
++        self.addCleanup(self.directory.cleanup)
++        previous = os.getcwd()
++        os.chdir(self.directory.name)
++        self.addCleanup(os.chdir, previous)
++
++    def test_round_trip(self):
++        replies(
++            self.session,
++            r'SET "\x00\xff" "😀\n"',
++            "HSET h b 2 a 1",
++            "RPUSH l z y z",
++            "EXPIRE l 10",
++            "SET gone v EX 1",
++            "SELECT 15",
++            "SET k v",
++            "TICK 2",
++            "SAVE s",
++        )
++        other = Session()
++        self.assertEqual(other.execute("SELECT 15"), ["OK"])
++        self.assertEqual(other.execute("LOAD s"), ["OK"])
++        self.assertEqual(other.execute("GET k"), ['"v"'])
++        self.session = other
++        self.check(
++            ("SELECT 0", "OK"),
++            ("TICK 0", "(integer) 2"),
++            ("DBSIZE", "(integer) 3"),
++            (r'GET "\x00\xff"', '"😀\\n"'),
++            ("HGETALL h", ["(hash) 2", '"a" "1"', '"b" "2"']),
++            ("LRANGE l 0 -1", ["(list) 3", '"z"', '"y"', '"z"']),
++            ("TTL l", "(integer) 8"),
++        )
++
++    def test_failures_leave_the_store_alone(self):
++        os.mkdir("directory")
++        head = '{"format":"stash-snapshot-1","clock":0,"databases":'
++        files = {
++            "empty": b"",
++            "binary": b"\xff\xfe",
++            "text": b"hello",
++            "json": b"{}",
++            "deep": b"[" * 100000,
++            "short": (head + "[{}]}").encode(),
++            "list": (head + '[{"k":["list",[],null]}' + ",{}" * 15 + "]}").encode(),
++        }
++        for name, content in files.items():
++            Path(name).write_bytes(content)
++        self.check(("SET k v", "OK"))
++        for name in (*files, "directory", "."):
++            self.check((f"LOAD {name}", "ERR bad snapshot"))
++        for name in ("nope", "no/file", "empty/file", '""', r'"a\x00"', "n" * 1000):
++            self.check((f"LOAD {name}", "ERR no such file"))
++        for name in ("no/file", "directory", '""', r'"a\x00"', "new/", "n" * 1000):
++            self.check((f"SAVE {name}", "ERR cannot write file"))
++        self.assertFalse(Path("no").exists())
++        self.check(("GET k", '"v"'), ("SAVE empty", "OK"), ("LOAD empty", "OK"))
++
++
++class ProcessTests(unittest.TestCase):
++    def test_streams(self):
++        with tempfile.TemporaryDirectory() as directory:
++            done = run(b"SET k \xff\r\nGET k\nGET k", directory)
++            self.assertEqual(done.stdout, b'OK\n"\xff\\r"\n"\xff\\r"\n')
++            self.assertEqual((done.returncode, done.stderr), (0, b""))
++            done = run(b"", directory)
++            self.assertEqual((done.returncode, done.stdout, done.stderr), (0, b"", b""))
++            done = run(b"SET a 1\n", directory, "")
++            self.assertEqual((done.returncode, done.stdout), (2, b""))
++            self.assertTrue(done.stderr.startswith(b"error: usage"))
++            self.assertEqual(done.stderr.count(b"\n"), 1)
+diff --git a/tests/test_undo_log.py b/tests/test_undo_log.py
+new file mode 100644
+index 0000000..bb6f757
+--- /dev/null
++++ b/tests/test_undo_log.py
+@@ -0,0 +1,85 @@
++"""Random command streams: the undo log against copying the whole store."""
++
++import copy
++import random
++import unittest
++
++from stash.commands import Session
++from stash.store import Store
++
++
++class CopyingStore(Store):
++    """Obviously correct, slow transactions: keep a full copy per BEGIN."""
++
++    def __init__(self):
++        super().__init__()
++        self.copies = []
++
++    @property
++    def in_transaction(self):
++        return bool(self.copies)
++
++    def begin(self):
++        self.copies.append(copy.deepcopy(self.databases))
++
++    def commit(self):
++        self.copies.pop()
++
++    def rollback(self):
++        self.databases = self.copies.pop()
++
++
++KEYS = ("a", "b", "c")
++DBS = ("0", "1", "2")
++TEMPLATES = (
++    "SET {k} {v}", "SET {k} {v} EX {n}", "DEL {k} {k2}", "INCR {k}", "GETDEL {k}",
++    "GETEX {k} EX {n}", "GETEX {k} PERSIST", "EXPIRE {k} {n}", "EXPIREAT {k} {n}",
++    "PERSIST {k}", "HSET {k} {v} {v2}", "HDEL {k} {v}", "HINCR {k} {v} 2",
++    "LPUSH {k} {v} {v2}", "RPUSH {k} {v}", "LPOP {k}", "RPOP {k} 2",
++    "LSET {k} 0 {v}", "LTRIM {k} 1 -1", "LREM {k} -1 {v}",
++    "LINSERT {k} AFTER {v} {v2}", "SELECT {d}", "MOVE {k} {d}", "SWAPDB {d} {d2}",
++    "FLUSHDB", "FLUSHALL", "RENAME {k} {k2}", "RENAMENX {k} {k2}",
++    "COPY {k} {k2} DB {d} REPLACE", "COPY {k} {k2}",
++)
++
++
++def dump(session):
++    """Every existing key of every database."""
++    return [
++        sorted(
++            (key, type(e.value).__name__, repr(e.value), e.expires)
++            for key, e in session.store.items(index)
++        )
++        for index in range(16)
++    ]
++
++
++class UndoLogTests(unittest.TestCase):
++    def test_against_full_copies(self):
++        for seed in range(1000):
++            rng = random.Random(seed)
++            real, model = Session(), Session()
++            model.store = CopyingStore()
++            history = []
++            for _ in range(150):
++                roll = rng.random()
++                if roll < 0.08:
++                    line = "BEGIN"
++                elif roll < 0.13:
++                    line = "ROLLBACK"
++                elif roll < 0.17:
++                    line = "COMMIT"
++                elif roll < 0.19:
++                    line = "TICK 1"
++                else:
++                    line = rng.choice(TEMPLATES).format(
++                        k=rng.choice(KEYS), k2=rng.choice(KEYS),
++                        v=rng.choice("12x"), v2=rng.choice("12x"),
++                        d=rng.choice(DBS), d2=rng.choice(DBS),
++                        n=rng.randint(1, 12),
++                    )
++                history.append(line)
++                self.assertEqual(
++                    real.execute(line), model.execute(line), (seed, history)
++                )
++                self.assertEqual(dump(real), dump(model), (seed, history))

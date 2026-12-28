@@ -1,0 +1,1030 @@
+diff --git a/main.py b/main.py
+index fb3d081..a57a809 100644
+--- a/main.py
++++ b/main.py
+@@ -1,9 +1,815 @@
++"""transit: fastest routes through a network of timed, one-way links.
++
++Search states are (via pointer, stop, label of the arriving link).  Each stop also has a
++"change" state (label -1): it is entered by paying the transfer time and may take any link.
++A search label is (time, transfers, links); transfers and links are packed into one integer
++(transfers << 32 | links), which compares in tie-break order.  Links are FIFO, so a label with
++no later time and no larger packed value is always at least as good.
++"""
++
++import gc
++import re
+ import sys
++from bisect import bisect_right
++from heapq import heapify, heappop, heappush
++
++MAX_VALUE = 10**12
++MAX_BUDGET = 2**63 - 1
++ONE_TRANSFER = 1 << 32
++LINKS_MASK = ONE_TRANSFER - 1
++ID_RE = re.compile(r"[A-Za-z0-9_-]+")
++DIGITS_RE = re.compile(r"[0-9]+")
++CLOCK_RE = re.compile(r"([0-9]+):([0-5][0-9])")
++BLANKS_RE = re.compile(r"[ \t]+")
++
++# Which later labels of a state still matter.
++FIRST_ONLY = 0  # none
++FEWER_TRANSFERS = 1  # those with fewer transfers
++FULL = 2  # those with smaller (transfers, links)
++
++
++class TransitError(Exception):
++    def __init__(self, message, code):
++        super().__init__(message)
++        self.message = message
++        self.code = code
++
++
++class LineError(Exception):
++    pass
++
++
++# ---------------------------------------------------------------- parsing
++
++
++def parse_number(text, low, high):
++    """The value of a digits-only number within [low, high], or None."""
++    if not DIGITS_RE.fullmatch(text):
++        return None
++    text = text.lstrip("0") or "0"
++    if len(text) > 19:
++        return None
++    value = int(text)
++    return value if low <= value <= high else None
++
++
++def parse_time(text):
++    clock = CLOCK_RE.fullmatch(text)
++    if not clock:
++        return parse_number(text, 0, MAX_VALUE)
++    hours = parse_number(clock[1], 0, MAX_VALUE)
++    if hours is None:
++        return None
++    value = hours * 60 + int(clock[2])
++    return value if value <= MAX_VALUE else None
++
++
++def need_number(text, low):
++    value = parse_number(text, low, MAX_VALUE)
++    if value is None:
++        raise LineError(f"invalid number {text!a}")
++    return value
++
++
++def need_time(text):
++    value = parse_time(text)
++    if value is None:
++        raise LineError(f"invalid time {text!a}")
++    return value
++
++
++def need_id(text, what):
++    if not ID_RE.fullmatch(text):
++        raise LineError(f"invalid {what} {text!a}")
++    return text
++
++
++def need_window(fields):
++    if fields[0] != "from" or fields[2] != "to":
++        raise LineError("expected 'from TIME to TIME'")
++    start, end = need_time(fields[1]), need_time(fields[3])
++    if start >= end:
++        raise LineError("the window must end after it starts")
++    return start, end
++
++
++def read_lines(path):
++    """Raw lines of a file, as bytes."""
++    try:
++        with open(path, "rb") as handle:
++            data = handle.read()
++    except (OSError, ValueError) as exc:
++        reason = getattr(exc, "strerror", None) or "invalid path"
++        raise TransitError(f"error: cannot read {path!a}: {reason}", 1) from None
++    return data.split(b"\n")
++
++
++def split_fields(raw):
++    """Fields of a line; empty for a blank line or a comment."""
++    if raw.endswith(b"\r"):
++        raw = raw[:-1]
++    try:
++        text = raw.decode("utf-8").strip(" \t")
++    except UnicodeDecodeError:
++        raise LineError("not valid UTF-8") from None
++    if not text or text[0] == "#":
++        return []
++    return BLANKS_RE.split(text)
++
++
++class Link:
++    """All links of one label between two stops, when departures are restricted."""
++
++    __slots__ = ("choices", "starts", "ends")
++
++    def __init__(self, choices, windows):
++        self.choices = choices  # (minutes, period or 0, offset)
++        self.starts = []
++        self.ends = []
++        for start, end in sorted(windows):
++            if self.ends and start <= self.ends[-1]:
++                self.ends[-1] = max(self.ends[-1], end)
++            else:
++                self.starts.append(start)
++                self.ends.append(end)
++
++    def window_at(self, time):
++        i = bisect_right(self.starts, time) - 1
++        return i if i >= 0 and time < self.ends[i] else -1
++
++    def arrive(self, ready):
++        """(arrival, minutes) of the best choice when ready at the given time."""
++        best = None
++        for minutes, period, offset in self.choices:
++            time = ready
++            while True:
++                if period:
++                    time = offset if time <= offset else time + (offset - time) % period
++                i = self.window_at(time)
++                if i < 0:
++                    break
++                time = self.ends[i]
++            if best is None or (time + minutes, minutes) < best:
++                best = (time + minutes, minutes)
++        return best
++
++    def latest(self, arrival):
++        """The latest ready time that still arrives by `arrival`, or -1."""
++        best = -1
++        for minutes, period, offset in self.choices:
++            time = arrival - minutes
++            while time >= 0:
++                if period:
++                    if time < offset:
++                        time = -1
++                        break
++                    time -= (time - offset) % period
++                i = self.window_at(time)
++                if i < 0:
++                    break
++                time = self.starts[i] - 1
++            best = max(best, time)
++        return best
++
++
++class Network:
++    """ids/names/index: stops numbered in ID order; lines: label names (0 is walking).
++
++    out[stop][label] is a list of (to, minutes, link); link is None when the link can
++    depart at any time, and otherwise `minutes` is only a lower bound.
++    """
++
++    def __init__(self, path):
++        names = {}
++        links = []
++        closed = set()
++        pair_windows = {}
++        line_windows = {}
++        used_lines = set()
++        interchange = {}
++        stop_uses = []  # (line number, stop)
++        suspends = []  # (line number, line)
++        transfer = None
++        self.timed = False
++        failure = None
++
++        raw_lines = read_lines(path)
++        number = 0
++        try:
++            for number, raw in enumerate(raw_lines, 1):
++                f = split_fields(raw)
++                if not f:
++                    continue
++                kind, count = f[0], len(f)
++                if kind == "stop":
++                    if count < 2:
++                        raise LineError("stop needs an ID")
++                    need_id(f[1], "stop ID")
++                    if f[1] in names:
++                        raise LineError(f"stop {f[1]} is declared twice")
++                    names[f[1]] = " ".join(f[2:])
++                elif kind in ("link", "both"):
++                    if not 4 <= count <= 6:
++                        raise LineError(f"wrong number of fields for {kind}")
++                    self.check_pair(f, number, stop_uses)
++                    minutes = need_number(f[3], 1)
++                    rest = f[4:]
++                    period = offset = 0
++                    if rest and rest[-1][0] == "@":
++                        period_text, plus, offset_text = rest.pop()[1:].partition("+")
++                        period = need_number(period_text, 1)
++                        offset = need_time(offset_text) if plus else 0
++                        self.timed = True
++                    if len(rest) > 1:
++                        raise LineError(f"wrong fields for {kind}")
++                    line = need_id(rest[0], "line") if rest else ""
++                    if line:
++                        used_lines.add(line)
++                    links.append((f[1], f[2], line, (minutes, period, offset)))
++                    if kind == "both":
++                        links.append((f[2], f[1], line, (minutes, period, offset)))
++                elif kind == "close":
++                    if count not in (3, 7):
++                        raise LineError("wrong number of fields for close")
++                    self.check_pair(f, number, stop_uses)
++                    if count == 3:
++                        closed.add((f[1], f[2]))
++                    else:
++                        pair_windows.setdefault((f[1], f[2]), []).append(need_window(f[3:]))
++                        self.timed = True
++                elif kind == "suspend":
++                    if count != 6:
++                        raise LineError("wrong number of fields for suspend")
++                    need_id(f[1], "line")
++                    line_windows.setdefault(f[1], []).append(need_window(f[2:]))
++                    suspends.append((number, f[1]))
++                    self.timed = True
++                elif kind == "transfer":
++                    if count != 2:
++                        raise LineError("wrong number of fields for transfer")
++                    value = need_number(f[1], 0)
++                    if transfer is not None:
++                        raise LineError("a second transfer line")
++                    transfer = value
++                elif kind == "interchange":
++                    if count != 3:
++                        raise LineError("wrong number of fields for interchange")
++                    need_id(f[1], "stop ID")
++                    stop_uses.append((number, f[1]))
++                    value = need_number(f[2], 0)
++                    if f[1] in interchange:
++                        raise LineError(f"a second interchange line for {f[1]}")
++                    interchange[f[1]] = value
++                else:
++                    raise LineError(f"unknown directive {kind!a}")
++        except LineError as exc:
++            failure = (number, str(exc))
++            # Uses on earlier lines may be satisfied by the rest of the file.
++            self.scan_rest(raw_lines[number - 1 :], names, used_lines)
++
++        problems = [failure] if failure else []
++        for number, stop in stop_uses:
++            if stop not in names:
++                problems.append((number, f"stop {stop} is not declared"))
++                break
++        for number, line in suspends:
++            if line not in used_lines:
++                problems.append((number, f"no link uses line {line}"))
++                break
++        if problems:
++            number, message = min(problems)
++            raise TransitError(f"error: line {number}: {message}", 1)
++
++        self.ids = sorted(names)
++        self.index = {stop: i for i, stop in enumerate(self.ids)}
++        self.names = [names[stop] for stop in self.ids]
++        self.lines = [""] + sorted(used_lines)
++        self.width = len(self.lines) + 1
++        default = transfer or 0
++        self.change = [interchange.get(stop, default) for stop in self.ids]
++        line_index = {line: i for i, line in enumerate(self.lines)}
++
++        groups = {}
++        for start, end, line, choice in links:
++            if (start, end) not in closed:
++                groups.setdefault((start, end, line), set()).add(choice)
++        self.out = [{} for _ in self.ids]
++        for (start, end, line), choices in groups.items():
++            windows = pair_windows.get((start, end), []) + line_windows.get(line, [])
++            # A timetabled link no quicker than an always-open one never arrives first.
++            kept = sorted(c for c in choices if not c[1])[:1]
++            kept += [c for c in choices if c[1] and (not kept or c[0] < kept[0][0])]
++            link = Link(kept, windows) if windows or kept[-1][1] else None
++            minutes = min(c[0] for c in kept)
++            edges = self.out[self.index[start]].setdefault(line_index[line], [])
++            edges.append((self.index[end], minutes, link))
++
++    @staticmethod
++    def check_pair(fields, number, stop_uses):
++        need_id(fields[1], "stop ID")
++        need_id(fields[2], "stop ID")
++        if fields[1] == fields[2]:
++            raise LineError("FROM and TO must be different")
++        stop_uses.append((number, fields[1]))
++        stop_uses.append((number, fields[2]))
++
++    @staticmethod
++    def scan_rest(raw_lines, names, used_lines):
++        for raw in raw_lines:
++            try:
++                f = split_fields(raw)
++            except LineError:
++                continue
++            if len(f) >= 2 and f[0] == "stop":
++                names.setdefault(f[1], "")
++            elif len(f) in (5, 6) and f[0] in ("link", "both") and f[4][0] != "@":
++                used_lines.add(f[4])
++
++
++# ---------------------------------------------------------------- searching
++
++
++class Search:
++    """Best-first search from one state.
++
++    `found` maps each requested target stop to its best (time, packed) once reached, and
++    `labels` maps (state, packed) to the earliest time for every useful label.
++    """
++
++    def __init__(self, net, via, limit, blocked, mode, keep):
++        self.net = net
++        self.via = via
++        self.limit = limit
++        self.blocked = blocked
++        self.mode = mode
++        self.keep = keep
++        self.labels = {}
++        self.found = {}
++
++    def run(self, stop, label, pointer, time, packed, targets, bound=None,
++            banned=(), estimate=None):
++        """Search until all targets are found; targets=None means every stop.
++
++        `banned` holds (to, label) links not to take from the first stop.  `estimate` maps
++        states to a lower bound of the minutes left; other states are dead ends.
++        """
++        net, via, mode, blocked = self.net, self.via, self.mode, self.blocked
++        out, change, width, size = net.out, net.change, net.width, len(net.ids)
++        goal = len(via)
++        max_packed = None if self.limit is None else ((self.limit + 1) << 32) - 1
++        labels, found, keep, push = self.labels, self.found, self.keep, self.push
++        remaining = None if targets is None else set(targets)
++        origin = stop
++        state = (pointer * size + stop) * width + label + 1
++        if estimate is not None and state not in estimate:
++            return
++        heap = [(time, packed, state, time)]
++        done = {}
++        pending = {}
++        while heap:
++            _, packed, state, time = heappop(heap)
++            if state in done:
++                if mode == FIRST_ONLY:
++                    continue
++                best = done[state]
++                if packed >= best or (mode == FEWER_TRANSFERS and packed >> 32 >= best >> 32):
++                    continue
++            done[state] = packed
++            if keep:
++                labels[state, packed] = time
++            place, label = divmod(state, width)
++            label -= 1
++            pointer, stop = divmod(place, size)
++            if pointer == goal and stop not in found:
++                if remaining is None:
++                    found[stop] = (time, packed)
++                elif stop in remaining:
++                    found[stop] = (time, packed)
++                    remaining.discard(stop)
++                    if not remaining:
++                        return
++            links = out[stop]
++            if label < 0:
++                groups = links.items()
++            else:
++                groups = ((label, links[label]),) if label in links else ()
++                more = packed + ONE_TRANSFER
++                if links and (max_packed is None or more <= max_packed):
++                    push(heap, pending, state - label - 1, time + change[stop], more, estimate)
++            packed += 1
++            for name, edges in groups:
++                for to, minutes, link in edges:
++                    if to in blocked or (banned and stop == origin and (to, name) in banned):
++                        continue
++                    arrival = time + minutes if link is None else link.arrive(time)[0]
++                    if bound is not None and arrival > bound:
++                        continue
++                    step = pointer < goal and via[pointer] == to
++                    node = ((pointer + step) * size + to) * width + name + 1
++                    push(heap, pending, node, arrival, packed, estimate)
++
++    @staticmethod
++    def push(heap, pending, node, time, packed, estimate):
++        old = pending.get(node)
++        if old is None or time < old[0] or (time == old[0] and packed < old[1]):
++            pending[node] = (time, packed)
++        elif packed >= old[1]:
++            return
++        if estimate is None:
++            heappush(heap, (time, packed, node, time))
++        elif node in estimate:
++            heappush(heap, (time + estimate[node], packed, node, time))
++
++    # Rebuilding the chosen route.
++
++    def moves(self, state, packed, time):
++        """Real links from a label: (to, label, next key, arrival, minutes, penalty, link)."""
++        net = self.net
++        width, size = net.width, len(net.ids)
++        place, label = divmod(state, width)
++        label -= 1
++        pointer, stop = divmod(place, size)
++        for name, edges in net.out[stop].items():
++            penalty, value = 0, packed + 1
++            if label >= 0 and name != label:
++                penalty = net.change[stop]
++                value += ONE_TRANSFER
++            for to, minutes, link in edges:
++                step = pointer < len(self.via) and self.via[pointer] == to
++                key = (((pointer + step) * size + to) * width + name + 1, value)
++                if key not in self.labels:
++                    continue
++                if link is None:
++                    arrival = time + penalty + minutes
++                else:
++                    arrival, minutes = link.arrive(time + penalty)
++                yield to, name, key, arrival, minutes, penalty, link
++
++    def latest_times(self, target):
++        """For each label on a best route, the latest time that still allows that route."""
++        net, labels, via = self.net, self.labels, self.via
++        width, size, change, out = net.width, len(net.ids), net.change, net.out
++        end, best = self.found[target]
++        goal = len(via)
++        late = {}
++        # More links first; at equal links, change states (more transfers) first.
++        order = sorted(labels, key=lambda k: (k[1] & LINKS_MASK, k[1]), reverse=True)
++        for key in order:
++            state, packed = key
++            place, label = divmod(state, width)
++            label -= 1
++            pointer, stop = divmod(place, size)
++            if packed == best and stop == target and pointer == goal and labels[key] == end:
++                late[key] = end
++                continue
++            links = out[stop]
++            limit = -1
++            if label < 0:
++                groups = links.items()
++            else:
++                groups = ((label, links[label]),) if label in links else ()
++                after = late.get((state - label - 1, packed + ONE_TRANSFER))
++                if after is not None:
++                    limit = after - change[stop]
++            for name, edges in groups:
++                for to, minutes, link in edges:
++                    step = pointer < goal and via[pointer] == to
++                    node = ((pointer + step) * size + to) * width + name + 1
++                    after = late.get((node, packed + 1))
++                    if after is not None:
++                        value = after - minutes if link is None else link.latest(after)
++                        if value > limit:
++                            limit = value
++            if limit >= labels[key]:
++                late[key] = limit
++        return late
++
++    def route(self, start, target):
++        """The best route from the start key: a list of (stop, label, time, packed, minutes)."""
++        late = self.latest_times(target)
++        end, best = self.found[target]
++        layers = [{start: self.labels[start]}]
++        for _ in range((best - start[1]) & LINKS_MASK):
++            chosen, layer = None, {}
++            for (state, packed), time in layers[-1].items():
++                for to, _, key, arrival, *_ in self.moves(state, packed, time):
++                    if (chosen is not None and to > chosen) or arrival > late.get(key, -1):
++                        continue
++                    if to != chosen:
++                        chosen, layer = to, {}
++                    if key not in layer or arrival < layer[key]:
++                        layer[key] = arrival
++            layers.append(layer)
++
++        # The same again with the stops fixed, to choose the labels.
++        limits = [{key: end for key in layers[-1]}]
++        for layer in reversed(layers[:-1]):
++            after, current = limits[-1], {}
++            for (state, packed), time in layer.items():
++                for _, _, key, _, minutes, penalty, link in self.moves(state, packed, time):
++                    if key in after:
++                        value = after[key]
++                        value = value - minutes if link is None else link.latest(value)
++                        value -= penalty
++                        if value >= time and value > current.get((state, packed), -1):
++                            current[state, packed] = value
++            limits.append(current)
++        limits.reverse()
++
++        width, size = self.net.width, len(self.net.ids)
++        key, time = start, self.labels[start]
++        path = []
++        for after in limits[1:]:
++            label, key, time, minutes = min(
++                (name, following, arrival, minutes)
++                for _, name, following, arrival, minutes, _, _ in self.moves(*key, time)
++                if arrival <= after.get(following, -1)
++            )
++            path.append((key[0] // width % size, label, time, key[1], minutes))
++        return path
++
++
++def search_mode(net, limit):
++    if net.timed:
++        return FULL
++    return FIRST_ONLY if limit is None else FEWER_TRANSFERS
++
++
++def first_pointer(via, start):
++    return 1 if via and via[0] == start else 0
++
++
++def find_route(net, start, target, time, via, avoid, limit):
++    """The chosen route as a list of (stop, label, time, packed, minutes), or None."""
++    search = Search(net, via, limit, avoid - {start, target}, search_mode(net, limit), True)
++    pointer = first_pointer(via, start)
++    search.run(start, -1, pointer, time, 0, (target,))
++    if target not in search.found:
++        return None
++    state = (pointer * len(net.ids) + start) * net.width
++    return search.route((state, 0), target)
++
++
++def remaining_times(net, target, blocked):
++    """Lower bounds (exact without timetables) of the minutes from each state to target."""
++    width = net.width
++    incoming = [{} for _ in net.ids]
++    for stop, links in enumerate(net.out):
++        for label, edges in links.items():
++            for to, minutes, _ in edges:
++                incoming[to].setdefault(label, []).append((stop, minutes))
++    result = {}
++    heap = [(0, target * width)]
++    heap += [(0, target * width + label + 1) for label in incoming[target]]
++    heapify(heap)
++    while heap:
++        time, state = heappop(heap)
++        if state in result:
++            continue
++        result[state] = time
++        stop, label = divmod(state, width)
++        if stop in blocked:
++            continue
++        if label == 0:
++            for name in incoming[stop]:
++                heappush(heap, (time + net.change[stop], state + name + 1))
++            continue
++        for before, minutes in incoming[stop].get(label - 1, ()):
++            heappush(heap, (time + minutes, before * width))
++            heappush(heap, (time + minutes, before * width + label))
++    return result
++
++
++def find_alternatives(net, start, target, time, avoid, limit, count):
++    """Up to `count` best routes that never repeat a stop.
++
++    The set of routes is split by common prefix and banned next links.  Each part is
++    represented by its best route, which may repeat a stop after the prefix; such a route
++    is not reported, but is still a bound for its part and splits it further.
++    """
++    blocked = avoid - {start, target}
++    estimate = remaining_times(net, target, blocked)
++    mode = search_mode(net, limit)
++    heap = []
++
++    def add(prefix, banned):
++        stop, label, now, packed = prefix[-1][:4] if prefix else (start, -1, time, 0)
++        used = blocked | {start} | {hop[0] for hop in prefix}
++        search = Search(net, (), limit, used, mode, True)
++        search.run(stop, label, 0, now, packed, (target,), banned=banned, estimate=estimate)
++        if target not in search.found:
++            return
++        path = prefix + search.route((stop * net.width + label + 1, packed), target)
++        end, best = search.found[target]
++        key = (end, best, [hop[0] for hop in path], [hop[1] for hop in path])
++        heappush(heap, (key, len(prefix), path, banned))
++
++    add([], frozenset())
++    routes = []
++    while heap:
++        _, fixed, path, banned = heappop(heap)
++        seen = {start}
++        simple = len(path)
++        for i, hop in enumerate(path):
++            if hop[0] in seen:
++                simple = i
++                break
++            seen.add(hop[0])
++        if simple == len(path):
++            routes.append(path)
++            if len(routes) == count:
++                break
++        for i in range(fixed, min(simple + 1, len(path))):
++            hop = path[i][:2]
++            add(path[:i], banned | {hop} if i == fixed else frozenset((hop,)))
++    return routes
++
++
++# ---------------------------------------------------------------- commands
++
++
++def format_route(net, start, time, path):
++    stops = [net.ids[start]] + [net.ids[hop[0]] for hop in path]
++    end, packed = (path[-1][2], path[-1][3]) if path else (time, 0)
++    lines = [
++        "route: " + " -> ".join(stops),
++        f"minutes: {end - time}",
++        f"links: {len(path)}",
++    ]
++    segments = []
++    penalties = 0
++    for i, hop in enumerate(path):
++        if not i or hop[1] != path[i - 1][1]:
++            if i:
++                penalties += net.change[path[i - 1][0]]
++            segments.append((hop[1], [stops[i]]))
++        segments[-1][1].append(stops[i + 1])
++    if net.timed:
++        lines.append(f"waiting: {end - time - penalties - sum(hop[4] for hop in path)}")
++    if any(hop[1] for hop in path):
++        lines.append(f"transfers: {packed >> 32}")
++        for label, places in segments:
++            head = f"ride {net.lines[label]}: " if label else "walk: "
++            lines.append(head + " -> ".join(places))
++    return "\n".join(lines) + "\n"
++
++
++def run_route(net, args, options, via, avoid):
++    start, target = net.index[args[1]], net.index[args[2]]
++    time, limit = options["--at"] or 0, options["--max-transfers"]
++    count = options["--alternatives"]
++    if count is not None:
++        routes = find_alternatives(net, start, target, time, avoid, limit, count)
++    else:
++        path = find_route(net, start, target, time, via, avoid, limit)
++        routes = [] if path is None else [path]
++    if not routes:
++        return "no route\n", 3
++    return "\n".join(format_route(net, start, time, path) for path in routes), 0
++
++
++def run_reach(net, args, options, budget):
++    start, time = net.index[args[1]], options["--at"] or 0
++    limit = options["--max-transfers"]
++    mode = FIRST_ONLY if limit is None else FEWER_TRANSFERS
++    search = Search(net, (), limit, frozenset(), mode, False)
++    search.run(start, -1, 0, time, 0, None, bound=time + budget)
++    lines = []
++    for minutes, stop in sorted((found[0] - time, stop) for stop, found in search.found.items()):
++        fields = [str(minutes), net.ids[stop]]
++        if net.names[stop]:
++            fields.append(net.names[stop])
++        lines.append(" ".join(fields) + "\n")
++    return "".join(lines), 0
++
++
++def read_queries(net, path, default):
++    queries = []
++    for number, raw in enumerate(read_lines(path), 1):
++        try:
++            f = split_fields(raw)
++            if not f:
++                continue
++            if len(f) not in (2, 3):
++                raise LineError("expected FROM TO [TIME]")
++            for stop in f[:2]:
++                if stop not in net.index:
++                    raise LineError(f"unknown stop {stop!a}")
++            time = need_time(f[2]) if len(f) == 3 else default
++        except LineError as exc:
++            raise TransitError(f"error: queries line {number}: {exc}", 1) from None
++        queries.append((net.index[f[0]], net.index[f[1]], time))
++    return queries
++
++
++def run_batch(net, args, options, via, avoid):
++    queries = read_queries(net, args[1], options["--at"] or 0)
++    limit = options["--max-transfers"]
++    groups = {}
++    for start, target, time in queries:
++        key = (start, time, avoid - {start, target})
++        groups.setdefault(key, set()).add(target)
++    answers = {}
++    for (start, time, blocked), targets in groups.items():
++        search = Search(net, via, limit, blocked, search_mode(net, limit), False)
++        search.run(start, -1, first_pointer(via, start), time, 0, targets)
++        for target, found in search.found.items():
++            answers[start, target, time] = found
++    lines = []
++    for start, target, time in queries:
++        head = f"{net.ids[start]} {net.ids[target]}"
++        found = answers.get((start, target, time))
++        if found:
++            end, packed = found
++            lines.append(f"{head} {end - time} {packed & LINKS_MASK} {packed >> 32}\n")
++        else:
++            lines.append(f"{head} -\n")
++    return "".join(lines), 0
++
++
++def usage(message):
++    return TransitError(f"usage: transit route|reach|batch FILE ... ({message})", 2)
++
++
++def parse_args(argv):
++    counts = {"route": 3, "reach": 3, "batch": 2}
++    if not argv or argv[0] not in counts:
++        raise usage("missing or unknown command")
++    command = argv[0]
++    allowed = {"--at", "--max-transfers"}
++    if command != "reach":
++        allowed |= {"--avoid", "--via"}
++    if command == "route":
++        allowed.add("--alternatives")
++    options = {"--at": None, "--max-transfers": None, "--alternatives": None,
++               "--avoid": [], "--via": []}
++    positional = []
++    rest = iter(argv[1:])
++    for arg in rest:
++        if not arg.startswith("--"):
++            positional.append(arg)
++            continue
++        if arg not in allowed:
++            raise usage(f"unexpected option {arg!a}")
++        value = next(rest, None)
++        if value is None:
++            raise usage(f"{arg} needs a value")
++        if arg in ("--avoid", "--via"):
++            options[arg].append(value)
++            continue
++        if options[arg] is not None:
++            raise usage(f"{arg} given twice")
++        if arg == "--at":
++            number = parse_time(value)
++        elif arg == "--max-transfers":
++            number = parse_number(value, 0, 1000000)
++        else:
++            number = parse_number(value, 1, 100)
++        if number is None:
++            raise usage(f"invalid value for {arg}")
++        options[arg] = number
++    if len(positional) != counts[command]:
++        raise usage("wrong number of arguments")
++    if options["--alternatives"] is not None and options["--via"]:
++        raise usage("--alternatives cannot be combined with --via")
++    return command, positional, options
++
++
++def run(argv):
++    command, args, options = parse_args(argv)
++    budget = None
++    if command == "reach":
++        budget = parse_number(args[2], 0, MAX_BUDGET)
++        if budget is None:
++            raise usage("invalid budget")
++    net = Network(args[0])
++    given = {"route": args[1:3], "reach": args[1:2], "batch": []}[command]
++    for stop in given + options["--avoid"] + options["--via"]:
++        if stop not in net.index:
++            raise TransitError(f"error: unknown stop {stop!a}", 2)
++    for stop in options["--via"]:
++        if stop in options["--avoid"]:
++            raise TransitError(f"error: via stop {stop} is also avoided", 2)
++    via = tuple(net.index[stop] for stop in options["--via"])
++    avoid = frozenset(net.index[stop] for stop in options["--avoid"])
++    if command == "route":
++        return run_route(net, args, options, via, avoid)
++    if command == "reach":
++        return run_reach(net, args, options, budget)
++    return run_batch(net, args, options, via, avoid)
+ 
+ 
+-def main() -> None:
+-    sys.exit("not implemented yet")
++def main() -> int:
++    gc.disable()  # short-lived process with few reference cycles
++    try:
++        output, code = run(sys.argv[1:])
++    except TransitError as exc:
++        print(exc.message, file=sys.stderr)
++        return exc.code
++    sys.stdout.buffer.write(output.encode("utf-8"))
++    sys.stdout.buffer.flush()
++    return code
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    sys.exit(main())
+diff --git a/tests/check_speed.py b/tests/check_speed.py
+new file mode 100644
+index 0000000..8c9546d
+--- /dev/null
++++ b/tests/check_speed.py
+@@ -0,0 +1,39 @@
++"""Manual check: times each command on a large random network, and prints some errors."""
++
++import random
++import sys
++import tempfile
++import time
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import main as transit  # noqa: E402
++
++rng = random.Random(1)
++size = 10000
++lines = [f"stop s{i}" for i in range(size)] + ["transfer 3"]
++for _ in range(3 * size):
++    a, b = rng.sample(range(size), 2)
++    timetable = f"@{rng.randint(1, 60)}+{rng.randint(0, 60)}"
++    lines.append(f"both s{a} s{b} {rng.randint(1, 30)} L{rng.randint(1, 200)} {timetable}")
++
++with tempfile.TemporaryDirectory() as folder:
++    net, bad = str(Path(folder) / "net"), str(Path(folder) / "bad")
++    Path(net).write_text("\n".join(lines))
++    Path(bad).write_bytes(b"stop A\nclose A B from 1 to 2\nstop B\nlink A B 1 @5 x\n\xff\n")
++    for args in (
++        ["route", net, "s1", "s2"],
++        ["route", net, "s1", "s2", "--max-transfers", "4"],
++        ["route", net, "s1", "s2", "--via", "s7"],
++        ["route", net, "s1", "s2", "--alternatives", "10"],
++        ["reach", net, "s1", "100"],
++        ["route", bad, "A", "B"],
++        ["route", folder, "A", "B"],
++        ["reach", net, "s1", "5x"],
++    ):
++        begin = time.time()
++        try:
++            result = transit.run(args)[0].split("\n")[1]
++        except transit.TransitError as exc:
++            result = f"{exc.code} {exc.message}"
++        print(f"{time.time() - begin:.2f}s", args[0], *args[4:], "|", result)
+diff --git a/tests/test_transit.py b/tests/test_transit.py
+new file mode 100644
+index 0000000..ca42eb0
+--- /dev/null
++++ b/tests/test_transit.py
+@@ -0,0 +1,156 @@
++"""Runs examples/ through the command line, and compares random networks with brute force."""
++
++import json
++import random
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(ROOT))
++import main as transit  # noqa: E402
++
++
++class Examples(unittest.TestCase):
++    def test_examples(self):
++        for path in sorted((ROOT / "examples").glob("*.json")):
++            case = json.loads(path.read_text("utf-8"))
++            with self.subTest(path.stem), tempfile.TemporaryDirectory() as folder:
++                for name, text in case["files"].items():
++                    (Path(folder) / name).write_bytes(text.encode("utf-8"))
++                done = subprocess.run(
++                    [sys.executable, str(ROOT / "main.py"), *case["args"]],
++                    cwd=folder, capture_output=True, input=(case["stdin"] or "").encode(),
++                )
++                self.assertEqual(done.stdout.decode("utf-8"), case["stdout"])
++                self.assertEqual(done.returncode, case["exit"])
++                prefix = case["stderr_prefix"] or ""
++                self.assertTrue(done.stderr.decode("utf-8").startswith(prefix), done.stderr)
++
++
++def brute(links, windows, change, start, target, at, via, avoid, limit, simple, depth):
++    """Every route of at most `depth` links, as sorted (minutes, x, n, stops, labels, wait)."""
++    found = {}
++
++    def depart(link, time):
++        _, _, _, label, period, offset = link
++        while True:
++            open_ = not period or (time >= offset and (time - offset) % period == 0)
++            if open_ and not any(
++                key in (link[:2], label) and a <= time < b for key, a, b in windows
++            ):
++                return time
++            time += 1
++
++    def walk(stops, labels, time, transfers, wait):
++        if stops[-1] == target:
++            rest = list(via)
++            for stop in stops:
++                if rest and rest[0] == stop:
++                    rest.pop(0)
++            if not rest:
++                key = (time - at, transfers, len(labels), stops, labels)
++                found[key] = wait
++                return
++        if len(labels) == depth or (stops[-1] in avoid and stops[-1] not in (start, target)):
++            return
++        options = {}
++        for link in links:
++            if link[0] != stops[-1] or (simple and link[1] in stops):
++                continue
++            moved = bool(labels) and labels[-1] != link[3]
++            ready = time + (change[stops[-1]] if moved else 0)
++            leave = depart(link, ready)
++            option = (leave + link[2], link[2], leave - ready, moved)
++            key = link[1], link[3]
++            options[key] = min(options.get(key, option), option)
++        for (to, label), (arrival, _, waited, moved) in options.items():
++            if transfers + moved <= limit:
++                walk(stops + (to,), labels + (label,), arrival, transfers + moved, wait + waited)
++
++    walk((start,), (), at, 0, 0)
++    return [key + (found[key],) for key in sorted(found)]
++
++
++class BruteForce(unittest.TestCase):
++    def test_random(self):
++        rng = random.Random(7)
++        with tempfile.TemporaryDirectory() as folder:
++            path = str(Path(folder) / "net")
++            for round_ in range(1500):
++                self.one(rng, path, round_)
++
++    def one(self, rng, path, round_):
++        stops = "ABCDE"[: rng.randint(3, 5)]
++        timed = rng.random() < 0.7
++        text = [f"stop {stop}" for stop in stops]
++        links, windows = [], []
++        for _ in range(rng.randint(3, 8)):
++            a, b = rng.sample(stops, 2)
++            minutes, label = rng.randint(1, 4), rng.choice(["", "r", "b"])
++            period = rng.randint(1, 9) if timed and rng.random() < 0.5 else 0
++            offset = rng.randint(0, 9) if period else 0
++            links.append((a, b, minutes, label, period, offset))
++            text.append(f"link {a} {b} {minutes} {label}" + (f" @{period}+{offset}" if period else ""))
++        if timed:
++            for _ in range(rng.randint(0, 3)):
++                a, b = rng.sample(stops, 2)
++                low = rng.randint(0, 9)
++                high = low + rng.randint(1, 8)
++                key = rng.choice([(a, b), "r"])
++                if key == "r" and not any(link[3] == "r" for link in links):
++                    continue
++                windows.append((key, low, high))
++                head = "suspend r" if key == "r" else f"close {a} {b}"
++                text.append(f"{head} from {low} to {high}")
++        default = rng.randint(0, 3)
++        change = {stop: rng.choice([default, default, rng.randint(0, 3)]) for stop in stops}
++        text.append(f"transfer {default}")
++        text += [f"interchange {s} {v}" for s, v in change.items() if v != default]
++        Path(path).write_text("\n".join(text))
++
++        start, target = rng.choice(stops), rng.choice(stops)
++        at, limit = rng.randint(0, 6), rng.choice([0, 1, 2, 99, 99])
++        avoid = rng.sample(stops, rng.randint(0, 1))
++        args = [path, start, target, "--at", str(at)]
++        if limit < 99:
++            args += ["--max-transfers", str(limit)]
++        for stop in avoid:
++            args += ["--avoid", stop]
++        simple = round_ % 2 == 0
++        via = []
++        if simple:
++            args += ["--alternatives", "4"]
++        else:
++            via = [s for s in rng.choices(stops, k=rng.randint(0, 2)) if s not in avoid]
++            for stop in via:
++                args += ["--via", stop]
++        depth = 7
++        want = brute(links, windows, change, start, target, at, via, avoid, limit, simple, depth)
++        out, code = transit.run(["route", *args])
++        if not want:
++            if code == 0:  # only routes too long for the brute force are acceptable
++                self.assertGreater(int(out.split("links: ")[1].split()[0]), depth, text)
++            return
++        blocks = out.split("\n\n")
++        self.assertEqual(len(blocks), min(4, len(want)) if simple else 1, (text, args))
++        for block, row in zip(blocks, want):
++            lines = block.split("\n")
++            if int(lines[2][7:]) > depth:
++                continue
++            context = (text, args, row)
++            self.assertEqual(lines[0], "route: " + " -> ".join(row[3]), context)
++            self.assertEqual(lines[1:3], [f"minutes: {row[0]}", f"links: {row[2]}"], context)
++            if any(link[4] for link in links) or windows:
++                self.assertEqual(lines[3], f"waiting: {row[5]}", context)
++            if any(row[4]):
++                self.assertIn(f"transfers: {row[1]}", lines, context)
++                rides = [x.split(":")[0].split()[-1] for x in lines if x[:4] in ("ride", "walk")]
++                runs = [x for i, x in enumerate(row[4]) if not i or row[4][i - 1] != x]
++                self.assertEqual(rides, [x or "walk" for x in runs], context)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,1342 @@
+diff --git a/main.py b/main.py
+index fb3d081..51f7b86 100644
+--- a/main.py
++++ b/main.py
+@@ -1,8 +1,1241 @@
++"""ember: an interpreter for the Ember expression language (see README.md).
++
++The parser compiles each line straight to Python closures taking one frame
++(a list): frame[0] is the call depth, then parameters, then captured values
++and block / let-in locals.  Names are resolved to slots while parsing.
++Python-to-Python calls do not use the C stack in 3.12, so deep nesting only
++needs a high recursion limit.
++"""
++import gc
++import operator
++import os
++import re
+ import sys
++import threading
++from math import gcd as _gcd
++from sys import getrefcount
++
++MAXI = 9223372036854775807
++MINI = -MAXI - 1
++MAXLEN = 1000000
++MAXDEPTH = 10000
++
++
++class EmberError(Exception):
++    def __init__(self, pos, msg):
++        self.pos = pos
++        self.msg = msg
++
++
++class Func:
++    __slots__ = ("name", "nparams", "body", "tail")
++
++    def __init__(self, name, nparams, body, tail):
++        self.name = name
++        self.nparams = nparams
++        self.body = body
++        self.tail = tail
++
++
++class Builtin:
++    __slots__ = ("name", "lo", "hi", "impl")
++
++    def __init__(self, name, lo, hi, impl):
++        self.name = name
++        self.lo = lo
++        self.hi = hi
++        self.impl = impl
++
++
++# ---------------------------------------------------------------- values
++
++def quote(s):
++    return ('"' + s.replace("\\", "\\\\").replace('"', '\\"')
++            .replace("\n", "\\n").replace("\t", "\\t") + '"')
++
++
++class TooLong(Exception):
++    pass
++
++
++def write_value(v, out, room):
++    """Append the nested text of v to out; room is [characters left]."""
++    t = type(v)
++    if t is list:
++        out.append("[")
++        room[0] -= 2 * max(len(v), 1)
++        first = True
++        for x in v:
++            if not first:
++                out.append(", ")
++            first = False
++            write_value(x, out, room)
++        out.append("]")
++    elif t is dict:
++        out.append("{")
++        room[0] -= 4 * len(v) or 2
++        first = True
++        for k, x in v.items():
++            if not first:
++                out.append(", ")
++            first = False
++            write_value(k, out, room)
++            out.append(": ")
++            write_value(x, out, room)
++        out.append("}")
++    else:
++        if t is int:
++            s = str(v)
++        elif t is str:
++            s = quote(v)
++        elif v.name is None:
++            s = "<fn>"
++        else:
++            s = "<fn " + v.name + ">"
++        out.append(s)
++        room[0] -= len(s)
++    if room[0] < 0:
++        raise TooLong
++
++
++def to_text(v, limit=float("inf")):
++    t = type(v)
++    if t is str:
++        return v
++    if t is int:
++        return str(v)
++    out = []
++    write_value(v, out, [limit])
++    return "".join(out)
++
++
++def equal(a, b, pos):
++    t = type(a)
++    if t is not type(b) or t is Func or t is Builtin:
++        raise EmberError(pos, "type error")
++    if t is list:
++        if len(a) != len(b):
++            return False
++        for i in range(len(a)):
++            if not equal(a[i], b[i], pos):
++                return False
++        return True
++    if t is dict:
++        if a.keys() != b.keys():
++            return False
++        for k in a:
++            if not equal(a[k], b[k], pos):
++                return False
++        return True
++    return a == b
++
++
++# ---------------------------------------------------------------- operators
++
++def terr(pos):
++    return EmberError(pos, "type error")
++
++
++def check_int(r, pos):
++    if MINI <= r <= MAXI:
++        return r
++    raise EmberError(pos, "integer overflow")
++
++
++def add_slow(a, b, pos):
++    t = type(a)
++    if t is type(b):
++        if t is int:
++            raise EmberError(pos, "integer overflow")
++        if t is str or t is list:
++            if len(a) + len(b) > MAXLEN:
++                raise EmberError(pos, "string too long" if t is str else "list too long")
++            return a + b
++    raise terr(pos)
++
++
++def mul_slow(a, b, pos):
++    if type(a) is int:
++        a, b = b, a
++    t = type(a)
++    if type(b) is not int or (t is not str and t is not list):
++        if t is int and type(b) is int:
++            raise EmberError(pos, "integer overflow")
++        raise terr(pos)
++    if b < 0:
++        raise EmberError(pos, "negative repeat count")
++    if len(a) * b > MAXLEN:
++        raise EmberError(pos, "string too long" if t is str else "list too long")
++    return a * b if a else a
++
++
++def op_add(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is int and type(b) is int:
++            c = a + b
++            if MINI <= c <= MAXI:
++                return c
++        return add_slow(a, b, pos)
++    return f
++
++
++def op_sub(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is int and type(b) is int:
++            c = a - b
++            if MINI <= c <= MAXI:
++                return c
++            raise EmberError(pos, "integer overflow")
++        raise terr(pos)
++    return f
++
++
++def op_mul(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is int and type(b) is int:
++            c = a * b
++            if MINI <= c <= MAXI:
++                return c
++        return mul_slow(a, b, pos)
++    return f
++
++
++def op_div(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is not int or type(b) is not int:
++            raise terr(pos)
++        if b == 0:
++            raise EmberError(pos, "division by zero")
++        if (a < 0) != (b < 0):
++            return -(abs(a) // abs(b))
++        return check_int(a // b, pos)
++    return f
++
++
++def op_mod(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is not int or type(b) is not int:
++            raise terr(pos)
++        if b == 0:
++            raise EmberError(pos, "division by zero")
++        return -(-a % abs(b)) if a < 0 else a % abs(b)
++    return f
++
++
++def op_pow(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is not int or type(b) is not int:
++            raise terr(pos)
++        if b < 0:
++            raise EmberError(pos, "negative exponent")
++        if -1 <= a <= 1:
++            if b == 0:
++                return 1
++            return a if b & 1 else a * a
++        if b > 64:
++            raise EmberError(pos, "integer overflow")
++        return check_int(a ** b, pos)
++    return f
++
++
++def op_eq(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is int and type(b) is int:
++            return 1 if a == b else 0
++        return 1 if equal(a, b, pos) else 0
++    return f
++
++
++def op_ne(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        b = r(fr)
++        if type(a) is int and type(b) is int:
++            return 1 if a != b else 0
++        return 0 if equal(a, b, pos) else 1
++    return f
++
++
++def ordering(cmp):
++    def make(l, r, pos):
++        def f(fr):
++            a = l(fr)
++            b = r(fr)
++            t = type(a)
++            if t is type(b) and (t is int or t is str):
++                return 1 if cmp(a, b) else 0
++            raise terr(pos)
++        return f
++    return make
++
++
++def op_and(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        if type(a) is not int:
++            raise terr(pos)
++        if a == 0:
++            return 0
++        b = r(fr)
++        if type(b) is not int:
++            raise terr(pos)
++        return 1 if b else 0
++    return f
++
++
++def op_or(l, r, pos):
++    def f(fr):
++        a = l(fr)
++        if type(a) is not int:
++            raise terr(pos)
++        if a:
++            return 1
++        b = r(fr)
++        if type(b) is not int:
++            raise terr(pos)
++        return 1 if b else 0
++    return f
++
++
++def op_not(e, pos):
++    def f(fr):
++        a = e(fr)
++        if type(a) is not int:
++            raise terr(pos)
++        return 0 if a else 1
++    return f
++
++
++def op_neg(e, pos):
++    def f(fr):
++        a = e(fr)
++        if type(a) is not int:
++            raise terr(pos)
++        if a == MINI:
++            raise EmberError(pos, "integer overflow")
++        return -a
++    return f
++
++
++def op_index(x, i, pos):
++    def f(fr):
++        v = x(fr)
++        k = i(fr)
++        t = type(v)
++        if t is list or t is str:
++            if type(k) is not int:
++                raise terr(pos)
++            n = len(v)
++            if k < 0:
++                k += n
++            if 0 <= k < n:
++                return v[k]
++            raise EmberError(pos, "index out of range")
++        if t is dict:
++            if type(k) is not int and type(k) is not str:
++                raise terr(pos)
++            if k in v:
++                return v[k]
++            raise EmberError(pos, "key not found")
++        raise terr(pos)
++    return f
++
++
++def op_if(c, x, y, pos):
++    def f(fr):
++        v = c(fr)
++        if type(v) is not int:
++            raise terr(pos)
++        return x(fr) if v else y(fr)
++    return f
++
++
++def op_call(callee, args, pos):
++    nargs = len(args)
++
++    def f(fr):
++        fn = callee(fr)
++        t = type(fn)
++        if t is Func:
++            new = [fr[0] + 1]
++            for a in args:
++                new.append(a(fr))
++            if fn.nparams != nargs:
++                raise EmberError(pos, "wrong number of arguments")
++            if new[0] > MAXDEPTH:
++                raise EmberError(pos, "recursion limit")
++            new += fn.tail
++            return fn.body(new)
++        if t is not Builtin:
++            raise EmberError(pos, "not a function")
++        vals = []
++        for a in args:
++            vals.append(a(fr))
++        if nargs < fn.lo or nargs > fn.hi:
++            raise EmberError(pos, "wrong number of arguments")
++        return fn.impl(vals, fr[0], pos)
++    return f
++
++
++def apply(fn, vals, depth, pos):
++    """Call fn from inside a built-in; call errors belong to the built-in's call."""
++    n = len(vals)
++    if type(fn) is Func:
++        if fn.nparams != n:
++            raise EmberError(pos, "wrong number of arguments")
++        if depth >= MAXDEPTH:
++            raise EmberError(pos, "recursion limit")
++        new = [depth + 1]
++        new += vals
++        new += fn.tail
++        return fn.body(new)
++    if n < fn.lo or n > fn.hi:
++        raise EmberError(pos, "wrong number of arguments")
++    return fn.impl(vals, depth, pos)
++
++
++# ---------------------------------------------------------------- built-ins
++
++def need(ok, pos):
++    if not ok:
++        raise EmberError(pos, "type error")
++
++
++def is_fn(v):
++    return type(v) is Func or type(v) is Builtin
++
++
++def is_key(v):
++    return type(v) is int or type(v) is str
++
++
++def b_abs(a, depth, pos):
++    need(type(a[0]) is int, pos)
++    return check_int(abs(a[0]), pos)
++
++
++def b_min(a, depth, pos):
++    for x in a:
++        need(type(x) is int, pos)
++    return min(a)
++
++
++def b_max(a, depth, pos):
++    for x in a:
++        need(type(x) is int, pos)
++    return max(a)
++
++
++def b_gcd(a, depth, pos):
++    need(type(a[0]) is int and type(a[1]) is int, pos)
++    return check_int(_gcd(a[0], a[1]), pos)
++
++
++def b_len(a, depth, pos):
++    need(type(a[0]) in (str, list, dict), pos)
++    return len(a[0])
++
++
++def b_str(a, depth, pos):
++    try:
++        return to_text(a[0], MAXLEN)
++    except TooLong:
++        raise EmberError(pos, "string too long")
++
++
++INT_RE = re.compile(r"([+-]?)0*([0-9]+)")
++
++
++def b_int(a, depth, pos):
++    v = a[0]
++    if type(v) is int:
++        return v
++    need(type(v) is str, pos)
++    m = INT_RE.fullmatch(v)
++    if m and len(m.group(2)) <= 19:
++        r = int(m.group(2))
++        if m.group(1) == "-":
++            r = -r
++        if MINI <= r <= MAXI:
++            return r
++    raise EmberError(pos, "invalid integer")
++
++
++def b_push(a, depth, pos):
++    xs = a[0]
++    need(type(xs) is list, pos)
++    if len(xs) >= MAXLEN:
++        raise EmberError(pos, "list too long")
++    return [*xs, a[1]]
++
++
++def b_slice(a, depth, pos):
++    x, i, j = a
++    need(type(x) in (list, str) and type(i) is int and type(j) is int, pos)
++    n = len(x)
++    if i < 0:
++        i += n
++    if j < 0:
++        j += n
++    return x[min(max(i, 0), n):min(max(j, 0), n)]
++
++
++def b_range(a, depth, pos):
++    need(type(a[0]) is int and type(a[1]) is int, pos)
++    if a[1] - a[0] > MAXLEN:
++        raise EmberError(pos, "list too long")
++    return list(range(a[0], a[1]))
++
++
++def b_map(a, depth, pos):
++    f, xs = a
++    need(is_fn(f) and type(xs) is list, pos)
++    out = []
++    for x in xs:
++        out.append(apply(f, [x], depth, pos))
++    return out
++
++
++def b_filter(a, depth, pos):
++    f, xs = a
++    need(is_fn(f) and type(xs) is list, pos)
++    out = []
++    for x in xs:
++        r = apply(f, [x], depth, pos)
++        need(type(r) is int, pos)
++        if r:
++            out.append(x)
++    return out
++
++
++def b_fold(a, depth, pos):
++    f, acc, xs = a
++    need(is_fn(f) and type(xs) is list, pos)
++    for x in xs:
++        acc = apply(f, [acc, x], depth, pos)
++    return acc
++
++
++def b_sort(a, depth, pos):
++    xs = a[0]
++    need(type(xs) is list, pos)
++    ks = xs
++    if len(a) == 2:
++        need(is_fn(a[1]), pos)
++        ks = []
++        for x in xs:
++            ks.append(apply(a[1], [x], depth, pos))
++    if not xs:
++        return []
++    t = type(ks[0])
++    need(t is int or t is str, pos)
++    for k in ks:
++        need(type(k) is t, pos)
++    return [xs[i] for i in sorted(range(len(xs)), key=ks.__getitem__)]
++
++
++def b_keys(a, depth, pos):
++    need(type(a[0]) is dict, pos)
++    return list(a[0])
++
++
++def b_values(a, depth, pos):
++    need(type(a[0]) is dict, pos)
++    return list(a[0].values())
++
++
++def b_items(a, depth, pos):
++    need(type(a[0]) is dict, pos)
++    return [[k, v] for k, v in a[0].items()]
++
++
++def b_has(a, depth, pos):
++    need(type(a[0]) is dict and is_key(a[1]), pos)
++    return 1 if a[1] in a[0] else 0
++
++
++def b_put(a, depth, pos):
++    need(type(a[0]) is dict and is_key(a[1]), pos)
++    d = a[0].copy()
++    d[a[1]] = a[2]
++    return d
++
++
++def b_remove(a, depth, pos):
++    need(type(a[0]) is dict and is_key(a[1]), pos)
++    d = a[0].copy()
++    d.pop(a[1], None)
++    return d
++
++
++BUILTINS = {
++    name: Builtin(name, lo, hi, impl) for name, lo, hi, impl in [
++        ("abs", 1, 1, b_abs), ("min", 1, MAXI, b_min), ("max", 1, MAXI, b_max),
++        ("gcd", 2, 2, b_gcd), ("len", 1, 1, b_len), ("str", 1, 1, b_str),
++        ("int", 1, 1, b_int), ("push", 2, 2, b_push), ("slice", 3, 3, b_slice),
++        ("range", 2, 2, b_range), ("map", 2, 2, b_map),
++        ("filter", 2, 2, b_filter), ("fold", 3, 3, b_fold),
++        ("sort", 1, 2, b_sort), ("keys", 1, 1, b_keys),
++        ("values", 1, 1, b_values), ("items", 1, 1, b_items),
++        ("has", 2, 2, b_has), ("put", 3, 3, b_put), ("remove", 2, 2, b_remove),
++    ]
++}
++
++# ---------------------------------------------------------------- lexer
++
++KEYWORDS = frozenset("let fn print if then else and or not in set while do for "
++                     "end break continue".split())
++TOKEN_RE = re.compile(
++    r"(?P<ws>[ \t]+)|(?P<int>[0-9]+)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
++    r"|(?P<sym>\*\*|==|=>|!=|<=|>=|[-+*/%<>=(),\[\]{}:])|(?P<str>\")|(?P<com>#)")
++STR_RE = re.compile(r'[^"\\]*')
++ESC = {'"': '"', "\\": "\\", "n": "\n", "t": "\t"}
++
++
++def lex(line, ln):
++    """Tokens (kind, value, pos).  A malformed token has kind 'err' and value
++    (error pos, message); the parser reports it when it gets there."""
++    toks = []
++    i = 0
++    n = len(line)
++    while i < n:
++        pos = (ln, i + 1)
++        m = TOKEN_RE.match(line, i)
++        if m is None:
++            toks.append(("err", (pos, "unexpected character"), pos))
++            return toks
++        kind = m.lastgroup
++        text = m.group()
++        if kind == "com":
++            break
++        i = m.end()
++        if kind == "ws":
++            continue
++        if kind == "int":
++            digits = text.lstrip("0") or "0"
++            if len(digits) > 19 or int(digits) > MAXI:
++                toks.append(("err", (pos, "integer literal too large"), pos))
++                return toks
++            toks.append(("int", int(digits), pos))
++        elif kind == "name":
++            toks.append((text if text in KEYWORDS else "name", text, pos))
++        elif kind == "sym":
++            toks.append((text, text, pos))
++        else:
++            parts = []
++            while True:
++                m = STR_RE.match(line, i)
++                parts.append(m.group())
++                i = m.end()
++                if i >= n:
++                    toks.append(("err", (pos, "unterminated string"), pos))
++                    return toks
++                if line[i] == '"':
++                    i += 1
++                    break
++                e = ESC.get(line[i + 1:i + 2])
++                if e is None:
++                    toks.append(("err", ((ln, i + 1), "invalid escape"), pos))
++                    return toks
++                parts.append(e)
++                i += 2
++            toks.append(("str", "".join(parts), pos))
++    toks.append(("eol", None, (ln, i + 1)))
++    return toks
++
++
++# ---------------------------------------------------------------- parser
++
++class Ctx:
++    """Local names of one function body (or of the top level)."""
++
++    def __init__(self, parent, params):
++        self.parent = parent
++        self.scopes = [{}, {p: i + 1 for i, p in enumerate(params)}]
++        self.base = self.size = len(params) + 1
++        self.caps = []
++
++    def new_slot(self):
++        self.size += 1
++        return self.size - 1
++
++    def resolve(self, name):
++        for s in reversed(self.scopes):
++            if name in s:
++                return s[name]
++        if self.parent is None:
++            return None
++        src = self.parent.resolve(name)
++        if src is None:
++            return None
++        slot = self.new_slot()
++        self.scopes[0][name] = slot
++        self.caps.append((slot - self.base, src))
++        return slot
++
++
++COMPARE = {"==": op_eq, "!=": op_ne,
++           "<": ordering(operator.lt), "<=": ordering(operator.le),
++           ">": ordering(operator.gt), ">=": ordering(operator.ge)}
++SUM = {"+": op_add, "-": op_sub}
++PRODUCT = {"*": op_mul, "/": op_div, "%": op_mod}
++
++
++class Block:
++    def __init__(self, kind, pos, head):
++        self.kind = kind
++        self.pos = pos
++        self.head = head
++        self.body = []
++        self.then = None
++
++
++class Parser:
++    def __init__(self, out):
++        self.G = dict(BUILTINS)
++        self.out = out
++        self.ctx = Ctx(None, [])
++        self.top = []
++        self.blocks = []
++        self.toks = []
++        self.i = 0
++        self.kind = None
++
++    # -- token helpers
++    def advance(self):
++        t = self.toks[self.i]
++        self.i += 1
++        self.kind = self.toks[self.i][0]
++        return t
++
++    def fail(self, what="unexpected token"):
++        raise EmberError(self.toks[self.i][2], what)
++
++    def expect(self, kind):
++        if self.kind != kind:
++            self.fail("expected '" + kind + "'")
++        return self.advance()
++
++    def expect_eol(self):
++        if self.kind != "eol":
++            self.fail("expected end of line")
++
++    def bind_name(self):
++        if self.kind != "name":
++            self.fail("expected a name")
++        if self.toks[self.i][1] in BUILTINS:
++            self.fail("cannot redefine a built-in")
++        return self.advance()[1]
++
++    def params(self):
++        self.expect("(")
++        ps = []
++        if self.kind != ")":
++            while True:
++                pos = self.toks[self.i][2]
++                name = self.bind_name()
++                if name in ps:
++                    raise EmberError(pos, "duplicate parameter")
++                ps.append(name)
++                if self.kind != ",":
++                    break
++                self.advance()
++        self.expect(")")
++        return ps
++
++    # -- program
++    def program(self, text):
++        lines = text.split("\n")
++        last = len(lines) - 1
++        for n, line in enumerate(lines):
++            if n < last and line.endswith("\r"):
++                line = line[:-1]
++            self.toks = lex(line, n + 1)
++            self.i = 0
++            self.kind = self.toks[0][0]
++            if self.kind != "eol":
++                self.statement()
++        if self.blocks:
++            raise EmberError(self.blocks[-1].pos, "block is never closed")
++        return self.top
++
++    def emit(self, st):
++        (self.blocks[-1].body if self.blocks else self.top).append(st)
++
++    def open_block(self, kind, pos, head):
++        self.expect_eol()
++        self.blocks.append(Block(kind, pos, head))
++        self.ctx.scopes.append({})
++
++    def statement(self):
++        k = self.kind
++        pos = self.toks[self.i][2]
++        blocks = self.blocks
++        if k == "let":
++            self.advance()
++            name = self.bind_name()
++            self.expect("=")
++            e = self.expr()
++            self.expect_eol()
++            if blocks:
++                scope = self.ctx.scopes[-1]
++                if name not in scope:
++                    scope[name] = self.ctx.new_slot()
++                self.emit(st_let_local(scope[name], e))
++            else:
++                self.emit(st_let_global(self.G, name, e))
++        elif k == "print":
++            self.advance()
++            es = [self.expr()]
++            while self.kind == ",":
++                self.advance()
++                es.append(self.expr())
++            self.expect_eol()
++            self.emit(st_print(self.out, es))
++        elif k == "set":
++            self.advance()
++            npos = self.toks[self.i][2]
++            name = self.bind_name()
++            slot = self.ctx.resolve(name)
++            idx = None
++            if self.kind == "[":
++                ipos = self.advance()[2]
++                idx = self.expr()
++                self.expect("]")
++            self.expect("=")
++            e = self.expr()
++            self.expect_eol()
++            if idx is not None:
++                self.emit(st_set_item(self.G, name, slot, idx, e, npos, ipos))
++            elif slot is not None:
++                self.emit(st_let_local(slot, e))
++            else:
++                self.emit(st_set_global(self.G, name, e, npos))
++        elif k == "fn":
++            if blocks:
++                self.fail("fn statement inside a block")
++            self.advance()
++            name = self.bind_name()
++            ps = self.params()
++            self.expect("=")
++            outer = self.ctx
++            self.ctx = ctx = Ctx(None, ps)
++            body = self.expr()
++            self.ctx = outer
++            self.expect_eol()
++            fn = Func(name, len(ps), body, [None] * (ctx.size - ctx.base))
++            self.emit(st_let_global(self.G, name, lambda fr: fn))
++        elif k == "if" or k == "while":
++            self.advance()
++            c = self.expr()
++            self.expect("then" if k == "if" else "do")
++            self.open_block(k, pos, c)
++        elif k == "for":
++            self.advance()
++            name = self.bind_name()
++            self.expect("in")
++            v = self.expr()
++            self.expect("do")
++            slot = self.ctx.new_slot()
++            self.open_block(k, pos, (slot, v))
++            self.ctx.scopes[-1][name] = slot
++        elif k == "else":
++            if not blocks or blocks[-1].kind != "if" or blocks[-1].then is not None:
++                self.fail("unexpected 'else'")
++            self.advance()
++            self.expect_eol()
++            b = blocks[-1]
++            b.then = b.body
++            b.body = []
++            self.ctx.scopes[-1] = {}
++        elif k == "end":
++            if not blocks:
++                self.fail("unexpected 'end'")
++            self.advance()
++            self.expect_eol()
++            b = blocks.pop()
++            self.ctx.scopes.pop()
++            if b.kind == "if":
++                if b.then is None:
++                    self.emit(st_if(b.head, b.body, [], b.pos))
++                else:
++                    self.emit(st_if(b.head, b.then, b.body, b.pos))
++            elif b.kind == "while":
++                self.emit(st_while(b.head, b.body, b.pos))
++            else:
++                self.emit(st_for(b.head[0], b.head[1], b.body, b.pos))
++        elif k == "break" or k == "continue":
++            if all(b.kind == "if" for b in blocks):
++                self.fail("'" + k + "' outside a loop")
++            self.advance()
++            self.expect_eol()
++            code = 1 if k == "break" else 2
++            self.emit(lambda fr: code)
++        else:
++            self.fail("expected a statement")
++
++    # -- expressions
++    def expr(self):
++        k = self.kind
++        if k == "if":
++            pos = self.advance()[2]
++            c = self.expr()
++            self.expect("then")
++            x = self.expr()
++            self.expect("else")
++            return op_if(c, x, self.expr(), pos)
++        if k == "let":
++            self.advance()
++            name = self.bind_name()
++            self.expect("=")
++            e1 = self.expr()
++            self.expect("in")
++            ctx = self.ctx
++            slot = ctx.new_slot()
++            ctx.scopes.append({name: slot})
++            e2 = self.expr()
++            ctx.scopes.pop()
++            return ex_let(slot, e1, e2)
++        if k == "fn":
++            self.advance()
++            ps = self.params()
++            self.expect("=>")
++            outer = self.ctx
++            self.ctx = ctx = Ctx(outer, ps)
++            body = self.expr()
++            self.ctx = outer
++            return ex_fn(len(ps), body, [None] * (ctx.size - ctx.base), ctx.caps)
++        l = self.and_()
++        while self.kind == "or":
++            pos = self.advance()[2]
++            l = op_or(l, self.and_(), pos)
++        return l
++
++    def and_(self):
++        l = self.not_()
++        while self.kind == "and":
++            pos = self.advance()[2]
++            l = op_and(l, self.not_(), pos)
++        return l
++
++    def not_(self):
++        if self.kind == "not":
++            pos = self.advance()[2]
++            return op_not(self.not_(), pos)
++        l = self.sum()
++        op = COMPARE.get(self.kind)
++        if op:
++            pos = self.advance()[2]
++            l = op(l, self.sum(), pos)
++        return l
++
++    def sum(self):
++        l = self.product()
++        while self.kind in SUM:
++            op = SUM[self.kind]
++            pos = self.advance()[2]
++            l = op(l, self.product(), pos)
++        return l
++
++    def product(self):
++        l = self.unary()
++        while self.kind in PRODUCT:
++            op = PRODUCT[self.kind]
++            pos = self.advance()[2]
++            l = op(l, self.unary(), pos)
++        return l
++
++    def unary(self):
++        if self.kind == "-":
++            pos = self.advance()[2]
++            return op_neg(self.unary(), pos)
++        l = self.postfix()
++        if self.kind == "**":
++            pos = self.advance()[2]
++            l = op_pow(l, self.unary(), pos)
++        return l
++
++    def postfix(self):
++        npos = self.toks[self.i][2] if self.kind == "name" else None
++        x = self.atom()
++        while True:
++            if self.kind == "[":
++                pos = self.advance()[2]
++                i = self.expr()
++                self.expect("]")
++                x = op_index(x, i, pos)
++            elif self.kind == "(":
++                pos = self.advance()[2]
++                x = op_call(x, self.exprs(")"), npos or pos)
++            else:
++                return x
++            npos = None
++
++    def exprs(self, close):
++        es = []
++        if self.kind != close:
++            es.append(self.expr())
++            while self.kind == ",":
++                self.advance()
++                es.append(self.expr())
++        self.expect(close)
++        return es
++
++    def atom(self):
++        k = self.kind
++        if k == "int" or k == "str":
++            v = self.advance()[1]
++            return lambda fr: v
++        if k == "name":
++            _, name, pos = self.advance()
++            slot = self.ctx.resolve(name)
++            if slot is not None:
++                return lambda fr: fr[slot]
++            return ex_global(self.G, name, pos)
++        if k == "(":
++            self.advance()
++            e = self.expr()
++            self.expect(")")
++            return e
++        if k == "[":
++            self.advance()
++            return ex_list(self.exprs("]"))
++        if k == "{":
++            self.advance()
++            entries = []
++            if self.kind != "}":
++                while True:
++                    key = self.expr()
++                    pos = self.expect(":")[2]
++                    entries.append((key, pos, self.expr()))
++                    if self.kind != ",":
++                        break
++                    self.advance()
++            self.expect("}")
++            return ex_dict(entries)
++        if k == "err":
++            pos, msg = self.toks[self.i][1]
++            raise EmberError(pos, msg)
++        return self.fail("expected an expression")
++
++
++def ex_global(G, name, pos):
++    def f(fr):
++        if name in G:
++            return G[name]
++        raise EmberError(pos, "undefined name '" + name + "'")
++    return f
++
++
++def ex_let(slot, e1, e2):
++    def f(fr):
++        fr[slot] = e1(fr)
++        return e2(fr)
++    return f
++
++
++def ex_fn(nparams, body, pad, caps):
++    def f(fr):
++        tail = pad[:]
++        for i, src in caps:
++            tail[i] = fr[src]
++        return Func(None, nparams, body, tail)
++    return f
++
++
++def ex_list(es):
++    def f(fr):
++        out = []
++        for e in es:
++            out.append(e(fr))
++        return out
++    return f
++
++
++def ex_dict(entries):
++    def f(fr):
++        d = {}
++        for key, pos, val in entries:
++            k = key(fr)
++            if type(k) is not int and type(k) is not str:
++                raise terr(pos)
++            d[k] = val(fr)
++        return d
++    return f
++
++
++# ---------------------------------------------------------------- statements
++# Each returns None normally, 1 for break, 2 for continue.
++
++def st_let_local(slot, e):
++    def f(fr):
++        fr[slot] = e(fr)
++    return f
++
++
++def st_let_global(G, name, e):
++    def f(fr):
++        G[name] = e(fr)
++    return f
++
++
++def st_set_global(G, name, e, pos):
++    def f(fr):
++        if name not in G:
++            raise EmberError(pos, "undefined name '" + name + "'")
++        G[name] = e(fr)
++    return f
++
++
++def st_set_item(G, name, slot, idx, e, npos, pos):
++    key = name if slot is None else slot
++
++    def f(fr):
++        where = fr
++        if slot is None:
++            where = G
++            if name not in G:
++                raise EmberError(npos, "undefined name '" + name + "'")
++        i = idx(fr)
++        val = e(fr)
++        v = where[key]
++        t = type(v)
++        if t is list:
++            if type(i) is not int:
++                raise terr(pos)
++            n = len(v)
++            if i < 0:
++                i += n
++            if not 0 <= i < n:
++                raise EmberError(pos, "index out of range")
++        elif t is not dict or (type(i) is not int and type(i) is not str):
++            raise terr(pos)
++        # When only the binding, `v` and the argument refer to the value,
++        # nobody can see an in-place change, so skip the copy.
++        if getrefcount(v) > 3:
++            v = v.copy()
++            where[key] = v
++        v[i] = val
++    return f
++
++
++def st_print(out, es):
++    def f(fr):
++        vals = []
++        for e in es:
++            vals.append(e(fr))
++        parts = []
++        for v in vals:
++            parts.append(to_text(v))
++        out.write((" ".join(parts) + "\n").encode("utf-8"))
++    return f
++
++
++def st_if(c, yes, no, pos):
++    def f(fr):
++        v = c(fr)
++        if type(v) is not int:
++            raise terr(pos)
++        for s in (yes if v else no):
++            r = s(fr)
++            if r:
++                return r
++        return None
++    return f
++
++
++def st_while(c, body, pos):
++    def f(fr):
++        while True:
++            v = c(fr)
++            if type(v) is not int:
++                raise terr(pos)
++            if not v:
++                return
++            for s in body:
++                r = s(fr)
++                if r:
++                    if r == 1:
++                        return
++                    break
++    return f
++
++
++def st_for(slot, e, body, pos):
++    def f(fr):
++        v = e(fr)
++        t = type(v)
++        if t is dict:
++            v = list(v)
++        elif t is not list and t is not str:
++            raise terr(pos)
++        for x in v:
++            fr[slot] = x
++            for s in body:
++                r = s(fr)
++                if r:
++                    if r == 1:
++                        return
++                    break
++    return f
++
++
++# ---------------------------------------------------------------- driver
++
++def run(argv, out):
++    if len(argv) != 1:
++        return "error: usage: ember FILE"
++    try:
++        with open(argv[0], "rb") as fh:
++            text = fh.read().decode("utf-8")
++    except (OSError, ValueError) as e:
++        return "error: cannot read file: " + " ".join(str(e).split())
++    try:
++        p = Parser(out)
++        prog = p.program(text)
++        frame = [0] + [None] * p.ctx.size
++        for st in prog:
++            st(frame)
++    except EmberError as e:
++        return "error: %d:%d: %s" % (e.pos[0], e.pos[1], e.msg)
++    return None
++
++
++def main():
++    sys.setrecursionlimit(2 ** 31 - 1)
++    gc.disable()  # Ember values never form cycles
++    code = 1
+ 
++    def work():
++        nonlocal code
++        out = sys.stdout.buffer
++        err = run(sys.argv[1:], out)
++        out.flush()
++        if err is None:
++            code = 0
++        else:
++            sys.stderr.buffer.write((err + "\n").encode("utf-8", "backslashreplace"))
++            sys.stderr.buffer.flush()
+ 
+-def main() -> None:
+-    sys.exit("not implemented yet")
++    threading.stack_size(256 * 1024 * 1024)
++    t = threading.Thread(target=work)
++    t.start()
++    t.join()
++    os._exit(code)  # skip tearing down deeply nested structures
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/run_tests.py b/run_tests.py
+new file mode 100644
+index 0000000..64cb2b3
+--- /dev/null
++++ b/run_tests.py
+@@ -0,0 +1,88 @@
++"""Run every case in examples/ plus some stress and edge cases."""
++import glob
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import time
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++bad = 0
++
++
++def check(name, args, files, stdout, code, prefix):
++    global bad
++    with tempfile.TemporaryDirectory() as d:
++        for f, c in files.items():
++            with open(os.path.join(d, f), "w", encoding="utf-8", newline="") as fh:
++                fh.write(c)
++        t = time.time()
++        r = subprocess.run([sys.executable, os.path.join(HERE, "main.py"), *args], cwd=d,
++                           stdin=subprocess.DEVNULL, capture_output=True)
++        t = time.time() - t
++    e = r.stderr.decode()
++    if r.stdout.decode() != stdout or r.returncode != code or \
++            not e.startswith(prefix or "") or (not prefix and e):
++        bad += 1
++        print("FAIL", name, r.returncode, r.stdout[:300], e[-300:], "want", stdout[:200], prefix)
++    if t > 1:
++        print("slow", name, round(t, 2))
++
++
++for path in sorted(glob.glob(os.path.join(HERE, "examples", "*.json"))):
++    with open(path, encoding="utf-8") as fh:
++        c = json.load(fh)
++    check(c["name"], c["args"], c["files"], c["stdout"], c["exit"], c.get("stderr_prefix"))
++
++
++def ok(src, out):
++    check(src[:60], ["p"], {"p": src}, out, 0, None)
++
++
++def err(src, pos, out=""):
++    check(src[:60], ["p"], {"p": src}, out, 1, "error: " + pos + ": ")
++
++
++check("noargs", [], {}, "", 1, "error: ")
++check("missing", ["nope"], {}, "", 1, "error: ")
++N = 3000
++REC = "fn f(n) = if n == 0 then 0 else 1 + f(n - 1)\n"
++ok("print " + "(" * N + "1" + ")" * N, "1\n")
++ok("print " + "[" * N + "1" + "]" * N, "[" * N + "1" + "]" * N + "\n")
++ok("print " + "not " * N + "1", "1\n")
++ok("print " + "-" * N + "1", "1\n")
++ok("print 1" + "+1" * 50000, "50001\n")
++ok("print 1" + "**1" * 20000, "1\n")
++err(REC + "print f(9999)\nprint f(10000)", "1:37", "9999\n")
++ok(REC + "print f(9999)", "9999\n")
++ok("fn f(n) = if n == 0 then 0 else fold(fn(a, x) => a + f(x), 1, [n - 1])\nprint f(4999)", "4999\n")
++err("fn f(n) = map(f, [n])\nprint f(1)", "1:11")
++ok("let x = []\nfor i in range(0, 200000) do\nset x = [x]\nend\nprint len(x), x == x", "1 1\n")
++ok("let a = [1,2]\nlet b = a\nset a[0] = 9\nset a[-1] = a\nprint a, b", "[9, [9, 2]] [1, 2]\n")
++ok("if 1 then\nlet a = [1]\nlet f = fn() => a\nset a[0] = 2\nprint a, f()\nend", "[2] [1]\n")
++ok("let x = 1\nfor i in [1,2] do\nprint x\nlet x = x + i\nprint x\nif 1 then\nset x = 7\nend\n"
++   "print x\nend\nprint x", "1\n2\n7\n1\n3\n7\n1\n")
++ok("print -7/2, -7%2, 7%-2, (-9223372036854775807-1) % -1, (-1)**9223372036854775807, 0**0, (-2)**63",
++   "-3 -1 1 0 -1 1 -9223372036854775808\n")
++ok('print str({"a": [1, abs]}), len(str([1, "a", {}, {1: 2, 3: 4}]))', '{"a": [1, <fn abs>]} 26\n')
++err("print (-9223372036854775807-1) / -1", "1:32")
++err('print len(str(["a" * 999996])), str(["a" * 999997])', "1:33")
++err('print 1 "ab\\q"', "1:9")
++err('print "ab\\q"', "1:10")
++err("print 1 +  # c", "1:12")
++err("print 1 + \r\n", "1:11")
++err("if 1 then x", "1:11")
++err("let x = 1 in x", "1:11")
++err("while 1 do\nif 1 then\nend\n", "1:1")
++err("if 1 then\nfn f() = 1\nend", "2:1")
++err("fn f(a, a) = 1", "1:9")
++err('print (abs)("a")', "1:12")
++err("print {[]: zzz}", "1:10")
++err("print 1 < 2 < 3", "1:13")
++err("set x[1/0] = 1", "1:5")
++err("print sort([[]])", "1:7")
++ok("let s = 0\nlet i = 0\nwhile i < 1000000 do\nset s = s + i % 7\nset i = i + 1\nend\nprint s",
++   str(sum(i % 7 for i in range(1000000))) + "\n")
++print("failures:", bad)
++sys.exit(bad != 0)
