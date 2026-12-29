@@ -1,4 +1,4 @@
-# I Gave Claude Code a Deadline. It Finished Three Times Faster and Quietly Picked a Worse Design
+# What Claude Code Skips When You Give It a Deadline
 
 #### One extra sentence cut the median run from 10.6 minutes to 3.3, and 47 of 48 programs still passed every hidden test. Then I ran them on a large input
 
